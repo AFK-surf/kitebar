@@ -83,5 +83,6 @@ The `Kitebar-Windows-x64-3x` artifact contains 26 native 2250 × 1425 PNGs, one 
 ## Assets and notices
 
 - `python3 engine/tools/pinyin.py` rebuilds the checked-in table from the checksum-pinned Unicode 17.0 Unihan archive. It reads kMandarin, kTGHZ2013 and kXHC1983 for U+4E00–U+9FFF. The lookup retains alternate readings, removes tones and maps ü to v.
-- `python3 scripts/icons.py` with Pillow 11.3.0 recreates both icon containers from the supplied 1024-pixel PNG. The SVG and padded PNG are in `packaging/`. Normal builds need no image tools.
+- Kitebar embeds a subset of Comma's Central Icons SVGs in `src/glyphs_made.pion`. Normal builds need no Cue checkout. To regenerate the interface icons, run `python3 scripts/glyphs.py /path/to/Cue` with a local Cue repository containing the pinned revision `faa55ef49f7bbdc13fa492048dfa49bd3db18db5`. Both archives include [the icon notice](packaging/notices/comma-icons.txt) in `Licenses/`.
+- The application icon is independent of the interface icons. `python3 scripts/icons.py` with Pillow 11.3.0 recreates both icon containers from the supplied 1024-pixel PNG. The SVG and padded PNG are in `packaging/`. Normal builds need no image tools.
 - The archives include Unicode, Pion, pion-packages and Invar licenses and notices. The pion-packages notices are copied from `26eb28af4370a72f8cd065d2e42409527c8dd447`. Refresh them with dependency updates.

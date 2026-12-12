@@ -1,5 +1,4 @@
 import "desktop"
-import "icons"
 import "signals"
 import "text"
 import "ui"
@@ -60,7 +59,7 @@ fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
         "image" => clip_picture(tile, k, fn() { r().image }, small=true)
         _ => {
           tile.ground(fn() { pal().cap })
-          icons::icon_node(tile, if kind == "link" { "link" } else { "file" }, size=16.0, ink=fn() { pal().ink }) |> ignore
+          glyph_node(tile, if kind == "link" { "link" } else { "file" }, size=16.0, ink=fn() { pal().ink }) |> ignore
         }
       }
     }, at_once=true)
@@ -78,7 +77,7 @@ fn clip_picture(v : view::View, k : Kite, key : () -> String, small~ : Bool = fa
       image.image(fn() { Some((key(), "", if small { 66 } else { 512 })) }).image_contains(true)
     } else {
       image.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(8.0)
-      icons::icon_node(image, "image", size=if small { 18.0 } else { 28.0 }, ink=fn() { pal().muted }) |> ignore
+      glyph_node(image, "image", size=if small { 18.0 } else { 28.0 }, ink=fn() { pal().muted }) |> ignore
       if !small {
         image.box(fn(w : view::View) {
           w.words("图片预览不可用", look=look(13.0)).ink(fn() { pal().muted })
@@ -212,13 +211,13 @@ fn clip_type_button(v : view::View, k : Kite) -> Unit {
     .says(fn() { Some(view::said(view::Role::Button, label=label(), expanded=k.types_open.get(), haspopup=view::SaidPopup::Menu)) })
     .on_press(fn() { k.toggle_types() })
   v.show(links, fn(icon : view::View) {
-    icons::icon_node(icon, "link", size=16.0, ink=fn() { pal().ink }) |> ignore
+    glyph_node(icon, "link", size=16.0, ink=fn() { pal().ink }) |> ignore
   }, at_once=true)
   v.box(fn(w : view::View) {
     w.fill().words(label, look=look(14.0, weight=500)).ellipsis_past(true).ink(fn() { pal().ink })
   })
   v.pick(fn() { k.types_open.get() }, fn(arrow : view::View, open : Bool) {
-    icons::icon_node(arrow, if open { "chevron-up" } else { "chevron-down" }, size=12.0, ink=fn() { pal().ink }) |> ignore
+    glyph_node(arrow, if open { "chevron-up" } else { "chevron-down" }, size=12.0, ink=fn() { pal().ink }) |> ignore
   }, at_once=true)
 }
 

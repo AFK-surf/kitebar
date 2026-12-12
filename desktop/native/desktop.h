@@ -23,6 +23,11 @@ enum {
   KB_MAX_PIXELS = 16 << 20, KB_MAX_APPS = 16384
 };
 
+#ifdef _WIN32
+// One bitmap entry must leave room for a full ordinary entry.
+enum { KB_MAX_BITMAP_ENTRY = KB_MAX_HISTORY - KB_MAX_ENTRY };
+#endif
+
 typedef struct { int size; unsigned char bytes[]; } Blob;
 static Blob *blob(const void *bytes, size_t n) {
   if (!bytes || !n || n > KB_MAX_ENTRY) return NULL;
@@ -121,6 +126,9 @@ typedef struct {
   size_t cost;
   Blob *parts[KB_FMT_FORMATS], *thumb;
   char text[KB_MAX_TEXT + 1], source[256];
+#ifdef _WIN32
+  int dib_bytes; // Original byte count for internally compressed CF_DIB only.
+#endif
 } Clip;
 static Clip *history[KB_MAX_COUNT];
 static size_t used;
@@ -146,13 +154,30 @@ static Clip *new_clip(const char *source) {
   }
   return c;
 }
-static int add_part(Clip *c, int format, const void *p, size_t n) {
-  if (!c || c->parts[format] || n > KB_MAX_ENTRY - c->cost || n + sizeof(Blob) > KB_MAX_ENTRY - c->cost)
-    return 0;
-  Blob *b = blob(p, n);
-  if (!b) return 0;
+// Capture non-bitmap formats first. Only a Windows packed DIB can use
+// the remaining history budget. Reserve its final storage before WIC writes.
+static size_t part_room(Clip *c, int format) {
+  if (!c || c->parts[format]) return 0;
+  size_t limit = KB_MAX_ENTRY;
+#ifdef _WIN32
+  if (format == KB_FMT_BITMAP) limit = KB_MAX_HISTORY;
+#endif
+  return c->cost < limit ? limit - c->cost : 0;
+}
+static Blob *reserve_part(Clip *c, int format, size_t n) {
+  size_t room = part_room(c, format);
+  if (!n || room <= sizeof(Blob) || n > room - sizeof(Blob)) return NULL;
+  Blob *b = malloc(sizeof(*b) + n);
+  if (!b) return NULL;
+  b->size = (int)n;
   c->parts[format] = b;
-  c->cost += sizeof(Blob) + n;
+  c->cost += sizeof(*b) + n;
+  return b;
+}
+static int add_part(Clip *c, int format, const void *p, size_t n) {
+  Blob *b = p ? reserve_part(c, format, n) : NULL;
+  if (!b) return 0;
+  memcpy(b->bytes, p, n);
   return 1;
 }
 static void drop(Clip *c) {
@@ -162,6 +187,9 @@ static void drop(Clip *c) {
   free(c);
 }
 static int duplicate(Clip *a, Clip *b) {
+#ifdef _WIN32
+  if (a->dib_bytes != b->dib_bytes) return 0;
+#endif
   for (int i = 0; i < KB_FMT_FORMATS; ++i) {
     Blob *x = a->parts[i], *y = b->parts[i];
     if (kb_size(x) != kb_size(y) || (x && memcmp(x->bytes, y->bytes, x->size))) return 0;
@@ -177,7 +205,11 @@ static void remove_at(int i) {
 static void insert(Clip *c) {
   if (!c) return;
   if (c->thumb) c->cost += sizeof(Blob) + c->thumb->size;
-  if ((!c->parts[KB_FMT_TEXT] && !c->thumb) || c->cost > KB_MAX_ENTRY || kb_size(c->thumb) > KB_MAX_PREVIEW) {
+  size_t limit = KB_MAX_ENTRY;
+#ifdef _WIN32
+  if (c->parts[KB_FMT_BITMAP] && c->thumb) limit = KB_MAX_BITMAP_ENTRY;
+#endif
+  if ((!c->parts[KB_FMT_TEXT] && !c->thumb) || c->cost > limit || kb_size(c->thumb) > KB_MAX_PREVIEW) {
     drop(c);
     return;
   }

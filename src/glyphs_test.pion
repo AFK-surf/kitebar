@@ -1,0 +1,89 @@
+import "signals"
+import "svg"
+import "ui"
+import "view"
+
+test "comma glyph sources preserve filled Enter and scale outline strokes only" {
+  let enter = glyph_source("enter")
+  debug_assert(enter.contains("M20 4C20.5523 4") && enter.contains("fill=\"currentColor\""), "DialogEnterIcon")
+  debug_assert(glyph_svg("enter", 12.0) == enter && glyph_svg("enter", 20.0) == enter, "unmodified fill")
+  debug_assert(glyph_source("command").contains("M9 9V6.5") && glyph_source("copy").contains("M8 8V7.2"), "Cmd and Copy")
+  debug_assert(glyph_svg("copy", 16.0).contains("stroke-width=\"2.25\""), "1.5pt at 16pt")
+  debug_assert(glyph_source("external-link") == glyph_source("arrow-up-right"), "open external link")
+  debug_assert(glyph_source("eraser") != glyph_source("trash"), "bulk and single deletion")
+  debug_assert(glyph_svg("missing", 16.0) == "", "no unrelated fallback")
+}
+
+test "comma glyph masks have opaque ink and transparent borders at 3x" (world : World) {
+  let names = [
+    "arrow-left", "arrow-up-right", "chevron-down", "chevron-up", "close", "command", "copy",
+    "edit", "enter", "eraser", "file", "file-text", "folder", "globe", "image", "key",
+    "layout-grid", "link", "more-vertical", "pause", "play", "plus", "refresh", "search",
+    "settings", "star", "trash", "zap",
+  ]
+  let seen : Map[String, Bool] = Map::new()
+  for name in names {
+    let xml = glyph_svg(name, 16.0)
+    debug_assert(xml.contains("currentColor") && !seen.contains(xml), "distinct mask for \{name}")
+    seen.set(xml, true)
+    guard svg::rasterize_premul(xml.to_bytes(), 48) is Some((w, h, rgba)) else {
+      debug_assert(false, "unable to rasterize \{name}")
+      return
+    }
+    debug_assert(w == 48 && h == 48, "16pt at 3x")
+    let mut opaque = 0
+    let mut left = w
+    let mut top = h
+    let mut right = 0
+    let mut bottom = 0
+    for y in 0..<h {
+      for x in 0..<w {
+        let alpha = rgba[(y * w + x) * 4 + 3].to_int()
+        if alpha >= 240 { opaque += 1 }
+        if alpha > 0 {
+          if x < left { left = x }
+          if x > right { right = x }
+          if y < top { top = y }
+          if y > bottom { bottom = y }
+        }
+      }
+    }
+    io_println(world, "glyph \{name} opaque=\{opaque} bounds=\{left},\{top},\{right},\{bottom}")
+    debug_assert(opaque * 100 >= w * h, "visible high-contrast ink for \{name}")
+    debug_assert(left > 0 && top > 0 && right < w - 1 && bottom < h - 1, "clear perimeter for \{name}")
+    if name == "more-vertical" {
+      debug_assert(bottom - top > 3 * (right - left), "three dots run vertically")
+    }
+    if name == "plus" {
+      // Integrate coverage across the upper arm, away from the cap and intersection.
+      let mut coverage = 0
+      for x in 0..<w { coverage += rgba[(16 * w + x) * 4 + 3].to_int() }
+      let stroke = coverage.to_double() / (255.0 * 3.0)
+      io_println(world, "plus stroke=\{stroke}pt")
+      debug_assert((stroke - 1.5).abs() < 0.05, "1.5pt stroke")
+    }
+  }
+}
+
+test "comma glyph nodes share textures and redraw on ink changes" {
+  let dark = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(row : view::View) {
+      let _ = row.row(true)
+      for _i in 0..<2 {
+        let _ = glyph_node(row, "copy", size=16.0, ink=fn() { if dark.get() { 0xFFFFFFFFL } else { 0x111111FFL } })
+      }
+    })
+  }, w=100.0, h=60.0, scale=3.0)
+  t.frame(ms=16.0)
+  t.finish_all()
+  t.frame(ms=16.0)
+  debug_assert(t.drawn_images().length() == 2, "both copies drawn")
+  debug_assert(t.image_loads().length() == 1 && t.image_loads()[0].1 == 48, "single 48px texture")
+  let light = t.frame_hash()
+  dark.set(true)
+  t.frame(ms=16.0)
+  debug_assert(t.frame_hash() != light && t.drawn_images().length() == 2, "ink follows the theme")
+  debug_assert(t.image_loads().length() == 1, "tint reuses the texture")
+  t.dispose()
+}

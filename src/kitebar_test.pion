@@ -851,6 +851,110 @@ fn button_words(t : ui::Tester, label : String) -> Array[String] {
   out
 }
 
+fn assert_key_glyph(t : ui::Tester, button : ui::SemNode, key : String, cap~ : Bool = true) -> Unit {
+  let r = t.get(view::Role::Image, label=key, within=button).rect
+  debug_assert(r.2 == 14.0 && r.3 == 14.0, "14pt \{key} glyph in \{button.label}")
+  let mut drawn = false
+  for s in t.drawn_images() {
+    if (s[0] - r.0).abs() <= 0.51 && (s[1] - r.1).abs() <= 0.51 && s[2] == 14.0 && s[3] == 14.0 && s[8] > 0.0 { drawn = true }
+  }
+  debug_assert(drawn, "vector \{key} in \{button.label}")
+  if cap {
+    for box in t.drawn_rects() {
+      if box.0 == r.0 - 2.0 && box.1 == r.1 - 2.0 && box.2 == 18.0 && box.3 == 18.0 { return }
+    }
+    debug_assert(false, "18pt cap around \{key} in \{button.label}")
+  }
+}
+
+test "fixed panel refreshes SVGs in reused result and action rows" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let item = signals::signal(Row::{ id: "cmd:clips", kind: "command", title: "剪贴板历史", icon: "copy", image: "", tag: "", hint: "", subtitle: "" })
+  let action = signals::signal((0, Act::{ id: "pause", title: "暂停记录", icon: "pause", keys: "", danger: false }))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    item_icon(root, k, fn() { item.get() })
+    root.box(fn(a : view::View) { action_row(a, k, action) })
+  }, w=334.0, h=100.0, scale=3.0)
+  t.frame(ms=16.0)
+  t.finish_all()
+  t.frame(ms=16.0)
+  let initial_loads = t.image_loads().length()
+  item.set(Row::{ ..item.get(), icon: "link" })
+  t.frame(ms=16.0)
+  debug_assert(t.image_loads().length() == initial_loads + 1, "same result id, new SVG")
+  action.set((0, Act::{ ..action.get().1, title: "继续记录", icon: "play" }))
+  t.frame(ms=16.0)
+  debug_assert(t.image_loads().length() == initial_loads + 2, "same action id, new SVG")
+  item.set(Row::{ ..item.get(), icon: "copy" })
+  t.frame(ms=16.0)
+  debug_assert(t.image_loads().length() == initial_loads + 2 && t.drawn_images().length() == 2, "warm image reused")
+  w.close()
+  t.dispose()
+}
+
+test "fixed panel draws Enter and Command only for actual shortcuts" {
+  for mac in [false, true] {
+    let (k, w) = demo_kite(Calls::new([]), mac=mac)
+    let t = panel_tester(k)
+    k.start_recording("clip")
+    k.record_key(ui::key_code_enter, if mac { ui::mod_cmd } else { ui::mod_ctrl }) |> ignore
+    k.set_query("剪贴板历史")
+    t.frame(ms=16.0)
+    let clips = t.get(view::Role::Button, label="剪贴板历史")
+    assert_key_glyph(t, clips, "Enter")
+    if mac { assert_key_glyph(t, clips, "Command") }
+    assert_key_glyph(t, t.get(view::Role::Button, label="运行"), "Enter")
+    debug_assert(t.find("↵").is_none() && t.find("Enter").is_none(), "no font Enter in caps")
+    k.open_page(Page::Settings)
+    t.frame(ms=16.0)
+    if mac {
+      assert_key_glyph(t, t.get(view::Role::Button, label="更改剪贴板历史的快捷键"), "Enter", cap=false)
+      debug_assert(t.find("⌘").is_some() && t.find("↵").is_none(), "plain modifier and vector Enter")
+    } else {
+      debug_assert(t.find("Ctrl+Enter").is_some(), "Windows recorder retains its label")
+    }
+    for trigger in ["Enter", "↵", "⌘"] {
+      let s = k.settings.get()
+      k.save(settings_with_link(s, Link::{ ..s.links[2], trigger: trigger }))
+      t.frame(ms=16.0)
+      debug_assert(button_words(t, "编辑 " + s.links[2].name).contains(trigger), "literal trigger \{trigger}")
+    }
+    w.close()
+    t.dispose()
+  }
+}
+
+fn footer_divider(t : ui::Tester) -> Bool {
+  for r in t.drawn_rects() {
+    if r.1 > 434.0 && r.2 == 1.0 && r.3 == 12.0 && (r.4 & 255L) > 0L { return true }
+  }
+  false
+}
+
+test "fixed panel leaves space for the divider when actions are highlighted" {
+  let (k, w) = demo_kite(Calls::new(demo_clips(mac=false)), mac=false)
+  k.enable_clips()
+  k.open_page(Page::Clips)
+  let t = panel_tester(k)
+  let paste = t.get(view::Role::Button, label="粘贴").rect
+  let actions = t.get(view::Role::Button, label="操作").rect
+  debug_assert(footer_divider(t), "divider at rest")
+  t.move_to(actions.0 + 5.0, actions.1 + 5.0)
+  t.frame(ms=16.0)
+  debug_assert(!footer_divider(t) && t.get(view::Role::Button, label="粘贴").rect == paste, "hover without reflow")
+  t.move_to(100.0, 80.0)
+  t.frame(ms=16.0)
+  debug_assert(footer_divider(t), "divider after hover")
+  t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+  t.frame(ms=16.0)
+  debug_assert(k.actions_open.get() && !footer_divider(t), "hidden while open")
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  debug_assert(footer_divider(t) && t.get(view::Role::Button, label="操作").rect == actions, "restored on close")
+  w.close()
+  t.dispose()
+}
+
 test "fixed panel only shows the registered clipboard shortcut and follows remaps" {
   for mac in [false, true] {
     let calls = Calls::new([])
@@ -888,6 +992,7 @@ test "fixed panel link form has a single row of focusable footer actions" {
   t.frame(ms=16.0)
   t.assert_ui_craft()
   debug_assert(t.all(view::Role::Button, has="保存").length() == 1, "single save")
+  assert_key_glyph(t, t.get(view::Role::Button, label="保存快捷链接"), "Enter")
   t.tab()
   t.tab()
   for label in ["删除", "取消", "保存快捷链接"] {
@@ -1083,11 +1188,22 @@ test "fixed panel traverses the type picker and reopens actions after switching 
       t.frame(ms=16.0)
       debug_assert(k.actions_open.get() && k.action_field.focused(), "actions on the filtered page")
       if page == Page::Clips {
-        let cmd = if mac { "⌘" } else { "Ctrl" }
         let copy = button_words(t, "仅复制")
         let del = button_words(t, "删除条目")
-        debug_assert(copy.contains(cmd) && copy.contains("↵"), "separate copy keys")
-        debug_assert(del.contains(cmd) && del.contains(if mac { "⌫" } else { "Del" }), "separate delete keys")
+        let menu = t.get(view::Role::Menu, label="操作菜单")
+        for label in ["粘贴", "仅复制", "粘贴为纯文本"] {
+          assert_key_glyph(t, t.get(view::Role::Button, label=label, within=menu), "Enter")
+        }
+        debug_assert(button_words(t, "粘贴为纯文本").contains(if mac { "⇧" } else { "Shift" }), "separate Shift key")
+        debug_assert(!copy.contains("↵") && !copy.contains("Enter"), "no font Enter")
+        if mac {
+          for label in ["仅复制", "删除条目"] {
+            assert_key_glyph(t, t.get(view::Role::Button, label=label), "Command")
+          }
+        } else {
+          debug_assert(copy.contains("Ctrl") && del.contains("Ctrl"), "separate Ctrl keys")
+        }
+        debug_assert(del.contains(if mac { "⌫" } else { "Del" }), "separate delete key")
       }
       t.assert_ui_craft()
       t.tab()

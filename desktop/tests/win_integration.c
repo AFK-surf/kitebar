@@ -151,11 +151,31 @@ static void make_link(const wchar_t *path) {
   IShellLinkW_Release(link);
 }
 
-static void check_png(Blob *icon, const char *operation) {
-  if (kb_size(icon) <= 8 || memcmp(icon->bytes, "\x89PNG\r\n\x1a\n", 8)) {
+static void check_png(IWICImagingFactory *wic, Blob *icon, const char *operation) {
+  IWICBitmapFrameDecode *frame = icon ? decode(wic, icon, 0) : NULL;
+  if (!frame) {
     fprintf(stderr, "%s returned no valid PNG\n", operation);
     exit(1);
   }
+  UINT w, h, visible = 0;
+  CHECK_HR(IWICBitmapFrameDecode_GetSize(frame, &w, &h));
+  CHECK(w && h && w <= 96 && h <= 96);
+  IWICBitmapSource *bgra = NULL;
+  CHECK_HR(WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, (IWICBitmapSource *)frame, &bgra));
+  DWORD pixels[96 * 96], first = 0;
+  CHECK_HR(IWICBitmapSource_CopyPixels(bgra, NULL, 4 * w, 4 * w * h, (BYTE *)pixels));
+  int varied = 0;
+  for (UINT i = 0; i < w * h; ++i) {
+    if (!(pixels[i] >> 24)) continue;
+    DWORD rgb = pixels[i] & 0xffffff;
+    if (!visible) first = rgb;
+    else if (rgb != first) varied = 1;
+    ++visible;
+  }
+  fprintf(stderr, "%s size=%ux%u visible=%u varied=%d\n", operation, w, h, visible, varied);
+  CHECK(visible && varied);
+  IWICBitmapSource_Release(bgra);
+  IWICBitmapFrameDecode_Release(frame);
   kb_free(icon);
 }
 
@@ -285,13 +305,12 @@ int main(int argc, char **argv) {
   publish(rows);
   char *s = utf8(path);
   CHECK(s && kb_count(rows) == 1 && !strcmp(kb_second(rows, 0), s));
-  check_png(kb_icon(s, (int)strlen(s)), "kb_icon");
-  // Exercise the same real shell link even when GetImage succeeded.
   IWICImagingFactory *wic = factory();
-  if (!wic) exit(1);
-  Blob *icon = shortcut_icon(wic, path);
+  CHECK(wic);
+  check_png(wic, kb_icon(s, (int)strlen(s)), "kb_icon");
+  // Exercise the same real shell link even when GetImage succeeded.
+  check_png(wic, shortcut_icon(wic, path), "shortcut_icon");
   IWICImagingFactory_Release(wic);
-  check_png(icon, "shortcut_icon");
   puts("packaged icon resource, kb_icon and direct shortcut HICON passed");
   CHECK(kb_launch(s, (int)strlen(s)));
   AWAIT(editor != NULL);

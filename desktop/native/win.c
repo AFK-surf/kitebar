@@ -4,6 +4,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <windows.h>
+#include <compressapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlguid.h>
@@ -348,26 +349,33 @@ int kb_save(const char *s, int n) {
 
 // WIC expects a BMP file header for a packed CF_DIB. Keep the original
 // clipboard bytes unchanged, constructing the header only for the preview.
-static DWORD dib_offset(Blob *dib) {
+static DWORD dib_offset(Blob *dib, BITMAPINFOHEADER *header) {
   if (dib->size < (int)sizeof(BITMAPINFOHEADER)) return 0;
   BITMAPINFOHEADER info;
   memcpy(&info, dib->bytes, sizeof(info));
-  if (info.biSize < sizeof(info) || info.biSize > (DWORD)dib->size || info.biPlanes != 1 ||
-      !info.biBitCount || info.biBitCount > 32 || info.biWidth <= 0 || info.biHeight == 0 ||
+  WORD bits = info.biBitCount;
+  if ((info.biSize != sizeof(info) && info.biSize != sizeof(BITMAPV4HEADER) &&
+       info.biSize != sizeof(BITMAPV5HEADER)) || info.biSize > (DWORD)dib->size || info.biPlanes != 1 ||
+      (bits != 1 && bits != 4 && bits != 8 && bits != 16 && bits != 24 && bits != 32) ||
+      (info.biCompression == BI_BITFIELDS && bits != 16 && bits != 32) ||
+      info.biWidth <= 0 || info.biHeight == 0 ||
       (int64_t)info.biWidth * llabs((int64_t)info.biHeight) > KB_MAX_PIXELS ||
       (info.biCompression != BI_RGB && info.biCompression != BI_BITFIELDS)) return 0;
   DWORD colors = info.biClrUsed;
   if (!colors && info.biBitCount <= 8) colors = 1u << info.biBitCount;
-  if (colors > 65536) return 0;
+  if (colors > 65536 || (bits <= 8 && colors > (1u << bits))) return 0;
   DWORD offset = info.biSize + colors * sizeof(RGBQUAD);
   if (info.biSize == sizeof(info) && info.biCompression == BI_BITFIELDS) offset += 12;
   if (offset >= (DWORD)dib->size) return 0;
   uint64_t stride = (((uint64_t)info.biWidth * info.biBitCount + 31) / 32) * 4;
-  if (stride * llabs((int64_t)info.biHeight) > (DWORD)dib->size - offset) return 0;
+  uint64_t required = stride * llabs((int64_t)info.biHeight);
+  if (required > (DWORD)dib->size - offset || (info.biSizeImage &&
+      (info.biSizeImage < required || info.biSizeImage > (DWORD)dib->size - offset))) return 0;
+  if (header) *header = info;
   return offset;
 }
 static IStream *dib_stream(Blob *dib) {
-  DWORD offset = dib_offset(dib);
+  DWORD offset = dib_offset(dib, NULL);
   if (!offset) return NULL;
   BITMAPFILEHEADER header = {0};
   header.bfType = 0x4d42;
@@ -383,22 +391,41 @@ static IStream *dib_stream(Blob *dib) {
   }
   return stream;
 }
-static Blob *thumbnail(Blob *image, int dib) {
-  IStream *stream = dib ? dib_stream(image) : SHCreateMemStream(image->bytes, image->size);
+// WIC may decode the pixels even when the last PNG chunk was cut off.
+// Allow HGLOBAL padding after IEND, never a partial chunk.
+static int complete_png(Blob *png) {
+  if (png->size < 8 || memcmp(png->bytes, "\x89PNG\r\n\x1a\n", 8)) return 0;
+  size_t left = png->size - 8;
+  const BYTE *p = png->bytes + 8;
+  while (left >= 12) {
+    DWORD n = ((DWORD)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+    if (n > left - 12) return 0;
+    if (!memcmp(p + 4, "IEND", 4)) return !n && !memcmp(p + 8, "\xae\x42\x60\x82", 4);
+    p += 12 + n;
+    left -= 12 + n;
+  }
+  return 0;
+}
+static IWICBitmapFrameDecode *decode(IWICImagingFactory *wic, Blob *image, int dib) {
+  IStream *stream = NULL;
+  if (dib) stream = dib_stream(image);
+  else if (complete_png(image)) {
+    IWICStream *png = NULL;
+    if (SUCCEEDED(IWICImagingFactory_CreateStream(wic, &png))) {
+      if (SUCCEEDED(IWICStream_InitializeFromMemory(png, image->bytes, image->size))) stream = (IStream *)png;
+      else IWICStream_Release(png);
+    }
+  }
   if (!stream) return NULL;
-  IWICImagingFactory *wic = factory();
   IWICBitmapDecoder *decoder = NULL;
   IWICBitmapFrameDecode *frame = NULL;
-  Blob *out = NULL;
-  if (wic && SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(wic, stream, NULL,
-                           WICDecodeMetadataCacheOnDemand, &decoder)) &&
-      SUCCEEDED(IWICBitmapDecoder_GetFrame(decoder, 0, &frame)))
-    out = encode(wic, (IWICBitmapSource *)frame, 256);
-  if (frame) IWICBitmapFrameDecode_Release(frame);
-  if (decoder) IWICBitmapDecoder_Release(decoder);
-  if (wic) IWICImagingFactory_Release(wic);
+  if (SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(wic, stream, NULL,
+                       WICDecodeMetadataCacheOnDemand, &decoder))) {
+    IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
+    IWICBitmapDecoder_Release(decoder);
+  }
   IStream_Release(stream);
-  return out;
+  return frame;
 }
 
 static UINT formats[KB_FMT_FORMATS], own, exclude, history_flag, cloud_flag;
@@ -430,7 +457,7 @@ static int allowed_content(void) {
          !IsClipboardFormatAvailable(CF_HDROP) && allowed_flag(history_flag) && allowed_flag(cloud_flag);
 }
 static int copy_part(Clip *c, int format, const void *bytes, size_t n) {
-  if (!bytes || !n || n > KB_MAX_ENTRY - c->cost) return 0;
+  if (!bytes || !n || n > part_room(c, format)) return 0;
   if (format == KB_FMT_TEXT || format == KB_FMT_URL) {
     const wchar_t *s = bytes;
     size_t bound = n / sizeof(wchar_t);
@@ -455,30 +482,99 @@ static void discard_part(Clip *c, int i) {
   c->cost -= sizeof(Blob) + c->parts[i]->size;
   free(c->parts[i]);
   c->parts[i] = NULL;
+  if (i == KB_FMT_BITMAP) c->dib_bytes = 0;
 }
 
-// Decode once when PNG works. Keep the packed DIB for older paste targets
-// only if it is well formed and fits alongside the actual preview.
+// Keep a matching original unchanged. Otherwise write top-down BGR directly
+// into the final packed DIB, including zeroed DWORD padding on every row.
+static void compatibility_dib(Clip *c, IWICBitmapSource *source, size_t preview) {
+  UINT w, h;
+  if (FAILED(IWICBitmapSource_GetSize(source, &w, &h)) || !w || !h || w > KB_MAX_PIXELS / h) {
+    if (c->parts[KB_FMT_BITMAP]) discard_part(c, KB_FMT_BITMAP);
+    return;
+  }
+  BITMAPINFOHEADER info;
+  Blob *dib = c->parts[KB_FMT_BITMAP];
+  if (dib) {
+    if (c->cost + preview <= KB_MAX_HISTORY && dib_offset(dib, &info) &&
+        (UINT)info.biWidth == w && llabs((int64_t)info.biHeight) == h) return;
+    discard_part(c, KB_FMT_BITMAP);
+  }
+  UINT stride = (3 * w + 3) & ~3u, bytes = stride * h;
+  if (sizeof(Blob) + sizeof(info) + bytes + preview > part_room(c, KB_FMT_BITMAP)) return;
+  IWICBitmapSource *bgr = NULL;
+  if (FAILED(WICConvertBitmapSource(&GUID_WICPixelFormat24bppBGR, source, &bgr))) return;
+  dib = reserve_part(c, KB_FMT_BITMAP, sizeof(info) + bytes);
+  if (dib) {
+    info = (BITMAPINFOHEADER){0};
+    info.biSize = sizeof(info);
+    info.biWidth = (LONG)w;
+    info.biHeight = -(LONG)h;
+    info.biPlanes = 1;
+    info.biBitCount = 24;
+    info.biSizeImage = bytes;
+    memcpy(dib->bytes, &info, sizeof(info));
+    BYTE *pixels = dib->bytes + sizeof(info);
+    if (FAILED(IWICBitmapSource_CopyPixels(bgr, NULL, stride, bytes, pixels)))
+      discard_part(c, KB_FMT_BITMAP);
+    else if (stride > 3 * w)
+      for (UINT y = 0; y < h; ++y) memset(pixels + y * stride + 3 * w, 0, stride - 3 * w);
+  }
+  IWICBitmapSource_Release(bgr);
+}
+
+// Buffer mode preserves every byte, including header, row padding and alpha.
+// Try once. A failed compression or shrink leaves the original intact.
+static void pack_dib(Clip *c, size_t preview) {
+  Blob *dib = c->parts[KB_FMT_BITMAP];
+  if (!dib || dib->size <= (1 << 20)) return;
+  size_t base = c->cost - dib->size + preview;
+  if (base >= KB_MAX_BITMAP_ENTRY) return;
+  size_t cap = KB_MAX_BITMAP_ENTRY - base;
+  if (cap >= (size_t)dib->size) cap = dib->size - 1;
+  COMPRESSOR_HANDLE compressor;
+  if (!CreateCompressor(COMPRESS_ALGORITHM_XPRESS, NULL, &compressor)) return;
+  Blob *work = malloc(sizeof(Blob) + cap);
+  SIZE_T n = 0;
+  int ok = work && Compress(compressor, dib->bytes, dib->size, work->bytes, cap, &n);
+  CloseCompressor(compressor);
+  Blob *packed = ok && n && n <= cap ? realloc(work, sizeof(Blob) + n) : NULL;
+  if (!packed) { free(work); return; }
+  packed->size = (int)n;
+  c->dib_bytes = dib->size;
+  c->cost -= dib->size - n;
+  c->parts[KB_FMT_BITMAP] = packed;
+  free(dib);
+}
+
+// Called on the capture worker after CloseClipboard. Never retain an image
+// without its own preview or sacrifice another representation to fit one.
 static void prepare_image(Clip *c) {
+  if (!c->parts[KB_FMT_PNG] && !c->parts[KB_FMT_BITMAP]) return;
+  IWICImagingFactory *wic = factory();
   for (int i = KB_FMT_PNG; i <= KB_FMT_BITMAP; ++i) {
     Blob *part = c->parts[i];
     if (!part) continue;
-    Blob *thumb = thumbnail(part, i == KB_FMT_BITMAP);
-    if (thumb) {
-      size_t extra = sizeof(Blob) + thumb->size;
-      Blob *dib = c->parts[KB_FMT_BITMAP];
-      if (i == KB_FMT_PNG && dib &&
-          (!dib_offset(dib) || (c->cost + extra > KB_MAX_ENTRY &&
-           c->cost - sizeof(Blob) - dib->size + extra <= KB_MAX_ENTRY)))
-        discard_part(c, KB_FMT_BITMAP);
-      if (c->cost + extra <= KB_MAX_ENTRY) {
-        c->thumb = thumb;
-        return;
+    IWICBitmapFrameDecode *frame = wic ? decode(wic, part, i == KB_FMT_BITMAP) : NULL;
+    if (frame) {
+      IWICBitmapSource *source = (IWICBitmapSource *)frame;
+      Blob *thumb = encode(wic, source, 256);
+      if (thumb) {
+        size_t extra = sizeof(Blob) + thumb->size;
+        if (i == KB_FMT_PNG) compatibility_dib(c, source, extra);
+        pack_dib(c, extra);
+        if (i == KB_FMT_PNG && c->parts[KB_FMT_BITMAP] && c->cost + extra > KB_MAX_BITMAP_ENTRY)
+          discard_part(c, KB_FMT_BITMAP);
+        size_t limit = c->parts[KB_FMT_BITMAP] ? KB_MAX_BITMAP_ENTRY : KB_MAX_ENTRY;
+        if (c->cost + extra <= limit) c->thumb = thumb;
+        else free(thumb);
       }
-      free(thumb);
+      IWICBitmapFrameDecode_Release(frame);
     }
+    if (c->thumb) break;
     discard_part(c, i);
   }
+  if (wic) IWICImagingFactory_Release(wic);
 }
 
 static void set_source(Clip *c, const wchar_t *path, const wchar_t *description) {
@@ -534,7 +630,7 @@ static void observe(void) {
     if (!formats[i] || !IsClipboardFormatAvailable(formats[i]) || seq != GetClipboardSequenceNumber()) continue;
     HANDLE h = GetClipboardData(formats[i]);
     SIZE_T size = h ? GlobalSize(h) : 0;
-    if (!size || size > KB_MAX_ENTRY - c->cost) continue;
+    if (!size || size > part_room(c, i)) continue;
     void *bytes = GlobalLock(h);
     if (bytes) {
       copy_part(c, i, bytes, size);
@@ -765,14 +861,30 @@ static int try_paste(int initial) {
 }
 int kb_retry_paste(void) { return try_paste(0); }
 
-static HGLOBAL transferable(const void *bytes, size_t n) {
-  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, n);
+// Expand directly into the final clipboard allocation before opening the
+// clipboard. Only the capture worker sets the expected length, never input.
+static HGLOBAL transfer_data(const void *bytes, size_t n, size_t expanded) {
+  if (expanded && (expanded <= n || expanded > KB_MAX_HISTORY)) return NULL;
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, expanded ? expanded : n);
   if (!mem) return NULL;
   void *dst = GlobalLock(mem);
   if (!dst) { GlobalFree(mem); return NULL; }
-  memcpy(dst, bytes, n);
+  int ok = 1;
+  if (expanded) {
+    DECOMPRESSOR_HANDLE decoder;
+    SIZE_T written = 0;
+    ok = CreateDecompressor(COMPRESS_ALGORITHM_XPRESS, NULL, &decoder);
+    if (ok) {
+      ok = Decompress(decoder, (void *)bytes, n, dst, expanded, &written) && written == expanded;
+      CloseDecompressor(decoder);
+    }
+  } else memcpy(dst, bytes, n);
   GlobalUnlock(mem);
+  if (!ok) { GlobalFree(mem); return NULL; }
   return mem;
+}
+static HGLOBAL transferable(const void *bytes, size_t n) {
+  return transfer_data(bytes, n, 0);
 }
 static int owns_write(DWORD sequence) {
   return sequence && GetClipboardOwner() == listener && sequence == GetClipboardSequenceNumber();
@@ -786,7 +898,7 @@ static int restore(Clip *c, int plain, int paste, Target before) {
   for (int i = 0; i < KB_FMT_FORMATS; ++i) {
     Blob *part = c->parts[i];
     if (!part || (plain && i != KB_FMT_TEXT)) continue;
-    copies[i] = transferable(part->bytes, part->size);
+    copies[i] = transfer_data(part->bytes, part->size, i == KB_FMT_BITMAP ? c->dib_bytes : 0);
     if (!copies[i]) goto done;
   }
   if (!OpenClipboard(listener)) goto done;

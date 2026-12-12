@@ -3,7 +3,6 @@
 // on a quiet bar, the key hints at the foot, the action menu over its right corner; the clipboard's history, a quick
 // link's form and the settings shown in the same frame.
 
-import "icons"
 import "paint"
 import "signals"
 import "ui"
@@ -103,18 +102,29 @@ fn brand_mark(parent : view::View, size : Double, mono~ : Bool = false) -> Unit 
   })
 }
 
-/// A key's cap, as small as the words beside it.
-fn keycap(parent : view::View, text : () -> String) -> Unit {
+fn key_glyph(parent : view::View, name : String, ink : () -> Int64) -> Unit {
+  glyph_node(parent, name, size=14.0, ink=ink)
+    .says(Some(view::said(view::Role::Image, label=if name == "enter" { "Enter" } else { "Command" })))
+}
+
+/// Only shortcuts opt into symbols. A link's trigger is always literal text.
+fn keycap(parent : view::View, text : () -> String, glyph~ : String = "") -> Unit {
   parent.box(fn(c : view::View) {
-    c.padding((4.0, 0.0, 4.0, 0.0)).height(18.0).align_items(view::Along::Middle)
+    c.height(18.0).align_items(view::Along::Middle)
       .min_width(18.0)
       .lies_along(view::Lies::Middle)
       .radius(4.0)
       .ground(fn() { pal().cap })
       .edge(fn() { (1.0, pal().cap_edge) })
-    c.box(fn(w : view::View) {
-      w.max_width(90.0).words(text, look=look(11.0, weight=500)).ellipsis_past(true).ink(fn() { pal().muted })
-    })
+    if glyph != "" {
+      c.width(18.0).rigid()
+      key_glyph(c, glyph, fn() { pal().muted })
+    } else {
+      c.padding((4.0, 0.0, 4.0, 0.0))
+      c.box(fn(w : view::View) {
+        w.max_width(90.0).words(text, look=look(11.0, weight=500)).ellipsis_past(true).ink(fn() { pal().muted })
+      })
+    }
   })
 }
 
@@ -131,7 +141,13 @@ fn shortcut_caps(keys : String, mac : Bool) -> Array[String] {
 
 fn keycaps(parent : view::View, caps : () -> Array[String]) -> Unit {
   parent.each(caps, fn(c : String) { c }, fn(v : view::View, c : signals::Signal[String]) {
-    keycap(v, fn() { c.get() })
+    // Each cap is keyed by the key itself, including after a remap.
+    let glyph = match signals::untracked(fn() { c.get() }) {
+      "Enter" | "↵" => "enter"
+      "⌘" => "command"
+      _ => ""
+    }
+    keycap(v, fn() { c.get() }, glyph=glyph)
   }, at_once=true)
 }
 
@@ -292,7 +308,7 @@ fn top_bar(root : view::View, k : Kite) -> Unit {
               .radius(5.0).ground(fn() { if back.pointed() { pal().bar } else { pal().tile } })
               .says(Some(view::said(view::Role::Button, label="返回")))
               .on_press(fn() { k.open_page(Page::Search) })
-            icons::icon_node(back, "arrow-left", size=16.0, ink=fn() { pal().muted }) |> ignore
+            glyph_node(back, "arrow-left", size=16.0, ink=fn() { pal().muted }) |> ignore
           })
         }
       }, at_once=true)
@@ -494,7 +510,7 @@ fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
 
 fn tile_color(icon : String) -> Int64 {
   match icon {
-    "copy" => 0xE37A35FFL
+    "copy" => 0xD97331FFL
     "link" | "globe" => 0x795BE6FFL
     "settings" => 0x717884FFL
     "close" => 0xB25151FFL
@@ -509,11 +525,11 @@ fn item_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
     slot.pick(
       fn() {
         let _ = k.icons.get()
-        let key = r().image
-        key != "" && ui::has_image(key)
+        let item = r()
+        (item.image != "" && ui::has_image(item.image), item.kind, item.icon)
       },
-      fn(v : view::View, has : Bool) {
-        let kind = signals::untracked(fn() { r().kind })
+      fn(v : view::View, state : (Bool, String, String)) {
+        let (has, kind, icon) = state
         if has {
           v.box(fn(img : view::View) {
             img.width(22.0).height(22.0)
@@ -522,13 +538,13 @@ fn item_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
         } else {
           v.box(fn(tile : view::View) {
             tile.width(22.0).height(22.0).radius(5.0).lies_along(view::Lies::Middle).align_items(view::Along::Middle)
-              .ground(fn() { if kind == "app" { pal().tile } else { tile_color(r().icon) } })
+              .ground(fn() { if kind == "app" { pal().tile } else { tile_color(icon) } })
             if kind == "app" {
               tile.box(fn(w : view::View) {
                 w.words(fn() { initial(r().title) }, look=look(13.0, weight=600)).ink(fn() { pal().muted })
               })
             } else {
-              icons::icon_node(tile, signals::untracked(fn() { r().icon }), size=15.0, ink=fn() { 0xFFFFFFFFL }) |> ignore
+              glyph_node(tile, icon, size=15.0, ink=fn() { 0xFFFFFFFFL }) |> ignore
             }
           })
         }
@@ -574,7 +590,7 @@ fn clips_off(v : view::View, k : Kite) -> Unit {
   v.box(fn(t : view::View) {
     t.width(40.0).height(40.0).radius(10.0).lies_along(view::Lies::Middle).align_items(view::Along::Middle)
       .ground(fn() { pal().tile })
-    icons::icon_node(t, "copy", size=20.0, ink=fn() { pal().muted }) |> ignore
+    glyph_node(t, "copy", size=20.0, ink=fn() { pal().muted }) |> ignore
   })
   v.box(fn(w : view::View) {
     w.words("剪贴板历史未开启", look=look(15.0, weight=600)).ink(fn() { pal().ink })
@@ -606,13 +622,13 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
               k.field.let_go()
               menu.set(0)
             })
-          icons::icon_node(b, "more-vertical", size=16.0, ink=fn() { pal().muted }) |> ignore
+          glyph_node(b, "more-vertical", size=16.0, ink=fn() { pal().muted }) |> ignore
         } else {
           let icon = if page == Page::Clips { "copy" } else { "link" }
           b.row(true).padding((4.0, 0.0, 0.0, 0.0))
           b.box(fn(tile : view::View) {
             tile.fixed(18.0, 18.0).center().radius(4.0).ground(tile_color(icon))
-            icons::icon_node(tile, icon, size=13.0, ink=fn() { 0xFFFFFFFFL }) |> ignore
+            glyph_node(tile, icon, size=13.0, ink=fn() { 0xFFFFFFFFL }) |> ignore
           })
         }
       }, at_once=true)
@@ -653,15 +669,19 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
         .on_press(fn() { k.choose("default") })
       hint(h, fn() { primary_words(k) }, fn() { ["↵"] }, primary=true)
     }, at_once=true)
-    f.show(fn() { primary_words(k) != "" && actions_hinted(k) }, fn(sep : view::View) {
-      sep.width(1.0).height(12.0).ground(fn() { pal().edge })
-    }, at_once=true)
-    f.show(fn() { actions_hinted(k) }, fn(h : view::View) {
-      h.rigid().height(26.0).padding((8.0, 0.0, 6.0, 0.0)).radius(8.0).lies_along(view::Lies::Middle)
-        .ground(fn() { if k.actions_open.get() || h.pointed() { pal().bar } else { 0L } })
-        .says(fn() { Some(view::said(view::Role::Button, label="操作", expanded=k.actions_open.get(), haspopup=view::SaidPopup::Menu)) })
-        .on_press(fn() { k.toggle_actions() })
-      hint(h, fn() { "操作" }, fn() { if k.sys.mac { ["⌘", "K"] } else { ["Ctrl", "K"] } })
+    f.show(fn() { actions_hinted(k) }, fn(group : view::View) {
+      group.rigid().row(true).gap(12.0).align_items(view::Along::Middle)
+      let highlighted = fn() { k.actions_open.get() || group.pointed_in() }
+      group.show(fn() { primary_words(k) != "" }, fn(sep : view::View) {
+        sep.width(1.0).height(12.0).ground(fn() { if highlighted() { 0L } else { pal().edge } })
+      }, at_once=true)
+      group.box(fn(h : view::View) {
+        h.rigid().height(26.0).padding((8.0, 0.0, 6.0, 0.0)).radius(8.0).lies_along(view::Lies::Middle)
+          .ground(fn() { if highlighted() { pal().bar } else { 0L } })
+          .says(fn() { Some(view::said(view::Role::Button, label="操作", expanded=k.actions_open.get(), haspopup=view::SaidPopup::Menu)) })
+          .on_press(fn() { k.toggle_actions() })
+        hint(h, fn() { "操作" }, fn() { if k.sys.mac { ["⌘", "K"] } else { ["Ctrl", "K"] } })
+      })
     }, at_once=true)
   })
 }
@@ -733,7 +753,7 @@ fn kite_menu(layer : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit 
           .ground(fn() { if menu.get() == i { pal().bar } else if a.pointed() { pal().tile } else { 0L } })
           .says(fn() { Some(view::said(view::Role::Button, label=cmd.title, selected=menu.get() == i)) })
           .on_press(fn() { menu_choose(k, menu, cmd.id) })
-        icons::icon_node(a, cmd.icon, size=15.0, ink=fn() { pal().muted }) |> ignore
+        glyph_node(a, cmd.icon, size=15.0, ink=fn() { pal().muted }) |> ignore
         a.box(fn(w : view::View) { w.words(cmd.title, look=look(13.0)).ink(fn() { pal().ink }) })
       })
     }
@@ -817,9 +837,12 @@ fn action_row(a : view::View, k : Kite, e : signals::Signal[(Int, Act)]) -> Unit
     .ground(fn() { if on() { pal().bar } else if a.pointed() { pal().tile } else { 0L } })
     .says(fn() { Some(view::said(view::Role::Button, label=act().title, selected=on())) })
     .on_press(fn() { k.run_act(e.get().1.id) })
-  icons::icon_node(a, signals::untracked(fn() { act().icon }), size=16.0, ink=fn() {
-    if act().danger { pal().danger } else { pal().ink }
-  }) |> ignore
+  a.pick(fn() { act().icon }, fn(slot : view::View, icon : String) {
+    slot.fixed(16.0, 16.0)
+    glyph_node(slot, icon, size=16.0, ink=fn() {
+      if act().danger { pal().danger } else { pal().ink }
+    }) |> ignore
+  }, at_once=true)
   a.box(fn(w : view::View) {
     w.fill().words(fn() { act().title }, look=look(14.0, weight=500)).ink(fn() { if act().danger { pal().danger } else { pal().ink } })
   })

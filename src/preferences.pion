@@ -1,4 +1,3 @@
-import "icons"
 import "signals"
 import "ui"
 import "view"
@@ -86,10 +85,18 @@ fn hotkey_button(parent : view::View, k : Kite, which : String) -> Unit {
       .on_press(fn() { k.start_recording(which) })
     b.pick(rec, fn(w : view::View, recording : Bool) {
       if !recording {
-        w.words(fn() {
+        w.pick(fn() {
           let s = k.settings.get()
           hotkey_label(if which == "launcher" { s.launcher_key } else { s.clip_key }, k.sys.mac)
-        }, look=look(13.0, weight=500)).ink(fn() { pal().ink })
+        }, fn(label : view::View, text : String) {
+          let enter = k.sys.mac && text.ends_with("↵")
+          label.row(true).align_items(view::Along::Middle)
+          label.box(fn(prefix : view::View) {
+            prefix.words(if enter { text.slice(0, text.length() - "↵".length()) } else { text },
+              look=look(13.0, weight=500)).ink(fn() { pal().ink })
+          })
+          if enter { key_glyph(label, "enter", fn() { pal().ink }) }
+        }, at_once=true)
         return
       }
       // Let the host deliver Alt and editing shortcuts as keys only while
@@ -150,10 +157,10 @@ fn settings_title(v : view::View, k : Kite) -> Unit {
     })
     header.box(fn(close : view::View) {
       close.fixed(44.0, 32.0).center()
-        .ground(fn() { if close.pointed() { pal().danger } else { 0L } })
+        .ground(fn() { if close.pointed() { light_pal.danger } else { 0L } })
         .says(Some(view::said(view::Role::Button, label="关闭设置")))
         .on_press(fn() { k.open_page(Page::Search) })
-      icons::icon_node(close, "close", size=15.0, ink=fn() {
+      glyph_node(close, "close", size=15.0, ink=fn() {
         if close.pointed() { 0xFFFFFFFFL } else { pal().ink }
       }) |> ignore
     })
@@ -182,7 +189,7 @@ fn settings_jump(nav : view::View, group : view::View, active : signals::Signal[
     row.box(fn(tile : view::View) {
       tile.fixed(18.0, 18.0).center().radius(4.0)
         .ground(tile_color(if icon == "key" { "settings" } else { icon }))
-      icons::icon_node(tile, icon, size=13.0, ink=fn() { 0xFFFFFFFFL }) |> ignore
+      glyph_node(tile, icon, size=13.0, ink=fn() { 0xFFFFFFFFL }) |> ignore
     })
     row.box(fn(t : view::View) {
       t.words(title, look=look(13.0)).ink(fn() { pal().ink })
@@ -245,7 +252,7 @@ fn settings_links(group : view::View, k : Kite) -> Unit {
           h.rigid()
           keycap(h, fn() { l.get().trigger })
         }, at_once=true)
-        icons::icon_node(c, "edit", size=13.0, ink=fn() { pal().faint }) |> ignore
+        glyph_node(c, "edit", size=13.0, ink=fn() { pal().faint }) |> ignore
       },
       at_once=true,
     )
@@ -256,7 +263,7 @@ fn settings_links(group : view::View, k : Kite) -> Unit {
         .says(Some(view::said(view::Role::Button, label="新建快捷链接")))
         .focusable(true).focus_ring_theme()
         .on_press(fn() { k.command("cmd:new-link") })
-      icons::icon_node(add, "plus", size=14.0, ink=fn() { pal().muted }) |> ignore
+      glyph_node(add, "plus", size=14.0, ink=fn() { pal().muted }) |> ignore
       add.box(fn(w : view::View) {
         w.words("新建快捷链接", look=look(13.0)).ink(fn() { pal().muted })
       })

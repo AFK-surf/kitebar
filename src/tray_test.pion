@@ -1,0 +1,46 @@
+import "codec"
+import "collections"
+
+fn tray_object(json : codec::Json) -> collections::OrderedMap[String, codec::Json] {
+  match json {
+    codec::Json::Object(o) => o
+    _ => panic("expected a tray menu object")
+  }
+}
+
+fn checked_tray(mac : Bool) -> collections::OrderedMap[String, codec::Json] {
+  let tray = match codec::parse_json(tray_menu(mac)) {
+    Ok(codec::Json::Array(menus)) if menus.length() == 1 => tray_object(menus[0])
+    _ => panic("expected one tray menu")
+  }
+  debug_assert(jstr(tray, "role", "") == "tray" && jstr(tray, "tooltip", "") == "Kitebar", "tray identity")
+  let items = match tray.get("items") {
+    Some(codec::Json::Array(xs)) => xs
+    _ => panic("expected tray items")
+  }
+  debug_assert(items.length() == 5, "tray menu length")
+  let titles = ["打开 Kitebar", "剪贴板历史", "设置…"]
+  let actions = ["open", "clips", "settings"]
+  for i in 0..<actions.length() {
+    let item = tray_object(items[i])
+    debug_assert(jstr(item, "title", "") == titles[i] && jstr(item, "action", "") == actions[i], titles[i])
+  }
+  debug_assert(jbool(tray_object(items[3]), "separator", false), "separator before quit")
+  let quit = tray_object(items[4])
+  debug_assert(jstr(quit, "title", "") == "退出 Kitebar" && jstr(quit, "role", "") == "quit", "native quit")
+  tray
+}
+
+test "macOS tray opts in to the paper plane menu" {
+  let tray = checked_tray(true)
+  debug_assert(jbool(tray, "macos", false), "macOS requires explicit tray opt-in")
+  debug_assert(jstr(tray, "symbol", "") == "paperplane.fill" && jstr(tray, "title", "?") == "", "symbol only")
+  debug_assert(tray.get("left").is_none() && tray.get("right").is_none(), "native menu clicks")
+}
+
+test "Windows tray keeps primary activation and the secondary menu" {
+  let tray = checked_tray(false)
+  debug_assert(tray.get("macos").is_none() && tray.get("symbol").is_none(), "no macOS options")
+  debug_assert(jstr(tray, "title", "") == "Kitebar", "Windows title")
+  debug_assert(jstr(tray, "left", "") == "event" && tray.get("right").is_none(), "primary event and secondary menu")
+}

@@ -1,0 +1,82 @@
+import "ui"
+
+// Queries and sample names come from Raycast's official Windows onboarding
+// app-launcher and quicklinks demos. Only Kitebar runs here, with Windows
+// bindings on either host. These six tasks do not estimate an overall hit rate.
+test "comparison replay of six Windows queries with two usage histories" (world : World) {
+  let apps : Array[(String, String)] = []
+  for name in ["Claude", "Comet", "Component Services", "Copilot", "Cursor",
+      "Microsoft 365 Copilot", "OneDrive", "Power Automate", "PowerPoint", "PowerShell",
+      "Slack", "Spotify", "Visual Studio Code", "Windows PowerShell ISE", "Windows PowerShell ISE (x86)"] {
+    apps.push((name, "C:\\Test\\" + name + ".lnk"))
+  }
+  let mut base = default_settings()
+  for i, name in ["Movies", "Photos", "Downloads", "Dev Folder", "ATP Singles Rankings",
+      "#team-design", "#weekly-updates", "Raycast GitHub Repo", "Website GitHub Repo"] {
+    base = settings_with_link(base, Link::{ id: "", name, trigger: "", url: "https://example.com/\{i}" })
+  }
+  debug_assert(apps.length() == 15 && base.links.length() == 13 && base.uses.length() == 0, "15 apps, 4 default and 9 sample links")
+  io_println(world, "history\tquery\ttarget\tfirst\tfirst_id\trank\tdown\thits\tinput_chars\tresult_titles")
+  for history in ["none", "PowerShell_once"] {
+    let seed = if history == "none" { base } else { settings_used(base, "app:C:\\Test\\PowerShell.lnk") }
+    for pair in [("copi", "Copilot"), ("vsc", "Visual Studio Code"), ("power", "PowerShell"),
+        ("#", "#team-design"), ("movies", "Movies"), ("downloads", "Downloads")] {
+      let (q, target) = pair
+      let calls = Calls::new([])
+      let mut target_id = ""
+      for app in apps {
+        if app.0 == target { target_id = "app:" + app.1 }
+      }
+      for link in base.links {
+        if link.name == target { target_id = "link:" + link.id }
+      }
+      debug_assert(target_id != "", "catalogue contains \{target}")
+      let k = Kite::new(fixture_sys(calls, mac=false), fn(cmd : Cmd) {
+        match cmd {
+          Cmd::Launch(_) => debug_assert(false, "no application launched")
+          _ => ()
+        }
+      })
+      k.event(Ev::Settings(settings_text(seed)))
+      k.event(Ev::Apps(apps_text(apps)))
+      let t = panel_tester(k)
+      debug_assert(k.query.get() == "" && k.field.text() == "" && k.field.focused(), "start from an empty editor")
+      debug_assert(k.apps.get() == apps && k.settings.get() == seed && seed.links == base.links, "fixture intact")
+      debug_assert(k.rows.get().length() == apps.length() + seed.links.length() + builtins(false).length(), "all builtins retained")
+      for i in 0..<q.length() {
+        t.type_text(q.slice(i, i + 1))
+        t.frame(ms=16.0)
+        debug_assert(k.query.get() == q.slice(0, i + 1), "ASCII prefix echoed by the actual field")
+      }
+      let rows = k.rows.get()
+      let first = cur(k, title=true)
+      let first_id = cur(k)
+      debug_assert(k.selected.get() == 0 && rows.length() > 0 && rows[0].id == first_id, "first result selected")
+      let mut rank = 0
+      let mut titles = ""
+      for i, row in rows {
+        if rank == 0 && row.id == target_id && row.title == target { rank = i + 1 }
+        if i > 0 { titles = titles + " | " }
+        titles = titles + row.title
+      }
+      debug_assert(rank > 0, "\{history}: \{q} finds \{target}")
+      if history == "PowerShell_once" && q == "power" {
+        debug_assert(rank == 1, "one use brings PowerShell to the top")
+      }
+      let mut down = 0
+      while cur(k) != target_id && down < rows.length() {
+        t.key(ui::key_code_down)
+        t.frame(ms=16.0)
+        down += 1
+      }
+      debug_assert(cur(k) == target_id && cur(k, title=true) == target, "Down reaches the exact target")
+      debug_assert(down == rank - 1 && k.selected.get() == down, "one Down per row")
+      debug_assert(k.apps.get() == apps && k.settings.get() == seed && k.shown.get() && k.query.get() == q, "catalogue and history unchanged")
+      for line in calls.log {
+        debug_assert(!line.starts_with("open ") && !line.starts_with("reveal "), "no URL or file opened")
+      }
+      io_println(world, "\{history}\t\{q}\t\{target}\t\{first}\t\{first_id}\t\{rank}\t\{down}\t\{rows.length()}\t\{q.length()}\t\{titles}")
+      t.dispose()
+    }
+  }
+}
