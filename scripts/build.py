@@ -168,7 +168,8 @@ def windows_tests(pionc, env):
     with tempfile.TemporaryDirectory(dir=OUT) as temp:
         shots = Path(temp) / "shots"
         shots.mkdir()
-        run_pion(pionc, "test", ".", "shots",
+        run_pion(pionc, "test", "--package", "engine", "--package", "desktop",
+                 "--package", "kitebar", "--package", "kitebar_shots", "shots",
                  env=dict(env, MBUI_NO_SINGLE_INSTANCE="1", KITEBAR_SHOTS=str(shots)))
         for page in ("01-suggestions", "03-link", "10-keys", "11-actions"):
             for mode in ("light", "dark"):

@@ -208,11 +208,41 @@ static void test_parts(void) {
   puts("Win32 native Unicode, rich text, WIC clipboard images and focus identity passed");
 }
 
+static void test_join(void) {
+  static const struct { const wchar_t *base, *file, *expected; } cases[] = {
+    {L"C:\\Temp\\", L"Fixture", L"C:\\Temp\\Fixture"},
+    {L"C:\\Apps", L"Test.lnk", L"C:\\Apps\\Test.lnk"},
+    {L"C:\\", L"Test.lnk", L"C:\\Test.lnk"},
+    {L"C:\\Apps\\\\", L"*", L"C:\\Apps\\*"},
+    {L"C:\\Apps/", L"*", L"C:\\Apps\\*"},
+    {L"\\\\server\\share\\", L"Test.lnk", L"\\\\server\\share\\Test.lnk"},
+    {L"shell:AppsFolder", L"Fixture!App", L"shell:AppsFolder\\Fixture!App"}
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    wchar_t *path = join(cases[i].base, cases[i].file);
+    assert(path && !wcscmp(path, cases[i].expected));
+    free(path);
+  }
+  wchar_t *file = calloc(32765, sizeof(wchar_t));
+  assert(file);
+  wmemset(file, L'x', 32764);
+  assert(!join(L"C:\\", file));
+  file[32763] = 0;
+  wchar_t *path = join(L"C:\\", file);
+  assert(path && wcslen(path) == 32766 && !wcscmp(path + 3, file));
+  free(path);
+  free(file);
+  puts("join: temp, directory, root, trailing separators, UNC, AppsFolder and NUL limit passed");
+}
+
 static void test_local_files(void) {
   GUID guid;
   wchar_t temp[MAX_PATH], name[40];
-  assert(GetTempPathW(MAX_PATH, temp) && SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(&guid, name, 40));
+  DWORD n = GetTempPathW(MAX_PATH, temp);
+  assert(n && n < MAX_PATH && temp[n - 1] == L'\\');
+  assert(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(&guid, name, 40));
   wchar_t *dir = join(temp, name);
+  assert(dir && !wcsncmp(dir, temp, n) && !wcscmp(dir + n, name));
   assert(dir && write_settings(dir, "{}", 2));
   assert(write_settings(dir, "{\"ok\":1}", 8));
   assert(!write_settings(dir, "", KB_MAX_SETTINGS + 1));
@@ -255,6 +285,7 @@ int main(void) {
   test_focus_transitions();
   test_labels();
   test_parts();
+  test_join();
   test_local_files();
   CoUninitialize();
   return 0;

@@ -59,6 +59,8 @@ done:
 
 static wchar_t *join(const wchar_t *base, const wchar_t *file) {
   size_t n = wcslen(base), m = wcslen(file);
+  // GetTempPathW includes a separator. Trim only at the join boundary.
+  while (n && (base[n - 1] == L'\\' || base[n - 1] == L'/')) --n;
   if (n + m + 2 > 32767) return NULL;
   wchar_t *path = malloc((n + m + 2) * sizeof(wchar_t));
   if (!path) return NULL;

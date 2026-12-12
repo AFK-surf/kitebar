@@ -9,11 +9,25 @@ rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/base64"
 
 [[package]]
+name = "crypto"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:crypto-v0.8.1"
+rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
+subdir = "packages/crypto"
+
+[[package]]
 name = "dmath"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:dmath-v0.1.0"
 rev = "1810d97be2f8ab2a61c05554fd83060c594729b6"
 subdir = "packages/dmath"
+
+[[package]]
+name = "flate"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:flate-v0.1.3"
+rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
+subdir = "packages/flate"
 
 [[package]]
 name = "jpeg"

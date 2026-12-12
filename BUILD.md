@@ -58,7 +58,13 @@ KITEBAR_SHOTS="$PWD/out/shots" pionc run shots
 
 The separate `shots/` program uses Invar's offscreen renderer to draw the app's panel with synthetic data in light and dark modes at 3×. Set `KITEBAR_FILM=1` in the same command to also write a 60 fps interaction recording to `Kitebar.mp4`, or `KITEBAR_FILM=only` for video alone. The packaged app does not run this program.
 
-Windows CI runs `pionc test . shots` with `KITEBAR_SHOTS` pointing to an empty temporary directory. The picture test renders only on Windows with a nonempty destination. The driver checks the PNGs and publishes the complete set to `out/windows-shots` before building the release. It compiles the smoke observer alongside the tests. macOS CI runs `pionc test .` to skip the Windows picture test.
+Windows CI uses `shots` as the only test root so Pion resolves the shared dependencies once. It selects the four packages explicitly and points `KITEBAR_SHOTS` at an empty temporary directory.
+
+```sh
+pionc test --package engine --package desktop --package kitebar --package kitebar_shots shots
+```
+
+The picture test renders only on Windows with a nonempty destination. The driver checks the PNGs and publishes the complete set to `out/windows-shots` before building the release. It compiles the smoke observer alongside the tests. macOS CI runs `pionc test .` to skip the Windows picture test.
 
 Use `pionc check shots` to check the picture program or `pionc run shots` to run it independently. On Windows, it renders the same panel with synthetic applications, shortcut paths and clipboard entries. Invar uses DirectWrite and a Direct3D 11 WARP offscreen device. The Windows path writes PNG files directly from the rendered pixels. The Mac film path stays separate.
 
