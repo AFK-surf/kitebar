@@ -27,9 +27,9 @@ Invar supplies WinMain and the Windows GUI subsystem. The root manifest links re
 
 ## Verification
 
-The `Desktop` workflow runs on pull requests and main. On each hosted OS, `scripts/build.py --ci` runs engine, desktop, app and platform tests, then unpacks the archive. It starts that copy with `KITEBAR_SMOKE=1`, checks visible → hidden → visible via OS window geometry scoped to the child PID and requires a clean exit. The normal build does not start the app.
+The `Desktop` workflow runs on pull requests and main. On each hosted OS, `scripts/build.py --ci` runs the engine, desktop and app tests in one Pion invocation alongside native fixture compilation and unit tests. It then builds and unpacks the release archive. It starts that copy with `KITEBAR_SMOKE=1`, checks visible → hidden → visible via OS window geometry scoped to the child PID and requires a clean exit. The normal build does not start the app.
 
-Further integration tests run only on disposable GitHub-hosted runners. The Mac fixture opens its own destination window and a separate panel, checks focus restoration and uses a private pasteboard. Windows tests exercise clipboard and foreground handover using synthetic data, then start a freshly extracted copy of `Kitebar.exe` to check global hotkeys. **These Windows tests replace the clipboard and must never run on a workstation.**
+Further integration tests run only on disposable GitHub-hosted runners. The Mac fixture opens its own destination window and a separate panel, checks focus restoration and uses a private pasteboard. Windows tests exercise clipboard and foreground handover using synthetic data, then start the same unpacked copy of `Kitebar.exe` to check global hotkeys. **These Windows tests replace the clipboard and must never run on a workstation.**
 
 For isolated search checks, with the verified compiler on PATH, use
 
@@ -51,6 +51,10 @@ KITEBAR_SHOTS="$PWD/out/shots" pionc run shots
 ```
 
 The separate `shots/` program uses Invar's offscreen renderer to draw the app's panel with synthetic data in light and dark modes at 3×. Set `KITEBAR_FILM=1` in the same command to also write a 60 fps interaction recording to `Kitebar.mp4`, or `KITEBAR_FILM=only` for video alone. The packaged app does not run this program.
+
+On Windows, the hosted job runs `pionc run shots` with `KITEBAR_SHOTS` set to an empty directory. It reuses the test compilation cache while the release build runs. The program renders the same panel with synthetic Windows applications, shortcut paths and clipboard entries. Invar uses DirectWrite and a Direct3D 11 WARP offscreen device. The Windows path writes PNG files directly from the rendered pixels. The Mac film path stays separate.
+
+The `Kitebar-Windows-x64-3x` artifact contains eight 2040 × 1320 PNGs covering suggestions, `gh invar`, shortcut settings and clipboard actions in both themes. The pictures are separate from the application archive. They show the panel only, without the Windows desktop.
 
 ## Assets and notices
 

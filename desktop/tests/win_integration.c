@@ -129,6 +129,8 @@ static void check_clipboard(void) {
   char *expected = utf8(sample);
   CHECK(expected && !strcmp(expected, kb_first(r, 0)));
   free(expected);
+  const char *source = kb_second(r, 0);
+  CHECK(*source && (strlen(source) < 4 || _stricmp(source + strlen(source) - 4, ".exe")));
   int id = kb_id(r, 0);
   kb_release(r);
   kb_capture();

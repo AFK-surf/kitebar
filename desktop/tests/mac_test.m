@@ -1,6 +1,22 @@
 #import "../native/mac.m"
 #include "history.h"
 
+static void test_focus(void) {
+  NSObject *window = [NSObject new], *field = [NSObject new], *other = [NSObject new];
+  rememberedWindow = window;
+  assert(observed_focus(YES, YES, window, field) == KB_OTHER);
+  rememberedField = field;
+  assert(observed_focus(NO, NO, nil, nil) == KB_RETURNING);
+  assert(observed_focus(YES, YES, window, nil) == KB_ARRIVING);
+  assert(observed_focus(YES, YES, nil, field) == KB_ARRIVING);
+  assert(observed_focus(YES, NO, window, field) == KB_ARRIVING);
+  assert(observed_focus(NO, NO, other, nil) == KB_OTHER);
+  assert(observed_focus(YES, YES, window, other) == KB_OTHER);
+  assert(observed_focus(YES, YES, window, field) == KB_READY);
+  cancel_paste();
+  puts("incomplete capture, returning focus, changed window and field guards passed");
+}
+
 static void test_pasteboard(void) {
   NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
   assert([pb setString:@"before" forType:NSPasteboardTypeString]);
@@ -66,6 +82,7 @@ static void test_pasteboard(void) {
   [pb clearContents];
   assert([pb setString:@"changed" forType:NSPasteboardTypeString]);
   NSInteger changed = pb.changeCount;
+  assert(!owns_write(pb, changed) && !owns_write(pb, attempt.written));
   assert(kb_retry_paste() == 1 && kb_retry_paste() == 1 && pb.changeCount == changed);
   assert([[pb stringForType:NSPasteboardTypeString] isEqual:@"changed"]);
   reset_monitor(0, 0);
@@ -77,6 +94,7 @@ static void test_pasteboard(void) {
 int main(void) {
   @autoreleasepool {
     test_history();
+    test_focus();
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *finder = @"/System/Library/CoreServices/Finder.app";
     NSString *utilities = @"/System/Applications/Utilities";

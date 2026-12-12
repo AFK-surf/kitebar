@@ -1,5 +1,6 @@
 // The panel's main paths on the fixture system (demo.pion): nothing of the machine touched.
 
+import "hostapi"
 import "signals"
 import "ui"
 import "view"
@@ -288,6 +289,13 @@ test "many long quick links scroll in the settings and stay in the panel" {
   k.open_page(Page::Settings)
   t.frame(ms=16.0)
   debug_assert(t.scroll_faults().length() == 0, "no scroll faults")
+  for _ in 0..<(k.settings.get().links.length() + 4) {
+    t.tab()
+    t.frame(ms=16.0)
+  }
+  debug_assert(focused_label(t) == "新建快捷链接", "Tab reaches add after the last link")
+  let (_, y, _, h) = t.get(view::Role::Button, label="新建快捷链接").rect
+  debug_assert(y > 0.0 && y + h <= panel_h - 70.0, "focus scrolled into view at \{y}")
   t.assert_ui_craft()
   w.close()
   t.dispose()
@@ -769,4 +777,178 @@ test "paste retry distinguishes immediate copy from losing clipboard ownership o
     k.event(Ev::Waited(waits[1]))
     debug_assert(has(calls.log, "notify 未自动粘贴，请先确认剪贴板") && !has(calls.log, hint), "no stale shortcut")
   }
+}
+
+test "desktop Windows launch focus cannot summon before the first frame" {
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), capture_target: fn() {
+    debug_assert((hostapi::window_state_id(0) & 3) == 0, "capture only after the host is hidden")
+    calls.log.push("capture")
+  } }
+  let k = Kite::new(sys, fn(_c : Cmd) { () })
+  let started = signals::ref_new(false)
+  let t = ui::Tester::tree(fn(root : view::View) { first_window(root, k, started) }, platform=3, windows_beside=true)
+  t.set_window_state(0, true, false)
+  t.draw()
+  t.set_window_state(0, true, true)
+  t.draw()
+  debug_assert(!k.shown.get() && calls.log.length() == 0, "the startup focus must not be taken for a reopen")
+  start_panel(k)
+  started.v = true
+  t.draw()
+  debug_assert(t.window_lifecycle().contains("window_hide:0") && !ui::window_visible_of(0), "host hidden in first frame")
+  debug_assert(calls.log == ["capture", "show"], "summoned once")
+  k.key(ui::key_escape, 0) |> ignore
+  t.draw()
+  debug_assert(!k.shown.get() && calls.log == ["capture", "show", "hide"], "Escape stays dismissed")
+  t.reopen_app()
+  t.draw()
+  debug_assert(k.shown.get() && !ui::window_visible_of(0), "second launch reopens panel only")
+  debug_assert(calls.log == ["capture", "show", "hide", "capture", "show"], "recapture once")
+  t.dispose()
+}
+
+test "desktop panel stays inside short work areas and keeps the normal anchor" {
+  debug_assert(panel_top(20.0, 900.0) == 200.0, "normal work area")
+  debug_assert(panel_top(-500.0, 480.0) + panel_h == -20.0, "bottom visible on upper monitor")
+  debug_assert(panel_top(24.0, 440.0) == 24.0 && panel_top(24.0, 420.0) == 24.0, "top pinned")
+}
+
+test "desktop settings accept Tab and Enter for recording, consent, editing and adding" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=false)
+  let t = panel_tester(k)
+  t.key(ui::key_of_char(','), mods=ui::mod_ctrl)
+  t.frame(ms=16.0)
+  for pair in [("更改打开 Kitebar 的快捷键", "launcher"), ("更改剪贴板历史的快捷键", "clip")] {
+    t.tab()
+    t.frame(ms=16.0)
+    debug_assert(focused_label(t) == pair.0, "expected \{pair.0}, got \{focused_label(t)}")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(t.key_catching() && k.recording.get() == pair.1, "Enter starts recording")
+    t.key(ui::key_escape)
+    debug_assert(k.page.get() == Page::Settings && k.recording.get() == "", "escape ends recording only")
+  }
+  t.tab()
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "记录剪贴板历史" && !k.watching.get(), "Tab alone does not opt in")
+  t.key(ui::key_code_enter)
+  debug_assert(k.watching.get() && calls.log.contains("monitor true"), "consent activated by Enter")
+  t.tab()
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "编辑 Google 搜索", "edit first link")
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::LinkForm && k.editing.get() == "l1", "Enter edits the focused link")
+  t.key(ui::key_escape)
+  t.key(ui::key_of_char(','), mods=ui::mod_ctrl)
+  t.frame(ms=16.0)
+  for _ in 0..<8 {
+    t.tab()
+    t.frame(ms=16.0)
+  }
+  debug_assert(focused_label(t) == "新建快捷链接", "add button")
+  t.key(ui::key_code_enter)
+  debug_assert(k.page.get() == Page::LinkForm && k.editing.get() == "", "Enter creates a link")
+  w.close()
+  t.dispose()
+}
+
+test "desktop hotkeys take shifted digits, capitals, Backspace and Delete and explain unsupported keys" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  for pair in [(ui::key_of_char('!'), "1"), (ui::key_of_char(')'), "0"), (ui::key_of_char('7'), "7"),
+               (1065, "A"), (1090, "Z"), (ui::key_code_backspace, "Backspace"), (ui::key_code_delete, "Delete")] {
+    k.start_recording("launcher")
+    t.frame(ms=16.0)
+    debug_assert(t.key_catching(), "capturing during recording")
+    t.key(pair.0, mods=ui::mod_ctrl | ui::mod_shift_key)
+    debug_assert(k.settings.get().launcher_key == "Ctrl+Shift+" + pair.1, "record \{pair.1}")
+  }
+  k.start_recording("launcher")
+  t.frame(ms=16.0)
+  t.key(ui::key_code_home, mods=ui::mod_ctrl)
+  debug_assert(k.key_error.get().contains("不支持") && k.recording.get() == "launcher", "unsupported key")
+  t.key(ui::key_of_char('p'))
+  debug_assert(k.key_error.get().contains("Ctrl") && k.recording.get() == "launcher", "missing modifier")
+  w.close()
+  t.dispose()
+}
+
+test "desktop app aliases survive filtering shell identifiers and Windows quit names the tray" {
+  let keys = app_keywords("计算器", "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+  debug_assert(keys.contains("Calculator") && !keys.contains("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), "alias only")
+  debug_assert(app_keywords("工具", "SHELL:AppsFolder\\WeChat").length() == 0, "no alias inferred from opaque target")
+  debug_assert(app_keywords("工具", "C:\\Apps\\WeChat.lnk").contains("微信"), "regular shortcut alias")
+  let commands = builtins(false)
+  debug_assert(commands[commands.length() - 1].subtitle.contains("系统托盘"), "tray wording")
+}
+
+test "desktop links fold only the trigger and reserve mixed case spellings" {
+  let (k, w) = demo_kite(Calls::new([]))
+  k.set_query("Gh MiXeD 中文 GitHub")
+  debug_assert(cur(k) == "go:l3" && cur(k, title=true) == "MiXeD 中文 GitHub", "query unchanged")
+  k.set_query("ghx GitHub")
+  debug_assert(cur(k) != "go:l3", "complete first word")
+  k.edit_link(Link::{ id: "", name: "重复", trigger: "GH", url: "https://example.com/?q={query}" })
+  k.save_link()
+  debug_assert(k.form_error.get().contains("GitHub 搜索"), "case-insensitive duplicate")
+  k.trigger_f.set("查Go")
+  k.save_link()
+  k.set_query("查GO 中文 ABC")
+  debug_assert(cur(k) == "go:l5" && cur(k, title=true) == "中文 ABC", "Chinese trigger")
+  w.close()
+}
+
+test "desktop changed triggers update existing keycaps in settings and search" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let t = panel_tester(k)
+  for page in [Page::Settings, Page::Search] {
+    k.open_page(page)
+    if page == Page::Search { k.set_query("GitHub") }
+    t.frame(ms=16.0)
+    let s = k.settings.get()
+    let l = s.links[2]
+    let next = if page == Page::Settings { "NewKey" } else { "更新" }
+    debug_assert(t.find(l.trigger).is_some(), "old keycap")
+    k.save(settings_with_link(s, Link::{ ..l, trigger: next }))
+    t.frame(ms=16.0)
+    debug_assert(t.find(next).is_some() && !t.find(l.trigger).is_some(), "updated keycap \{next}")
+  }
+  w.close()
+  t.dispose()
+}
+
+test "desktop Windows recording catches modified editor keys and Alt only until it loses focus" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  for pair in [('a', "Ctrl+A"), ('c', "Ctrl+C"), ('x', "Ctrl+X"), ('v', "Ctrl+V"), ('j', "Alt+J")] {
+    t.click(view::Role::Button, label="更改打开 Kitebar 的快捷键")
+    t.frame(ms=16.0)
+    debug_assert(t.key_catching(), "local key catcher active")
+    let key = ui::key_of_char(pair.0)
+    t.key(key, mods=if pair.0 == 'j' { ui::mod_alt } else { ui::mod_ctrl })
+    t.key_release(key)
+    t.frame(ms=16.0)
+    debug_assert(!t.key_catching() && k.settings.get().launcher_key == pair.1, "record " + pair.1)
+  }
+  t.click(view::Role::Button, label="更改剪贴板历史的快捷键")
+  t.frame(ms=16.0)
+  t.tap(340.0, 30.0)
+  t.frame(ms=16.0)
+  debug_assert(!t.key_catching() && k.recording.get() == "", "blank space cancels recording")
+  t.click(view::Role::Button, label="更改剪贴板历史的快捷键")
+  t.frame(ms=16.0)
+  t.click(view::Role::Switch, label="记录剪贴板历史")
+  t.frame(ms=16.0)
+  debug_assert(!t.key_catching() && k.recording.get() == "" && k.watching.get(), "click elsewhere releases the keyboard")
+  t.key(ui::key_of_char('j'), mods=ui::mod_ctrl)
+  debug_assert(k.settings.get().clip_key == default_clip_key, "later input not recorded")
+  w.close()
+  t.dispose()
 }

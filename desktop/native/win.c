@@ -9,6 +9,10 @@
 #include <shlguid.h>
 #include <shlwapi.h>
 #include <wincodec.h>
+// Instantiate the SDK property keys here so no additional import library
+// is needed for PKEY_FileDescription.
+#include <initguid.h>
+#include <propkey.h>
 #include <stdio.h>
 #include <wchar.h>
 #include "desktop.h"
@@ -29,8 +33,17 @@ static char *utf8(const wchar_t *s) {
   if (out) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, out, n, NULL, NULL);
   return out;
 }
+// Ignore only explicit uninstall actions. A display name is not an ID:
+// two different shortcuts (including different arguments) can share it.
+static int skip_title(const wchar_t *title) {
+  size_t n = wcslen(title);
+  return !_wcsicmp(title, L"Kitebar") || !_wcsicmp(title, L"Kitebar.exe") ||
+         !_wcsicmp(title, L"Uninstall") || !_wcsnicmp(title, L"Uninstall ", 10) ||
+         (n > 10 && !_wcsicmp(title + n - 10, L" Uninstall")) ||
+         !wcsncmp(title, L"\x5378\x8f7d", 2);
+}
 static void add_app(Rows *r, const wchar_t *title, const wchar_t *path) {
-  if (!title || !*title || !path || !*path) return;
+  if (!title || !*title || !path || !*path || skip_title(title)) return;
   char *name = utf8(title), *target = utf8(path);
   if (name && target) {
     for (int i = 0; i < kb_count(r); ++i) {
@@ -136,10 +149,10 @@ int kb_launch(const char *s, int n) {
     SHELLEXECUTEINFOW op = {0};
     op.cbSize = sizeof(op);
     op.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-    op.lpIDList = pidl;
+    op.lpIDList = (void *)pidl;
     op.nShow = SW_SHOWNORMAL;
     ok = ShellExecuteExW(&op);
-    CoTaskMemFree(pidl);
+    ILFree(pidl);
   }
   if (SUCCEEDED(hr)) CoUninitialize();
   free(path);
@@ -290,28 +303,35 @@ int kb_save(const char *s, int n) {
 
 // WIC expects a BMP file header for a packed CF_DIB. Keep the original
 // clipboard bytes unchanged, constructing the header only for the preview.
-static IStream *dib_stream(Blob *dib) {
-  if (dib->size < (int)sizeof(BITMAPINFOHEADER)) return NULL;
+static DWORD dib_offset(Blob *dib) {
+  if (dib->size < (int)sizeof(BITMAPINFOHEADER)) return 0;
   BITMAPINFOHEADER info;
   memcpy(&info, dib->bytes, sizeof(info));
   if (info.biSize < sizeof(info) || info.biSize > (DWORD)dib->size || info.biPlanes != 1 ||
       !info.biBitCount || info.biBitCount > 32 || info.biWidth <= 0 || info.biHeight == 0 ||
       (int64_t)info.biWidth * llabs((int64_t)info.biHeight) > KB_MAX_PIXELS ||
-      (info.biCompression != BI_RGB && info.biCompression != BI_BITFIELDS)) return NULL;
+      (info.biCompression != BI_RGB && info.biCompression != BI_BITFIELDS)) return 0;
   DWORD colors = info.biClrUsed;
   if (!colors && info.biBitCount <= 8) colors = 1u << info.biBitCount;
-  if (colors > 65536) return NULL;
+  if (colors > 65536) return 0;
   DWORD offset = info.biSize + colors * sizeof(RGBQUAD);
   if (info.biSize == sizeof(info) && info.biCompression == BI_BITFIELDS) offset += 12;
-  if (offset >= (DWORD)dib->size) return NULL;
+  if (offset >= (DWORD)dib->size) return 0;
+  uint64_t stride = (((uint64_t)info.biWidth * info.biBitCount + 31) / 32) * 4;
+  if (stride * llabs((int64_t)info.biHeight) > (DWORD)dib->size - offset) return 0;
+  return offset;
+}
+static IStream *dib_stream(Blob *dib) {
+  DWORD offset = dib_offset(dib);
+  if (!offset) return NULL;
   BITMAPFILEHEADER header = {0};
   header.bfType = 0x4d42;
   header.bfSize = sizeof(header) + dib->size;
   header.bfOffBits = sizeof(header) + offset;
   IStream *stream = SHCreateMemStream(NULL, 0);
   LARGE_INTEGER zero = {0};
-  if (stream && (FAILED(IStream_Write(stream, &header, sizeof(header), NULL)) ||
-                 FAILED(IStream_Write(stream, dib->bytes, dib->size, NULL)) ||
+  if (stream && (FAILED(stream->lpVtbl->Write(stream, &header, (ULONG)sizeof(header), NULL)) ||
+                 FAILED(stream->lpVtbl->Write(stream, dib->bytes, (ULONG)dib->size, NULL)) ||
                  FAILED(IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL)))) {
     IStream_Release(stream);
     return NULL;
@@ -386,14 +406,77 @@ static int copy_part(Clip *c, int format, const void *bytes, size_t n) {
   return add_part(c, format, bytes, n);
 }
 
+static void discard_part(Clip *c, int i) {
+  c->cost -= sizeof(Blob) + c->parts[i]->size;
+  free(c->parts[i]);
+  c->parts[i] = NULL;
+}
+
+// Decode once when PNG works. Keep the packed DIB for older paste targets
+// only if it is well formed and fits alongside the actual preview.
+static void prepare_image(Clip *c) {
+  for (int i = KB_FMT_PNG; i <= KB_FMT_BITMAP; ++i) {
+    Blob *part = c->parts[i];
+    if (!part) continue;
+    Blob *thumb = thumbnail(part, i == KB_FMT_BITMAP);
+    if (thumb) {
+      size_t extra = sizeof(Blob) + thumb->size;
+      Blob *dib = c->parts[KB_FMT_BITMAP];
+      if (i == KB_FMT_PNG && dib &&
+          (!dib_offset(dib) || (c->cost + extra > KB_MAX_ENTRY &&
+           c->cost - sizeof(Blob) - dib->size + extra <= KB_MAX_ENTRY)))
+        discard_part(c, KB_FMT_BITMAP);
+      if (c->cost + extra <= KB_MAX_ENTRY) {
+        c->thumb = thumb;
+        return;
+      }
+      free(thumb);
+    }
+    discard_part(c, i);
+  }
+}
+
+static void set_source(Clip *c, const wchar_t *path, const wchar_t *description) {
+  const wchar_t *name = description && *description ? description : PathFindFileNameW(path);
+  char *label = utf8(name);
+  if (!label) return;
+  size_t n = strlen(label);
+  if (n > 4 && !_stricmp(label + n - 4, ".exe")) label[n - 4] = 0;
+  prefix(c->source, label, sizeof(c->source) - 1);
+  free(label);
+}
+
+static void source_from_path(Clip *c, const wchar_t *path) {
+  IShellItem2 *item = NULL;
+  PWSTR value = NULL;
+  if (SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem2, (void **)&item))) {
+    IShellItem2_GetString(item, &PKEY_FileDescription, &value);
+    IShellItem2_Release(item);
+  }
+  set_source(c, path, value);
+  CoTaskMemFree(value);
+}
+
+// WM_CLIPBOARDUPDATE can be the last notification even if another reader
+// still holds the lock. Only this worker waits, never the UI write path.
+static int open_for_read(uint64_t g, DWORD seq) {
+  static const DWORD delay[] = {0, 2, 4, 8, 16, 32};
+  if (!g || !seq) return 0;
+  for (size_t i = 0; i < sizeof(delay) / sizeof(delay[0]); ++i) {
+    if (delay[i]) Sleep(delay[i]);
+    lock_state();
+    int fresh = enabled && generation == g && seq != seen;
+    unlock_state();
+    if (!fresh || GetClipboardSequenceNumber() != seq) return 0;
+    if (OpenClipboard(NULL)) return 1;
+  }
+  return 0;
+}
 static void observe(void) {
   uint64_t g = ticket();
   if (!g) return;
   DWORD seq = GetClipboardSequenceNumber();
-  lock_state();
-  int fresh = generation == g && seq && seq != seen;
-  unlock_state();
-  if (!fresh || !OpenClipboard(NULL)) return;
+  if (!open_for_read(g, seq)) return;
   if (seq != GetClipboardSequenceNumber() || !begin_read(g, seq) || !allowed_content()) {
     CloseClipboard();
     return;
@@ -417,26 +500,12 @@ static void observe(void) {
   if (!c) return;
   HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
   if (process) {
-    wchar_t path[MAX_PATH];
-    DWORD size = MAX_PATH;
-    if (QueryFullProcessImageNameW(process, 0, path, &size)) {
-      char *name = utf8(PathFindFileNameW(path));
-      prefix(c->source, name, sizeof(c->source) - 1);
-      free(name);
-    }
+    wchar_t path[32768];
+    DWORD size = 32768;
+    if (QueryFullProcessImageNameW(process, 0, path, &size)) source_from_path(c, path);
     CloseHandle(process);
   }
-  for (int i = KB_FMT_PNG; i <= KB_FMT_BITMAP; ++i) {
-    Blob *part = c->parts[i];
-    if (!part) continue;
-    Blob *thumb = thumbnail(part, i == KB_FMT_BITMAP);
-    if (!thumb) {
-      c->cost -= sizeof(Blob) + part->size;
-      free(part);
-      c->parts[i] = NULL;
-    } else if (!c->thumb) c->thumb = thumb;
-    else free(thumb);
-  }
+  prepare_image(c);
   finish_read(g, seq, GetClipboardSequenceNumber(), c);
 }
 
@@ -444,6 +513,11 @@ static void observe(void) {
 // Coalesce bursts onto a single worker without losing a racing last update.
 static HWND listener;
 static int subscribed;
+void kb_clear(void) {
+  // A queued notification may not yet have reached the worker. Suppress
+  // that sequence too, even if the next worker gets a fresh generation.
+  clear_history(subscribed ? GetClipboardSequenceNumber() : 0);
+}
 static volatile LONG pending, busy;
 static DWORD WINAPI read_worker(void *arg) {
   (void)arg;
@@ -626,6 +700,9 @@ static HGLOBAL transferable(const void *bytes, size_t n) {
   GlobalUnlock(mem);
   return mem;
 }
+static int owns_write(DWORD sequence) {
+  return sequence && GetClipboardOwner() == listener && sequence == GetClipboardSequenceNumber();
+}
 static int restore(Clip *c, int plain, int paste, Target before) {
   if (!c || (plain && !c->parts[KB_FMT_TEXT]) || !ensure_listener()) return 0;
   HGLOBAL copies[KB_FMT_FORMATS] = {0};
@@ -654,12 +731,17 @@ done:
   for (int i = 0; i < KB_FMT_FORMATS; ++i) if (copies[i]) GlobalFree(copies[i]);
   if (!ok) return 0;
   DWORD written = GetClipboardSequenceNumber();
-  if (GetClipboardOwner() != listener) return 1;
+  if (!owns_write(written)) return 0;
   reset_monitor(subscribed, written);
-  if (!paste || !before.window || !written) return 1;
-  original = before;
-  attempt = begin_paste(written, GetTickCount64());
-  return try_paste(1);
+  int result = 1;
+  if (paste && before.window) {
+    original = before;
+    attempt = begin_paste(written, GetTickCount64());
+    result = try_paste(1);
+  }
+  // Only the initial copy promises that a manual paste is still possible.
+  // Retry callers already know the earlier write may have been replaced.
+  return result == 1 && !owns_write(written) ? 0 : result;
 }
 int kb_put(int id, int plain, int paste) {
   Target before = target;

@@ -74,6 +74,13 @@ fn native_sys() -> Sys {
   }
 }
 
+// Anchor for the largest page. Short searches must not move the field.
+fn panel_top(y : Double, height : Double) -> Double {
+  if height <= panel_h { return y }
+  let space = height - panel_h
+  y + (if height * 0.2 < space { height * 0.2 } else { space })
+}
+
 /// The panel put on the screen the pointer is on, a fifth of the way down, and given the keys: whether it took them
 /// (Windows may refuse the foreground: then brought in front as an app's window is, once).
 fn show_panel() -> Bool {
@@ -90,7 +97,7 @@ fn show_panel() -> Bool {
   if w > 0.0 && h > 0.0 {
     // Every summon clears the query. Remember this screen's top-left
     // anchor so moving the pointer cannot move the window while typing.
-    panel_anchor.v = (x + (w - panel_w) / 2.0, y + h * 0.2)
+    panel_anchor.v = (x + (w - panel_w) / 2.0, panel_top(y, h))
     panel_size.v = panel_h
     hostapi::window_set_frame(wid, panel_anchor.v.0, panel_anchor.v.1, panel_w, panel_h)
   }
@@ -180,11 +187,8 @@ fn run_app(worker : ui::Worker[Cmd, Ev]) -> Unit {
   let started = signals::ref_new(false)
   ui::on_before_frame(fn() {
     if !started.v {
+      start_panel(k)
       started.v = true
-      k.summon(Page::Search, toggle=false)
-      if panel_wid.v > 0 && ui::env("KITEBAR_SMOKE") == "1" {
-        k.smoke_start()
-      }
     }
   }) |> ignore
   if k.sys.mac {
@@ -196,16 +200,32 @@ fn run_app(worker : ui::Worker[Cmd, Ev]) -> Unit {
     hostapi::window_hold()
   }
   hostapi::window_setup(200.0, 120.0, 200.0, 120.0, inset=true)
-  ui::run("Kitebar", fn(root : view::View) { first_window(root, k) }, theme=app_theme)
+  ui::run("Kitebar", fn(root : view::View) { first_window(root, k, started) }, theme=app_theme)
 }
 
-/// The first window is never shown: the app is its tray icon and its panel. Brought back by the system all the same (a
+// Win32 shows the held window cloaked to give it a first frame. Hide it
+// *inside* that frame, after the host cached its size for worker wakes but
+// before capturing the external foreground window for the panel.
+fn start_panel(k : Kite) -> Unit {
+  if !k.sys.mac {
+    hostapi::window_hide()
+  }
+  let smoke = ui::env("KITEBAR_SMOKE") == "1"
+  if smoke {
+    (k.sys.log)("kitebar smoke: first frame host=\{hostapi::window_state_id(0)}")
+  }
+  k.summon(Page::Search, toggle=false)
+  if smoke && panel_wid.v > 0 { k.smoke_start() }
+}
+
+/// The first window stays out of sight: the app is its tray icon and its panel. Brought back by the system all the same (a
 /// second launch handed to this one on Windows, the app opened again from the Finder on the Mac), it is put away again
 /// and the panel shown in its place.
-fn first_window(root : view::View, k : Kite) -> Unit {
+fn first_window(root : view::View, k : Kite, started : signals::Ref[Bool]) -> Unit {
   root.ground(0L) |> ignore
   root.reacts(fn() { ui::this_window_focused() }, fn(focused : Bool) {
-    if focused {
+    // Ignore launch focus and stale notifications queued before SW_HIDE.
+    if focused && started.v && (k.sys.mac || (hostapi::window_state_id(0) & 2) != 0) {
       hostapi::window_hide()
       k.summon(Page::Search, toggle=false)
     }

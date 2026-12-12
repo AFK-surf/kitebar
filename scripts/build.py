@@ -1,5 +1,6 @@
 """Build and package the native app with the same pinned compiler on both hosts."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -103,20 +104,43 @@ def licenses(home, destination):
             shutil.copytree(src / "LICENSES", dst / "LICENSES")
 
 
-def tests(pionc, windows):
-    run(pionc, "test", "engine")
-    run(pionc, "test", "desktop")
-    run(pionc, "test", ".", env=dict(os.environ, MBUI_NO_SINGLE_INSTANCE="1"))
+def native_tests(windows):
+    # Compile the hosted integration fixtures here too. Only the dedicated
+    # workflow steps may run those binaries, after smoke has exited.
     if windows:
         cc = ["clang", "-D_CRT_SECURE_NO_WARNINGS"]
         run(*cc, "-fsyntax-only", "desktop/native/win.c")
         run(*cc, "desktop/tests/win_test.c", "-o", "out/win_test.exe", *WIN_LIBS)
         run(OUT / "win_test.exe")
+        run(*cc, "desktop/tests/win_integration.c", "-o", "out/win_integration.exe", *WIN_LIBS)
+        run(*cc, "desktop/tests/win_launcher.c", "-o", "out/win_launcher.exe", *WIN_LIBS, "dwmapi.lib")
     else:
-        run("clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "desktop/tests/mac_test.m",
-            "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ImageIO",
-            "-o", "out/mac_test")
+        for name in ("mac_test", "mac_focus_test"):
+            run("clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", f"desktop/tests/{name}.m",
+                "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ImageIO",
+                "-o", OUT / name)
         run(OUT / "mac_test")
+
+
+def windows_pictures(pionc):
+    fonts = Path(os.environ["SystemRoot"]) / "Fonts"
+    for pattern in ("msyh*.ttc", "simsun.ttc", "simhei.ttf"):
+        matches = sorted(f.name for f in fonts.glob(pattern) if f.is_file())
+        print("Windows CJK font files", pattern, ", ".join(matches) or "none", flush=True)
+    # Reuse the dev objects from the panel tests. Publish only complete sets.
+    with tempfile.TemporaryDirectory(dir=OUT) as temp:
+        shots = Path(temp) / "shots"
+        shots.mkdir()
+        run(pionc, "run", "shots", env=dict(os.environ, MBUI_NO_SINGLE_INSTANCE="1",
+                                           KITEBAR_SHOTS=str(shots)))
+        for page in ("01-suggestions", "03-link", "10-keys", "11-actions"):
+            for mode in ("light", "dark"):
+                image = shots / f"{page}-{mode}.png"
+                with image.open("rb") as stream:
+                    header = stream.read(24)
+                if header[:8] != b"\x89PNG\r\n\x1a\n" or header[16:24] != struct.pack(">II", 2040, 1320):
+                    raise SystemExit(f"Expected a 3x panel PNG: {image}")
+        shots.rename(OUT / "windows-shots")
 
 
 def verify_windows(exe):
@@ -170,14 +194,21 @@ def main():
     with tempfile.TemporaryDirectory(dir=OUT) as folder:
         home = compiler(folder, sys.platform)
         pionc = configure(home, windows)
-        if ci:
-            tests(pionc, windows)
         bundle = OUT / ("windows" if windows else "Kitebar.app")
         if bundle.exists():
             shutil.rmtree(bundle)
         exe = bundle / ("Kitebar.exe" if windows else "Contents/MacOS/Kitebar")
         exe.parent.mkdir(parents=True)
-        run(pionc, "build", "--release", ".", "-o", exe)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if ci:
+                native = pool.submit(native_tests, windows)
+                run(pionc, "test", "--only-pkg", "engine", "desktop", ".",
+                    env=dict(os.environ, MBUI_NO_SINGLE_INSTANCE="1"))
+                native.result()
+            pictures = pool.submit(windows_pictures, pionc) if ci and windows else None
+            run(pionc, "build", "--release", ".", "-o", exe)
+            if pictures:
+                pictures.result()
         if windows:
             verify_windows(exe)
             licenses(home, bundle / "Licenses")
@@ -188,6 +219,9 @@ def main():
         if ci:
             check = Path(folder) / "unpacked"
             if windows:
+                # Both smoke and the later hosted hotkey test use this extraction.
+                check = OUT / "launcher-test"
+                check.mkdir()
                 shutil.unpack_archive(OUT / "Kitebar-Windows-x64.zip", check)
                 app = check / "Kitebar.exe"
             else:

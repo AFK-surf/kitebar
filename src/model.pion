@@ -228,7 +228,7 @@ fn builtins(mac : Bool) -> Array[Builtin] {
     Builtin::{
       id: "cmd:quit",
       title: "退出 Kitebar",
-      subtitle: "关闭快捷键与菜单栏图标",
+      subtitle: if mac { "关闭快捷键与菜单栏图标" } else { "关闭快捷键与系统托盘图标" },
       icon: "close",
       keywords: ["quit", "exit"],
     },
@@ -376,6 +376,8 @@ fn last_part(path : String) -> String {
 }
 
 fn app_basename(path : String) -> String {
+  // A Windows shell:AppsFolder target is an opaque identifier, not a file.
+  if path.index_of(":") == 5 && utf16::to_lower(path.slice(0, 5)) == "shell" { return "" }
   let base = last_part(path).trim()
   if base.length() > 4 && base.code_unit_at(base.length() - 4) == 46 {
     let ext = utf16::to_lower(base.slice(base.length() - 4, base.length()))
@@ -393,7 +395,7 @@ pub fn app_keywords(title : String, path : String) -> Array[String] {
   let base = app_basename(path)
   let label = utf16::to_lower(title.trim())
   let file = utf16::to_lower(base)
-  if file != "" && file != label && !file.starts_with("shell:") {
+  if file != "" && file != label {
     out.push(base)
   }
   for name in [label, file] {
@@ -468,13 +470,12 @@ fn alias_index() -> Map[String, Array[String]] {
 
 /// The link a query starts with (its trigger, a space, then words) and those words.
 pub fn link_typed(s : Settings, q : String) -> Option[(Link, String)] {
+  let split = q.index_of(" ")
+  if split <= 0 { return None }
+  let trigger = utf16::to_lower(q.slice(0, split))
   for l in s.links {
-    if l.trigger == "" || !l.url.contains("{query}") {
-      continue
-    }
-    let head = l.trigger + " "
-    if q.starts_with(head) {
-      return Some((l, q.slice(head.length(), q.length()).trim()))
+    if utf16::to_lower(l.trigger) == trigger && l.url.contains("{query}") {
+      return Some((l, q.slice(split + 1, q.length()).trim()))
     }
   }
   None
@@ -1224,8 +1225,9 @@ pub fn Kite::save_link(self : Kite) -> Unit {
     }
     Ok(_) => ()
   }
+  let folded = utf16::to_lower(trigger)
   for l in self.settings.get().links {
-    if trigger != "" && l.trigger == trigger && l.id != self.editing.get() {
+    if trigger != "" && utf16::to_lower(l.trigger) == folded && l.id != self.editing.get() {
       self.form_error.set("关键词“\{trigger}”已被“\{l.name}”使用")
       return
     }
@@ -1259,9 +1261,12 @@ pub fn accel_of(code : Int, mods : Int) -> String {
       "Space"
     } else if c > 32 && c < 127 {
       let ch = ascii.slice(c - 32, c - 31)
-      if c >= 97 && c <= 122 {
+      let shift_digit = ")!@#$%^&*(".index_of(ch)
+      if (mods & ui::mod_shift_key) != 0 && shift_digit >= 0 {
+        shift_digit.to_string()
+      } else if c >= 97 && c <= 122 {
         ascii.slice(c - 64, c - 63)
-      } else if (c >= 48 && c <= 57) || ",./;'[]\\`-=".contains(ch) {
+      } else if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || ",./;'[]\\`-=".contains(ch) {
         ch
       } else {
         ""
@@ -1269,6 +1274,10 @@ pub fn accel_of(code : Int, mods : Int) -> String {
     } else {
       ""
     }
+  } else if code == ui::key_code_backspace {
+    "Backspace"
+  } else if code == ui::key_code_delete {
+    "Delete"
   } else if code == ui::key_code_enter {
     "Enter"
   } else if code == ui::key_tab {
@@ -1337,8 +1346,44 @@ pub fn hotkey_label(accel : String, mac : Bool) -> String {
 }
 
 pub fn Kite::start_recording(self : Kite, which : String) -> Unit {
+  self.notice.set("")
   self.key_error.set("")
   self.recording.set(which)
+}
+
+// Invar's focused catcher names keys and uses DOM modifier bits. Convert
+// back to the same accelerator input as the panel's ordinary key events.
+fn Kite::caught(self : Kite, input : ui::KeyIn) -> Unit {
+  match input {
+    ui::KeyIn::Key(true, key, _, bits) => {
+      let mods = (if (bits & ui::key_in_ctrl) != 0 { ui::mod_ctrl } else { 0 }) |
+        (if (bits & ui::key_in_alt) != 0 { ui::mod_alt } else { 0 }) |
+        (if (bits & ui::key_in_meta) != 0 { ui::mod_cmd } else { 0 }) |
+        (if (bits & ui::key_in_shift) != 0 { ui::mod_shift_key } else { 0 })
+      let code = match key {
+        "Escape" => ui::key_escape
+        "Enter" => ui::key_code_enter
+        "Tab" => ui::key_tab
+        "ArrowLeft" => ui::key_code_left
+        "ArrowRight" => ui::key_code_right
+        "ArrowUp" => ui::key_code_up
+        "ArrowDown" => ui::key_code_down
+        "Backspace" => ui::key_code_backspace
+        "Delete" => ui::key_code_delete
+        _ if key.length() == 1 => 1000 + key.code_unit_at(0)
+        _ if key.starts_with("F") => ui::key_code_f1 + digits(key.slice(1, key.length())) - 1
+        _ => 0
+      }
+      self.record_key(code, mods) |> ignore
+    }
+    // Plain characters arrive as text. Never register pasted or composed text.
+    ui::KeyIn::Text(_) => self.missing_modifier()
+    _ => ()
+  }
+}
+
+fn Kite::missing_modifier(self : Kite) -> Unit {
+  self.key_error.set("请同时按下 Ctrl、Alt 或 \{if self.sys.mac { "⌘" } else { "Win" }} 中的至少一个")
 }
 
 /// A key pressed while a hotkey is recorded: taken as it, or the recording ended (Escape). True: the key taken.
@@ -1349,11 +1394,16 @@ pub fn Kite::record_key(self : Kite, code : Int, mods : Int) -> Bool {
   }
   if code == ui::key_escape {
     self.recording.set("")
+    self.key_error.set("")
+    return true
+  }
+  if (mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_cmd)) == 0 {
+    self.missing_modifier()
     return true
   }
   let accel = accel_of(code, mods)
   if accel == "" {
-    self.key_error.set("请同时按下 Ctrl、Alt 或 \{if self.sys.mac { "⌘" } else { "Win" }} 中的至少一个")
+    self.key_error.set("不支持这个按键，请换一个")
     return true
   }
   let s = self.settings.get()
@@ -1432,9 +1482,6 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
   }
   if code == 0 {
     return false
-  }
-  if self.recording.get() != "" {
-    return self.record_key(code, mods)
   }
   let primary = if self.sys.mac { ui::mod_cmd } else { ui::mod_ctrl }
   let page = self.page.get()
@@ -1596,6 +1643,7 @@ fn Kite::smoke_step(self : Kite, tag : String) -> Unit {
   if !self.smoke.v {
     return
   }
+  (self.sys.log)("kitebar smoke: worker wake \{tag} at=\{hostapi::now()} host=\{hostapi::window_state_id(0)} panel=\{hostapi::window_state_id(panel_wid.v)}")
   match tag {
     "hide" => {
       self.dismiss()

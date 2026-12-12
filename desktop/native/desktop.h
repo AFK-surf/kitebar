@@ -264,10 +264,11 @@ void kb_delete(int id) {
     if (history[i]->id == id) { remove_at(i); break; }
   unlock_state();
 }
-void kb_clear(void) {
+static void clear_history(uint64_t current) {
   cancel_paste();
   lock_state();
   ++generation;
+  if (current) seen = current;
   while (length) remove_at(length - 1);
   unlock_state();
 }

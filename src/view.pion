@@ -104,7 +104,7 @@ fn brand_mark(parent : view::View, size : Double) -> Unit {
 }
 
 /// A key's cap, as small as the words beside it.
-fn keycap(parent : view::View, text : String) -> Unit {
+fn keycap(parent : view::View, text : () -> String) -> Unit {
   parent.box(fn(c : view::View) {
     c.padding((5.0, 1.0, 5.0, 1.0))
       .min_width(18.0)
@@ -126,7 +126,7 @@ fn hint(parent : view::View, words : () -> String, caps : () -> Array[String]) -
       w.words(words, look=look(12.0)).ink(fn() { pal().muted })
     })
     h.each(caps, fn(c : String) { c }, fn(v : view::View, c : signals::Signal[String]) {
-      keycap(v, c.get())
+      keycap(v, fn() { c.get() })
     }, at_once=true)
   })
 }
@@ -437,7 +437,7 @@ fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
     })
   })
   rv.show(fn() { r().hint != "" }, fn(h : view::View) {
-    keycap(h, signals::untracked(fn() { r().hint }))
+    keycap(h, fn() { r().hint })
   }, at_once=true)
   rv.box(fn(tag : view::View) {
     tag.rigid().words(fn() { r().tag }, look=look(12.0)).ink(fn() { pal().faint })
@@ -738,20 +738,42 @@ fn hotkey_button(parent : view::View, k : Kite, which : String) -> Unit {
       .ground(fn() { pal().field })
       .edge(fn() { (1.0, if rec() { pal().accent } else { pal().field_edge }) })
       .says(Some(view::said(view::Role::Button, label=if which == "launcher" { "更改打开 Kitebar 的快捷键" } else { "更改剪贴板历史的快捷键" })))
+      .focusable(true).focus_ring_theme()
       .on_press(fn() { k.start_recording(which) })
-    b.box(fn(w : view::View) {
-      w.words(
-        fn() {
-          if rec() {
-            "请按下新的快捷键"
-          } else {
-            let s = k.settings.get()
-            hotkey_label(if which == "launcher" { s.launcher_key } else { s.clip_key }, k.sys.mac)
-          }
-        },
-        look=look(13.0, weight=500),
-      ).ink(fn() { if rec() { pal().accent } else { pal().ink } })
-    })
+    b.pick(rec, fn(w : view::View, recording : Bool) {
+      if !recording {
+        w.words(fn() {
+          let s = k.settings.get()
+          hotkey_label(if which == "launcher" { s.launcher_key } else { s.clip_key }, k.sys.mac)
+        }, look=look(13.0, weight=500)).ink(fn() { pal().ink })
+        return
+      }
+      // Let the host deliver Alt and editing shortcuts as keys only while
+      // this recorder owns focus. Neither Tab nor a key-up starts a recording.
+      let catcher = ui::key_catcher_node(w, "请按下新的快捷键", fn(input : ui::KeyIn) {
+        if rec() {
+          k.caught(input)
+          if !rec() { b.ask_focus(visible=true) |> ignore }
+        }
+      }, fn(c : view::View) {
+        c.tab_stop(false).words("请按下新的快捷键", look=look(13.0, weight=500)).ink(fn() { pal().accent })
+      })
+      ui::key_catcher_focus_set(catcher, true)
+      // Invar deliberately preserves a catcher's focus on pointer presses.
+      // Release it on the next press outside this button, including blank space.
+      catcher.reacts(fn() { catcher.window_downs() }, fn(_n : Int) {
+        let (x, y) = catcher.window_down_point()
+        if !b.finger_target(x, y) && !catcher.finger_target(x, y) {
+          ui::key_catcher_focus_set(catcher, false)
+        }
+      }, at_start=false)
+      catcher.reacts(fn() { ui::key_catcher_focused(catcher) }, fn(focused : Bool) {
+        if !focused && rec() {
+          k.recording.set("")
+          k.key_error.set("")
+        }
+      }, at_start=false)
+    }, at_once=true)
   })
 }
 
@@ -766,6 +788,7 @@ fn switch(parent : view::View, label : String, on : () -> Bool, flip : () -> Uni
       .lies_along(fn() { if on() { view::Lies::End } else { view::Lies::Start } })
       .ground(fn() { if on() { pal().accent } else { pal().bar } })
       .says(fn() { Some(view::said(view::Role::Switch, label=label, check=if on() { view::Check::On } else { view::Check::Off })) })
+      .focusable(true).focus_ring_theme()
       .on_press(flip)
     s.box(fn(knob : view::View) {
       knob.width(18.0).height(18.0).radius(9.0).ground(0xFFFFFFFFL).shadow((2.0, 1.0, 0x00000033L))
@@ -789,8 +812,9 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
     n.words("仅保存在内存中，最多 100 条。关闭记录或退出时清空。", look=look(12.0)).ink(fn() { pal().faint })
   })
   section(v, "快捷链接")
+  // Let the viewport include the focus ring without moving the links.
   ui::scroll_box(v, fn(links : view::View) {
-    links.row(true).gap(6.0).wraps(6.0).padding((0.0, 4.0, 0.0, 4.0))
+    links.row(true).gap(6.0).wraps(6.0).pad(4.0)
     links.each(
       fn() { k.settings.get().links },
       fn(l : Link) { l.id },
@@ -804,6 +828,7 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
           .align_items(view::Along::Middle)
           .ground(fn() { pal().tile })
           .says(fn() { Some(view::said(view::Role::Button, label="编辑 " + l.get().name)) })
+          .focusable(true).focus_ring_theme()
           .on_press(fn() { k.edit_link(l.get()) })
         c.box(fn(w : view::View) {
           w.max_width(180.0).shrink(1.0).min_width(0.0)
@@ -812,7 +837,7 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
             .ink(fn() { pal().ink })
         })
         c.show(fn() { l.get().trigger != "" }, fn(h : view::View) {
-          keycap(h, signals::untracked(fn() { l.get().trigger }))
+          keycap(h, fn() { l.get().trigger })
         }, at_once=true)
       },
       at_once=true,
@@ -827,13 +852,14 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
         .align_items(view::Along::Middle)
         .edge(fn() { (1.0, pal().field_edge) })
         .says(Some(view::said(view::Role::Button, label="新建快捷链接")))
+        .focusable(true).focus_ring_theme()
         .on_press(fn() { k.edit_link(Link::{ id: "", name: "", trigger: "", url: "https://" }) })
       icons::icon_node(add, "plus", size=14.0, ink=fn() { pal().muted }) |> ignore
       add.box(fn(w : view::View) {
         w.words("新建", look=look(13.0)).ink(fn() { pal().muted })
       })
     })
-  }) |> ignore
+  }).margin((-4.0, 0.0, -4.0, 0.0)) |> ignore
   v.box(fn(btns : view::View) {
     btns.row(true).gap(8.0).rigid().padding((0.0, 8.0, 0.0, 0.0))
     btns.box(fn(s : view::View) { s.fill() })

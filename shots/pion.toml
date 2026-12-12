@@ -1,5 +1,5 @@
 # Kitebar's offscreen pictures: the app's own panel (`kitebar::panel`) on synthetic data, drawn by Invar's native
-# renderer (film::picture: Metal on macOS, EGL/GLES3 on Linux) at 3x, light and dark. Not part of the app.
+# renderer (film::picture: Metal on macOS, EGL/GLES3 on Linux, direct WARP readback on Windows) at 3x, light and dark. Not part of the app.
 [package]
 name = "kitebar_shots"
 version = "0.1.0"
@@ -9,6 +9,7 @@ kitebar = { path = ".." }
 film = { path = "../../invar/packages/film" }
 host = { path = "../../invar/packages/host" }
 hostapi = { path = "../../invar/packages/hostapi" }
+pixels = { path = "../../invar/packages/pixels" }
 ui = { path = "../../invar/packages/ui" }
 view = { path = "../../invar/packages/view" }
 

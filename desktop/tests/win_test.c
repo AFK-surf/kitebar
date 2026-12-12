@@ -1,5 +1,83 @@
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+
+static BOOL fake_open(HWND w);
+static void fake_wait(DWORD ms);
+static DWORD fake_sequence;
+static HWND fake_owner;
+#define OpenClipboard fake_open
+#define Sleep fake_wait
+#define GetClipboardSequenceNumber() fake_sequence
+#define GetClipboardOwner() fake_owner
 #include "../native/win.c"
+#undef OpenClipboard
+#undef Sleep
+#undef GetClipboardSequenceNumber
+#undef GetClipboardOwner
 #include "history.h"
+
+static int opens, available, waited, change;
+static BOOL fake_open(HWND w) {
+  assert(!w);
+  return ++opens == available;
+}
+static void fake_wait(DWORD ms) {
+  assert(ms && ms <= 32);
+  waited += ms;
+  if (change == 1) reset_monitor(0, 0);
+  if (change == 2) kb_clear();
+  if (change == 3) ++fake_sequence;
+}
+static void test_read_lock(void) {
+  subscribed = 1;
+  fake_sequence = 42;
+  fake_owner = listener = (HWND)(uintptr_t)1;
+  assert(owns_write(42) && !owns_write(41) && !owns_write(0));
+  fake_owner = NULL;
+  assert(!owns_write(42));
+  listener = NULL;
+  reset_monitor(1, 41);
+  available = 3;
+  assert(open_for_read(ticket(), 42) && opens == 3 && waited == 6);
+  opens = waited = available = 0;
+  assert(!open_for_read(ticket(), 42) && opens == 6 && waited == 62 && seen == 41);
+  for (change = 1; change <= 3; ++change) {
+    opens = waited = 0;
+    available = 2;
+    reset_monitor(1, 41);
+    assert(!open_for_read(ticket(), 42) && opens == 1 && waited == 2);
+    if (change == 2) assert(!open_for_read(ticket(), 42) && opens == 1);
+    if (change == 3) assert(open_for_read(ticket(), 43));
+  }
+  subscribed = 0;
+  reset_monitor(0, 0);
+  puts("worker lock retry, bounded wait, pause, clear and newer copy passed");
+}
+
+static void test_labels(void) {
+  Clip *c = new_clip(NULL);
+  set_source(c, L"C:\\Fixture.EXE", L"Fixture Editor");
+  assert(!strcmp(c->source, "Fixture Editor"));
+  set_source(c, L"C:\\Fixture.EXE", NULL);
+  assert(!strcmp(c->source, "Fixture"));
+  drop(c);
+  Rows *r = new_rows();
+  add_app(r, L"Kitebar", L"own.lnk");
+  add_app(r, L"Uninstall Fixture", L"remove.lnk");
+  add_app(r, L"Fixture Uninstall", L"remove2.lnk");
+  add_app(r, L"\x5378\x8f7d Fixture", L"remove3.lnk");
+  assert(!kb_count(r));
+  add_app(r, L"Editor", L"a.lnk");
+  add_app(r, L"Editor", L"b.lnk");
+  add_app(r, L"Editor", L"a.lnk");
+  add_app(r, L"Uninstaller Pro", L"c.lnk");
+  assert(kb_count(r) == 3);
+  kb_release(r);
+}
 
 // No listener, real clipboard, foreground changes or keyboard input here.
 static void test_parts(void) {
@@ -28,6 +106,37 @@ static void test_parts(void) {
   Blob *roundtrip = thumbnail(png, 0);
   assert(roundtrip);
   kb_free(roundtrip);
+  c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_PNG, png->bytes, png->size));
+  assert(copy_part(c, KB_FMT_BITMAP, dib->bytes, dib->size));
+  prepare_image(c);
+  assert(c->thumb && c->parts[KB_FMT_PNG] && c->parts[KB_FMT_BITMAP]);
+  assert(!memcmp(c->parts[KB_FMT_BITMAP]->bytes, dib->bytes, dib->size));
+  drop(c);
+
+  // Fill the last bytes with the compatibility format. The preview must
+  // displace that format, never the entire PNG entry.
+  c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_PNG, png->bytes, png->size));
+  size_t spare = KB_MAX_ENTRY - c->cost - sizeof(Blob);
+  unsigned char *padded = calloc(1, spare);
+  assert(padded);
+  memcpy(padded, dib->bytes, dib->size);
+  assert(copy_part(c, KB_FMT_BITMAP, padded, spare));
+  free(padded);
+  assert(c->cost == KB_MAX_ENTRY);
+  prepare_image(c);
+  assert(c->thumb && c->parts[KB_FMT_PNG] && !c->parts[KB_FMT_BITMAP]);
+  insert(c);
+  assert(length == 1 && used <= KB_MAX_ENTRY);
+  kb_clear();
+
+  c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_PNG, "bad", 3));
+  assert(copy_part(c, KB_FMT_BITMAP, dib->bytes, dib->size));
+  prepare_image(c);
+  assert(c->thumb && !c->parts[KB_FMT_PNG] && c->parts[KB_FMT_BITMAP]);
+  drop(c);
   kb_free(png);
   kb_free(dib);
   pixels.header.biHeight = INT32_MAX;
@@ -82,6 +191,8 @@ int main(void) {
   assert(!kb_copy_text("", 0));
   attempt = begin_paste(17, GetTickCount64());
   assert(!kb_put(-1, 0, 1) && !attempt.written && kb_retry_paste() == 1);
+  test_read_lock();
+  test_labels();
   test_parts();
   test_local_files();
   CoUninitialize();

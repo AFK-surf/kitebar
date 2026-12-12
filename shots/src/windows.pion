@@ -1,0 +1,55 @@
+// Windows has a native offscreen renderer but no film snapshot writer.
+// Read back the live Tester's D3D11 scene as in Invar's atlas_pages_check.
+import "film"
+import "host"
+import "hostapi"
+import "kitebar"
+import "pixels"
+import "ui"
+import "view"
+
+fn windows_pictures(world : World, dir : String) -> Int {
+  let w = kitebar::panel_w
+  let h = kitebar::panel_h
+  let scale = 3.0
+  let pw = (w * scale).to_int()
+  let ph = (h * scale).to_int()
+  if !host::init_offscreen(w, h, scale) {
+    io_println(world, "Windows offscreen initialization failed")
+    return 1
+  }
+  let live = ui::Live::{ host: host::native_host(), turn: fn() { () } }
+  let rgba = FixedArray::make(pw * ph * 4, 0.to_byte())
+  for page in ["01-suggestions", "03-link", "10-windows-simulated-keys", "11-windows-simulated-actions"] {
+    for dark in [false, true] {
+      let k = kitebar::demo_state(page, windows=true)
+      let t = ui::Tester::tree(
+        fn(root : view::View) { kitebar::panel(root, k) },
+        w=w, h=h, scale=scale, platform=3, dark=dark, live=live, theme=kitebar::app_theme,
+        corners_held=false,
+      )
+      t.set_rows_on_pixels(true)
+      t.set_reveals(true)
+      t.run_shown(400.0)
+      // Normalize default clip rectangles just as the Mac pictures do.
+      let (inst, n) = film::prepare_metal_instances(t.scene())
+      let bg = if dark { 0.10 } else { 0.98 }
+      let ok = hostapi::drawn_pixels_of(inst, n, bg, bg, bg, scale, pw, ph, rgba)
+      t.dispose()
+      let name = page.replace("-windows-simulated", "")
+      let path = dir + "/" + name + (if dark { "-dark" } else { "-light" }) + ".png"
+      if !ok {
+        io_println(world, "Windows readback failed for \{path}")
+        return 1
+      }
+      match fs_write_bytes(world, path, pixels::png(pw, ph, rgba)) {
+        Ok(_) => io_println(world, "wrote \{path} (\{pw}x\{ph})")
+        Err(e) => {
+          io_println(world, "could not write \{path}: \{e}")
+          return 1
+        }
+      }
+    }
+  }
+  0
+}

@@ -73,10 +73,7 @@ jobs:
         if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         working-directory: kitebar
         shell: bash
-        run: |
-          clang -Wall -Wextra -Werror -fobjc-arc desktop/tests/mac_focus_test.m \
-            -framework Cocoa -framework ApplicationServices -framework ImageIO -o out/mac_focus_test
-          ./out/mac_focus_test
+        run: ./out/mac_focus_test
 
       - name: Test native integration and packaged hotkeys on a disposable Windows runner
         if: runner.os == 'Windows' && runner.environment == 'github-hosted'
@@ -87,18 +84,21 @@ jobs:
           KITEBAR_DISPOSABLE_WINDOWS: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          $libs = 'user32.lib', 'gdi32.lib', 'shell32.lib', 'ole32.lib', 'uuid.lib', 'windowscodecs.lib', 'shlwapi.lib'
-          clang -D_CRT_SECURE_NO_WARNINGS desktop/tests/win_integration.c -o out/win_integration.exe @libs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./out/win_integration.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          clang -D_CRT_SECURE_NO_WARNINGS desktop/tests/win_launcher.c -o out/win_launcher.exe @libs dwmapi.lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Expand-Archive -LiteralPath out/Kitebar-Windows-x64.zip -DestinationPath out/launcher-test
           $app = (Resolve-Path -LiteralPath out/launcher-test/Kitebar.exe).ProviderPath
           ./out/win_launcher.exe "$app"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload native Windows panel pictures
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+          (success() || hashFiles('kitebar/out/windows-shots/*.png') != '') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Kitebar-Windows-x64-3x
+          path: kitebar/out/windows-shots/*.png
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

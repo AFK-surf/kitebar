@@ -273,6 +273,9 @@ static void observe(NSPasteboard *pb, NSString *source) {
 }
 
 static dispatch_source_t timer;
+void kb_clear(void) {
+  clear_history(timer ? NSPasteboard.generalPasteboard.changeCount : 0);
+}
 int kb_monitor(int on) {
   if (!!on == !!timer) return 1;
   if (!on) {
@@ -318,19 +321,24 @@ static void cancel_paste(void) {
 }
 // A single bounded AX transaction per observation. Do not ask for text,
 // titles or values, and never prompt for accessibility permission.
-static BOOL focus_pair(pid_t pid, id *window, id *field) {
+// Capture is on the summon path. Rechecking before sending can spend
+// more of the existing 175 ms return window on a slow target.
+static const float captureTimeout = 0.012f;
+static const float pasteTimeout = 0.030f;
+static BOOL focus_pair(pid_t pid, float timeout, id *window, id *field) {
   AXUIElementRef app = AXUIElementCreateApplication(pid);
   if (!app) return NO;
   CFArrayRef values = NULL;
   NSArray *keys = @[(__bridge NSString *)kAXFocusedWindowAttribute,
                     (__bridge NSString *)kAXFocusedUIElementAttribute];
-  AXError rc = AXUIElementSetMessagingTimeout(app, 0.004f);
+  AXError rc = AXUIElementSetMessagingTimeout(app, timeout);
   if (!rc) rc = AXUIElementCopyMultipleAttributeValues(app, (__bridge CFArrayRef)keys, 0, &values);
   CFRelease(app);
   NSArray *pair = CFBridgingRelease(values);
   if (rc || pair.count != 2) return NO;
   for (int i = 0; i < 2; ++i) {
     CFTypeRef v = (__bridge CFTypeRef)pair[i];
+    if (v == kCFNull) continue;
     if (CFGetTypeID(v) != AXUIElementGetTypeID()) {
       AXError err;
       if (CFGetTypeID(v) != AXValueGetTypeID() ||
@@ -354,7 +362,7 @@ void kb_capture(void) {
   destination = app;
   if (!permitted()) return;
   id window = nil, field = nil;
-  if (focus_pair(app.processIdentifier, &window, &field) && app.active) {
+  if (focus_pair(app.processIdentifier, captureTimeout, &window, &field) && window && field && app.active) {
     rememberedWindow = window;
     rememberedField = field;
   }
@@ -368,16 +376,23 @@ static BOOL return_focus(NSRunningApplication *app) {
   if (front == app.processIdentifier) return YES;
   return front == getpid() && [app activateWithOptions:0];
 }
+static enum FocusState observed_focus(BOOL front, BOOL active, id window, id field) {
+  if (!rememberedWindow || !rememberedField ||
+      (window && ![window isEqual:rememberedWindow]) || (field && ![field isEqual:rememberedField]))
+    return KB_OTHER;
+  if (!front) return KB_RETURNING;
+  return active && matches_focus(rememberedWindow, rememberedField, window, field) ? KB_READY : KB_ARRIVING;
+}
 static enum FocusState focus_state(NSRunningApplication *app) {
   pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
   if (!app || app.terminated || !rememberedWindow || !rememberedField) return KB_OTHER;
   if (front && front != getpid() && front != app.processIdentifier) return KB_OTHER;
   id window = nil, field = nil;
-  if (!focus_pair(app.processIdentifier, &window, &field)) return KB_OTHER;
-  if ((window && ![window isEqual:rememberedWindow]) || (field && ![field isEqual:rememberedField]))
-    return KB_OTHER;
-  if (front != app.processIdentifier) return KB_RETURNING;
-  return app.active && matches_focus(rememberedWindow, rememberedField, window, field) ? KB_READY : KB_ARRIVING;
+  uint64_t now = now_ms();
+  if (now >= attempt.expires_ms) return KB_OTHER;
+  float timeout = fminf(pasteTimeout, (attempt.expires_ms - now) / 1000.0f);
+  if (!focus_pair(app.processIdentifier, timeout, &window, &field)) return KB_OTHER;
+  return observed_focus(front == app.processIdentifier, app.active, window, field);
 }
 static BOOL clear_modifiers(void) {
   CGEventFlags flags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
@@ -462,12 +477,15 @@ static int restore(NSPasteboard *pb, Clip *c, int plain, int paste) {
   [pb clearContents];
   if (![pb writeObjects:@[item]]) return 0;
   NSInteger seq = pb.changeCount;
-  if (![pb.types containsObject:own] || pb.changeCount != seq) return 1;
+  if (!owns_write(pb, seq)) return 0;
   reset_monitor(ticket() != 0, seq);
-  if (!paste || !destination || !rememberedWindow || !rememberedField) return 1;
-  pendingBoard = pb;
-  attempt = begin_paste(seq, now_ms());
-  return try_paste(YES);
+  int result = 1;
+  if (paste && destination && rememberedWindow && rememberedField) {
+    pendingBoard = pb;
+    attempt = begin_paste(seq, now_ms());
+    result = try_paste(YES);
+  }
+  return result == 1 && !owns_write(pb, seq) ? 0 : result;
 }
 int kb_put(int id, int plain, int paste) {
   if (attempt.written) cancel_paste();

@@ -7,9 +7,12 @@ import "kitebar"
 import "ui"
 import "view"
 
-pub fn main(_world : World) -> Int {
+pub fn main(world : World) -> Int {
   host::install()
   let dir = if ui::env("KITEBAR_SHOTS") != "" { ui::env("KITEBAR_SHOTS") } else { "shots-out" }
+  if hostapi::platform() == 3 {
+    return windows_pictures(world, dir)
+  }
   let real_icons = hostapi::platform() == 0
   let mut ok = true
   let mode = ui::env("KITEBAR_FILM")
