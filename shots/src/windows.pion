@@ -15,6 +15,44 @@ fn windows_pages() -> Array[String] {
   ]
 }
 
+// Measure the 14pt Enter glyph at 3x, inside the keycap border. Its four
+// corners sample the local background in either theme, including selection.
+fn enter_ink(world : World, label : String, rgba : FixedArray[Byte], stride : Int, x0 : Int, y0 : Int) -> Bool {
+  let gray = fn(x : Int, y : Int) -> Int {
+    let i = ((y0 + y) * stride + x0 + x) * 4
+    (rgba[i].to_int() + rgba[i + 1].to_int() + rgba[i + 2].to_int()) / 3
+  }
+  let bg = (gray(0, 0) + gray(0, 41) + gray(41, 0) + gray(41, 41)) / 4
+  let mut count = 0
+  let mut left = 42
+  let mut top = 42
+  let mut right = -1
+  let mut bottom = -1
+  for y in 0..<42 {
+    for x in 0..<42 {
+      let delta = gray(x, y) - bg
+      if delta > -48 && delta < 48 { continue }
+      count += 1
+      if x < left { left = x }
+      if x > right { right = x }
+      if y < top { top = y }
+      if y > bottom { bottom = y }
+    }
+  }
+  if count == 0 {
+    io_println(world, "\{label} Enter bg=\{bg} ink=0")
+    return false
+  }
+  let w = right - left + 1
+  let h = bottom - top + 1
+  // Adjacent text can move the footer horizontally (5px on Metal).
+  // Keep the vertical tolerance tighter to reject a displaced text glyph.
+  let dx = (left + right - 41).to_double() / 2.0
+  let dy = (top + bottom - 41).to_double() / 2.0
+  io_println(world, "\{label} Enter bg=\{bg} ink=\{count} size=\{w}x\{h} offset=\{dx},\{dy}")
+  count >= 30 && w >= 24 && h >= 16 && dx.abs() <= 6.0 && dy.abs() <= 2.0
+}
+
 fn windows_pictures(world : World, dir : String) -> Int {
   let w = kitebar::panel_w
   let h = kitebar::panel_h
@@ -25,7 +63,8 @@ fn windows_pictures(world : World, dir : String) -> Int {
     io_println(world, "Windows offscreen initialization failed")
     return 1
   }
-  let live = ui::Live::{ host: host::native_host(), turn: fn() { () } }
+  // Give the native decoder a turn only while the Tester awaits an image.
+  let live = ui::Live::{ host: host::native_host(), turn: fn() { host::pump_main_loop(1.0) } }
   let rgba = FixedArray::make(pw * ph * 4, 0.to_byte())
   for page in windows_pages() {
     for dark in [false, true] {
@@ -42,17 +81,34 @@ fn windows_pictures(world : World, dir : String) -> Int {
       t.set_rows_on_pixels(true)
       t.set_reveals(true)
       t.run_shown(400.0)
+      let name = page.replace("-windows-simulated", "") + (if dark { "-dark" } else { "-light" })
+      let failed = t.failed_images()
+      let mut svg_failures = 0
+      for id in failed {
+        let src = t.image_src(id)
+        // Synthetic application paths may legitimately use letter tiles.
+        if src.starts_with("mem:svg:") {
+          svg_failures += 1
+          io_println(world, "\{name} failed SVG \{id} \{src}")
+        }
+      }
+      io_println(world, "\{name} loads=\{t.image_loads().length()} drawn=\{t.drawn_images().length()} failed=\{failed.length()} svg_failed=\{svg_failures}")
       // Normalize default clip rectangles just as the Mac pictures do.
       let (inst, n) = film::prepare_metal_instances(t.scene())
       let bg = if dark { 0.10 } else { 0.98 }
       let ok = hostapi::drawn_pixels_of(inst, n, bg, bg, bg, scale, pw, ph, rgba)
       t.dispose()
-      let name = page.replace("-windows-simulated", "")
-      let path = dir + "/" + name + (if dark { "-dark" } else { "-light" }) + ".png"
+      let path = dir + "/" + name + ".png"
       if !ok {
         io_println(world, "Windows readback failed for \{path}")
         return 1
       }
+      if page == "21-color-actions" {
+        let footer = enter_ink(world, name + " footer", rgba, pw, 1821, 1342)
+        let menu = enter_ink(world, name + " menu", rgba, pw, 2130, 558)
+        if !footer || !menu { return 1 }
+      }
+      if svg_failures > 0 { return 1 }
       match fs_write_bytes(world, path, pixels::png(pw, ph, rgba)) {
         Ok(_) => io_println(world, "wrote \{path} (\{pw}x\{ph})")
         Err(e) => {
