@@ -104,16 +104,21 @@ def licenses(home, destination):
             shutil.copytree(src / "LICENSES", dst / "LICENSES")
 
 
+def windows_exe(source, output, *libraries):
+    # Let lld-link search the SDK's LIB paths. Clang checks bare .lib inputs locally.
+    linker_args = [arg for lib in libraries for arg in ("-Xlinker", lib)]
+    run(os.environ["CC"], "--target=x86_64-pc-windows-msvc", "-fuse-ld=lld",
+        "-D_CRT_SECURE_NO_WARNINGS", source, "-o", output, *linker_args)
+
+
 def native_tests(windows):
     # Compile the hosted integration fixtures here too. Only the dedicated
     # workflow steps may run those binaries, after smoke has exited.
     if windows:
-        cc = ["clang", "-D_CRT_SECURE_NO_WARNINGS"]
-        run(*cc, "-fsyntax-only", "desktop/native/win.c")
-        run(*cc, "desktop/tests/win_test.c", "-o", "out/win_test.exe", *WIN_LIBS)
+        windows_exe("desktop/tests/win_test.c", "out/win_test.exe", *WIN_LIBS)
         run(OUT / "win_test.exe")
-        run(*cc, "desktop/tests/win_integration.c", "-o", "out/win_integration.exe", *WIN_LIBS)
-        run(*cc, "desktop/tests/win_launcher.c", "-o", "out/win_launcher.exe", *WIN_LIBS, "dwmapi.lib")
+        windows_exe("desktop/tests/win_integration.c", "out/win_integration.exe", *WIN_LIBS)
+        windows_exe("desktop/tests/win_launcher.c", "out/win_launcher.exe", *WIN_LIBS, "dwmapi.lib")
     else:
         for name in ("mac_test", "mac_focus_test"):
             run("clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", f"desktop/tests/{name}.m",
@@ -167,8 +172,10 @@ def smoke(exe, windows):
     # A clean hosted runner only. The observer sees window bounds and the
     # child PID, never keystrokes, accessibility data, or clipboard contents.
     observer = OUT / ("observe.exe" if windows else "observe")
-    libs = ["user32.lib", "dwmapi.lib"] if windows else ["-framework", "CoreGraphics", "-framework", "CoreFoundation"]
-    run("clang", "scripts/observe.c", "-o", observer, *libs)
+    if windows:
+        windows_exe("scripts/observe.c", observer, "user32.lib", "dwmapi.lib")
+    else:
+        run("clang", "scripts/observe.c", "-o", observer, "-framework", "CoreGraphics", "-framework", "CoreFoundation")
     child = subprocess.Popen([exe], env=dict(os.environ, KITEBAR_SMOKE="1"))
     try:
         run(observer, str(child.pid), timeout=18)
