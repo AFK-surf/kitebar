@@ -1,6 +1,7 @@
 """Build and package the native app with the same pinned compiler on both hosts."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
@@ -17,6 +19,8 @@ HOST = ROOT.parent / "invar" / "packages" / "host"
 PIN = "413204a153e1511a0d34b83ef392b3a3889d9fbf"
 RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-4"
 RUNTIME_SHA256 = "e79a5346dc62dc1487f84ca03766a3362d8dee3212c3b2073388ea8ca55884bd"
+CCACHE = "ccache-4.14.4-windows-x86_64"
+CCACHE_SHA256 = "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
 ARCHIVES = {
     "darwin": ("darwin-arm64.tar.gz", "cbc940672266044da34f98d3a57e51038d9afed19806bb7959fb0e19840450af"),
     "win32": ("windows-x86_64.zip", "827db6df14fb1b73113f058de37ab925c4c98529f2c54c7b6faf56315b2f95a4"),
@@ -50,6 +54,28 @@ def compiler(folder, system):
     shutil.unpack_archive(archive, folder)
     home, = Path(folder).iterdir()
     return home
+
+
+def windows_pion_cache(work):
+    archive = verified_file(f"{CCACHE}.zip",
+                            f"https://github.com/ccache/ccache/releases/download/v4.14.4/{CCACHE}.zip",
+                            CCACHE_SHA256)
+    shutil.unpack_archive(archive, work)
+    tools = work / CCACHE
+    # Only Pion gets the wrapper. Its driver splits CC/CXX on whitespace, so
+    # resolve the compiler names from the LLVM directory configured on PATH.
+    env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+               CC="ccache clang.exe", CXX="ccache clang++.exe",
+               CCACHE_DIR=str(work / "objects"), CCACHE_DEPEND="1")
+    return tools / "ccache.exe", env
+
+
+def run_pion(pionc, *args, env):
+    start = time.monotonic()
+    try:
+        run(pionc, *args, env=env)
+    finally:
+        print(f"Pion {args[0]} took {time.monotonic() - start:.2f}s", flush=True)
 
 
 def mac_runtime(home):
@@ -127,7 +153,7 @@ def native_tests(windows):
         run(OUT / "mac_test")
 
 
-def windows_pictures(pionc):
+def windows_pictures(pionc, env):
     fonts = Path(os.environ["SystemRoot"]) / "Fonts"
     for pattern in ("msyh*.ttc", "simsun.ttc", "simhei.ttf"):
         matches = sorted(f.name for f in fonts.glob(pattern) if f.is_file())
@@ -136,8 +162,8 @@ def windows_pictures(pionc):
     with tempfile.TemporaryDirectory(dir=OUT) as temp:
         shots = Path(temp) / "shots"
         shots.mkdir()
-        run(pionc, "run", "shots", env=dict(os.environ, MBUI_NO_SINGLE_INSTANCE="1",
-                                           KITEBAR_SHOTS=str(shots)))
+        run_pion(pionc, "run", "shots", env=dict(env, MBUI_NO_SINGLE_INSTANCE="1",
+                                                KITEBAR_SHOTS=str(shots)))
         for page in ("01-suggestions", "03-link", "10-keys", "11-actions"):
             for mode in ("light", "dark"):
                 image = shots / f"{page}-{mode}.png"
@@ -198,9 +224,15 @@ def main():
         raise SystemExit("--ci is for GitHub Actions only")
     os.chdir(ROOT)
     OUT.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=OUT) as folder:
+    with ExitStack() as stack:
+        folder = stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))
         home = compiler(folder, sys.platform)
         pionc = configure(home, windows)
+        env = os.environ
+        ccache = None
+        if ci and windows:
+            work = stack.enter_context(tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]))
+            ccache, env = windows_pion_cache(Path(work))
         bundle = OUT / ("windows" if windows else "Kitebar.app")
         if bundle.exists():
             shutil.rmtree(bundle)
@@ -209,13 +241,16 @@ def main():
         with ThreadPoolExecutor(max_workers=1) as pool:
             if ci:
                 native = pool.submit(native_tests, windows)
-                run(pionc, "test", "--only-pkg", "engine", "desktop", ".",
-                    env=dict(os.environ, MBUI_NO_SINGLE_INSTANCE="1"))
+                run_pion(pionc, "test", "--only-pkg", "engine", "desktop", ".",
+                         env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
                 native.result()
-            pictures = pool.submit(windows_pictures, pionc) if ci and windows else None
-            run(pionc, "build", "--release", ".", "-o", exe)
+                if ccache:
+                    run(ccache, "--show-stats", env=env)
+            pictures = pool.submit(windows_pictures, pionc, env) if ci and windows else None
+            run_pion(pionc, "build", "--release", ".", "-o", exe, env=env)
             if pictures:
                 pictures.result()
+                run(ccache, "--show-stats", env=env)
         if windows:
             verify_windows(exe)
             licenses(home, bundle / "Licenses")

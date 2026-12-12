@@ -3,6 +3,7 @@
 
 import "codec"
 import "desktop"
+import "ui"
 
 pub enum Cmd {
   LoadSettings
@@ -10,8 +11,7 @@ pub enum Cmd {
   LoadApps
   Icon(String)
   Launch(String)
-  /// Said back as `Waited(tag)` after `ms` (the smoke run's steps: a wake from outside, which reaches the app while
-  /// no window of it is on the screen).
+  /// Paste retries and smoke steps wake the host even when all windows are hidden.
   Wait(Int, String)
 }
 
@@ -54,7 +54,29 @@ pub fn apps_of_text(text : String) -> Array[(String, String)] {
   out
 }
 
-/// The worker of the real app: the desktop package's calls, each on this thread.
+fn start_worker(world : World, s : Scope) -> ui::Worker[Cmd, Ev] {
+  let (worker, ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  spawn(s, fn() -> Unit {
+    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) { handle_native(world, cmd, emit) })
+  })
+  worker
+}
+
+// Keep worker wakes independent of window visibility. Only waits share
+// the timer queue, and the smoke run and interactive paste are disjoint.
+fn bind_workers(sys : Sys, worker : ui::Worker[Cmd, Ev], timer : ui::Worker[Cmd, Ev]) -> Kite {
+  let k = Kite::new(sys, fn(cmd : Cmd) {
+    match cmd {
+      Cmd::Wait(_, _) => timer.send(cmd) |> ignore
+      _ => worker.send(cmd) |> ignore
+    }
+  })
+  let receive = fn(ev : Ev) { k.event(ev) }
+  timer.bind(receive)
+  worker.bind(receive)
+  k
+}
+
 pub fn handle_native(world : World, cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
   match cmd {
     Cmd::LoadSettings => emit(Ev::Settings(desktop::load_settings()))

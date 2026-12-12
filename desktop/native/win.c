@@ -9,6 +9,7 @@
 #include <shlguid.h>
 #include <shlwapi.h>
 #include <wincodec.h>
+#include <oleacc.h>
 // Instantiate the SDK property keys here so no additional import library
 // is needed for PKEY_FileDescription.
 #include <initguid.h>
@@ -588,12 +589,15 @@ static Target foreground(void) {
   return t;
 }
 static Target original;
+// EVENT_SYSTEM_FOREGROUND confirms the window, not its input control.
+static int field_confirmed;
 static HWINEVENTHOOK focus_hook, front_hook;
 static UINT_PTR expiry_timer;
 
 static void cancel_paste(void) {
   attempt = (PasteAttempt){0};
   target = original = (Target){0};
+  field_confirmed = 0;
   if (expiry_timer) KillTimer(listener, expiry_timer);
   if (focus_hook) UnhookWinEvent(focus_hook);
   if (front_hook) UnhookWinEvent(front_hook);
@@ -611,6 +615,17 @@ static int clear_modifiers(void) {
   return !((GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_CONTROL) |
             GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000);
 }
+static enum FocusState control_focus(Target t, HWND active, HWND field) {
+  if (active && active != t.window) return KB_OTHER;
+  if (field && field != t.field) {
+    // WM_SETFOCUS can reach the top-level window just before it forwards
+    // focus to its edit. That window is never a substitute for the edit.
+    if (field == t.window && !field_confirmed) return KB_ARRIVING;
+    return KB_OTHER;
+  }
+  if (!active || !field) return KB_ARRIVING;
+  return KB_READY;
+}
 static enum FocusState focus_state(Target t, HWND w) {
   DWORD pid = 0;
   if (!t.window || !t.field || !IsWindow(t.field) || !IsWindowVisible(t.window) || IsIconic(t.window) ||
@@ -623,25 +638,40 @@ static enum FocusState focus_state(Target t, HWND w) {
   GUITHREADINFO info = {0};
   info.cbSize = sizeof(info);
   if (!GetGUIThreadInfo(t.tid, &info)) return KB_OTHER;
-  if ((info.hwndActive && info.hwndActive != t.window) || (info.hwndFocus && info.hwndFocus != t.field))
-    return KB_OTHER;
-  if (!info.hwndActive || !info.hwndFocus) return KB_ARRIVING;
-  return KB_READY;
+  return control_focus(t, info.hwndActive, info.hwndFocus);
+}
+
+static void note_focus(HWND w, LONG object, LONG child, enum FocusState live) {
+  // An accessibility subobject (e.g. a list item) is not a new HWND.
+  // A concrete control transition still counts even if it has already
+  // switched back by the time the asynchronous notification arrives.
+  int self = child == CHILDID_SELF && (object == OBJID_CLIENT || object == OBJID_WINDOW);
+  if (live == KB_OTHER || (live == KB_RETURNING && attempt.reached) ||
+      (self && w != original.field &&
+       (w != original.window || field_confirmed || live == KB_RETURNING))) {
+    cancel_paste();
+    return;
+  }
+  if (live == KB_READY || live == KB_ARRIVING) attempt.reached = 1;
+  if (live == KB_READY || (self && w == original.field)) field_confirmed = 1;
+}
+
+static void note_front(HWND w, int ours) {
+  if (w == original.window) attempt.reached = 1;
+  else if (attempt.reached || !ours) cancel_paste();
 }
 
 // Between worker ticks a user may move away and back. Observe transitions
 // only for the lifetime of the write. Never send input from either callback.
 static void CALLBACK changed_focus(HWINEVENTHOOK hook, DWORD event, HWND w, LONG object, LONG child,
                                    DWORD thread, DWORD time) {
-  (void)object; (void)child; (void)thread; (void)time;
+  (void)thread; (void)time;
   if (!attempt.written || !w) return;
-  if (hook == focus_hook && event == EVENT_OBJECT_FOCUS && w != original.field) {
-    cancel_paste();
+  if (hook == focus_hook && event == EVENT_OBJECT_FOCUS) {
+    note_focus(w, object, child, focus_state(original, GetForegroundWindow()));
   } else if (hook == front_hook && event == EVENT_SYSTEM_FOREGROUND) {
     DWORD pid = 0;
-    if (w == original.window) attempt.reached = 1;
-    else if (attempt.reached || !GetWindowThreadProcessId(w, &pid) || pid != GetCurrentProcessId())
-      cancel_paste();
+    note_front(w, GetWindowThreadProcessId(w, &pid) && pid == GetCurrentProcessId());
   }
 }
 static void CALLBACK expire_attempt(HWND w, UINT msg, UINT_PTR id, DWORD now) {

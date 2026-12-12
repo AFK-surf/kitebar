@@ -29,6 +29,8 @@ Invar supplies WinMain and the Windows GUI subsystem. The root manifest links re
 
 The `Desktop` workflow runs on pull requests and main. On each hosted OS, `scripts/build.py --ci` runs the engine, desktop and app tests in one Pion invocation alongside native fixture compilation and unit tests. It then builds and unpacks the release archive. It starts that copy with `KITEBAR_SMOKE=1`, checks visible → hidden → visible via OS window geometry scoped to the child PID and requires a clean exit. The normal build does not start the app.
 
+On Windows CI, the driver downloads ccache 4.14.4, verifies its SHA-256 and unpacks it under `RUNNER_TEMP`. Only Pion's test, release and screenshot commands use the wrapper. It reads Clang's dependency files and can reuse matching C and C++ objects across these commands. The log shows each command's duration and cumulative cache statistics after tests and again after the release and screenshots finish. The driver removes the temporary cache without uploading it. Local builds and macOS do not require ccache.
+
 Further integration tests run only on disposable GitHub-hosted runners. The Mac fixture opens its own destination window and a separate panel, checks focus restoration and uses a private pasteboard. Windows tests exercise clipboard and foreground handover using synthetic data, then start the same unpacked copy of `Kitebar.exe` to check global hotkeys. **These Windows tests replace the clipboard and must never run on a workstation.**
 
 For isolated search checks, with the verified compiler on PATH, use

@@ -58,6 +58,56 @@ static void test_read_lock(void) {
   puts("worker lock retry, bounded wait, pause, clear and newer copy passed");
 }
 
+// Simulated WinEvent order and GUI thread snapshots only, with no hooks,
+// real windows, clipboard access or input injection.
+static void test_focus_transitions(void) {
+  Target t = {(HWND)(uintptr_t)1, (HWND)(uintptr_t)2, 3, 4};
+  HWND other = (HWND)(uintptr_t)5;
+  original = t;
+  attempt = begin_paste(7, 100);
+  note_front(t.window, 0);
+  enum FocusState parent = control_focus(t, t.window, t.window);
+  assert(parent == KB_ARRIVING);
+  note_focus(t.window, OBJID_CLIENT, CHILDID_SELF, parent);
+  assert(attempt.reached && !field_confirmed);
+  assert(paste_step(&attempt, 101, 7, 1, 1, 1, parent) == 3);
+  enum FocusState ready = control_focus(t, t.window, t.field);
+  note_focus(t.field, OBJID_CLIENT, CHILDID_SELF, ready);
+  assert(field_confirmed && ready == KB_READY);
+  note_focus(t.window, OBJID_CLIENT, 1, ready);
+  note_focus(other, OBJID_CARET, CHILDID_SELF, ready);
+  assert(paste_step(&attempt, 120, 7, 1, 1, 1, ready) == 2);
+  cancel_paste();
+
+  for (int conflict = 0; conflict < 6; ++conflict) {
+    original = t;
+    attempt = begin_paste(7, 100);
+    note_front(t.window, 0);
+    note_focus(t.window, OBJID_WINDOW, CHILDID_SELF, parent);
+    assert(attempt.written);
+    switch (conflict) {
+      case 0: // Real focus changed, even though the event is a subobject.
+        note_focus(t.window, OBJID_CLIENT, 2, control_focus(t, t.window, other));
+        break;
+      case 1: // An edit gained focus and lost it again before dispatch.
+        note_focus(other, OBJID_CLIENT, CHILDID_SELF, ready);
+        break;
+      case 2: // Parent focus ceases to be transitional after confirmation.
+        note_focus(t.field, OBJID_CLIENT, CHILDID_SELF, ready);
+        assert(control_focus(t, t.window, t.window) == KB_OTHER);
+        note_focus(t.window, OBJID_CLIENT, CHILDID_SELF, ready);
+        break;
+      case 3: note_front(other, 0); break;
+      case 4: note_front(other, 1); break;
+      case 5: assert(paste_step(&attempt, 275, 7, 1, 1, 1, parent) == 1); break;
+    }
+    assert(!attempt.written);
+    assert(paste_step(&attempt, 276, 7, 1, 1, 1, ready) == 1);
+    cancel_paste();
+  }
+  puts("parent-to-edit handoff, accessibility events, changed control, lost foreground and timeout passed");
+}
+
 static void test_labels(void) {
   Clip *c = new_clip(NULL);
   set_source(c, L"C:\\Fixture.EXE", L"Fixture Editor");
@@ -192,6 +242,7 @@ int main(void) {
   attempt = begin_paste(17, GetTickCount64());
   assert(!kb_put(-1, 0, 1) && !attempt.written && kb_retry_paste() == 1);
   test_read_lock();
+  test_focus_transitions();
   test_labels();
   test_parts();
   test_local_files();

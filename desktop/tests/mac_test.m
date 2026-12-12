@@ -17,6 +17,35 @@ static void test_focus(void) {
   puts("incomplete capture, returning focus, changed window and field guards passed");
 }
 
+static void test_budget(NSData *image) {
+  NSData *url = [@"https://example.com/" dataUsingEncoding:NSUTF8StringEncoding];
+  size_t part = sizeof(Blob) + url.length;
+  for (int missing = 0; missing <= 1; ++missing) {
+    Clip *c = new_clip(NULL);
+    // Simulate earlier formats leaving exactly two slots, or one byte less.
+    c->cost = KB_MAX_ENTRY - 2 * part + missing;
+    capture_part(c, KB_FMT_URL, url);
+    assert(c->parts[KB_FMT_TEXT] && !strcmp(c->text, "https://example.com/"));
+    assert(!!c->parts[KB_FMT_URL] == !missing && c->cost <= KB_MAX_ENTRY);
+    drop(c);
+  }
+  Blob *preview = thumbnail(image);
+  assert(preview);
+  size_t both = image.length + preview->size + 2 * sizeof(Blob);
+  free(preview);
+  for (int missing = 0; missing <= 1; ++missing) {
+    Clip *c = example(1);
+    c->cost = KB_MAX_ENTRY - both + missing;
+    capture_part(c, KB_FMT_PNG, image);
+    assert(!!c->thumb == !missing && !!c->parts[KB_FMT_PNG] == !missing);
+    insert(c);
+    assert(length == 1 && !strcmp(history[0]->text, "copy-1"));
+    assert(used == (missing ? KB_MAX_ENTRY - both + 1 : KB_MAX_ENTRY));
+    kb_clear();
+  }
+  puts("URL and image plus preview exact fit and one-byte overflow preserved text");
+}
+
 static void test_pasteboard(void) {
   NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
   assert([pb setString:@"before" forType:NSPasteboardTypeString]);
@@ -88,6 +117,7 @@ static void test_pasteboard(void) {
   reset_monitor(0, 0);
   kb_clear();
   [pb releaseGlobally];
+  test_budget(d);
   puts("isolated pasteboard, rich and plain text, opt-in, private markers, images and self-write passed");
 }
 

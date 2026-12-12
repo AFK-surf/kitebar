@@ -306,7 +306,8 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, old : 
   let common : Array[(String, String)] = []
   let rest : Array[(String, String)] = []
   for a in apps {
-    let name = app_basename(a.1)
+    let base = app_basename(a.1)
+    let name = if base == "" { a.0.trim() } else { base }
     if common.length() < 3 && ["Finder", "Safari", "Notes", "Microsoft Edge", "Notepad", "记事本", "Calculator", "计算器", "Google Chrome", "微信", "WeChat"].contains(name) {
       common.push(a)
     } else {
@@ -973,6 +974,7 @@ pub fn Kite::enable_clips(self : Kite) -> Unit {
   if ok {
     self.save(Settings::{ ..self.settings.get(), clip_on: true })
     self.refresh_clips()
+    if self.page.get() == Page::Clips { self.field.focus() }
   } else {
     self.notice.set("无法开启剪贴板历史")
   }
@@ -1261,12 +1263,14 @@ pub fn accel_of(code : Int, mods : Int) -> String {
       "Space"
     } else if c > 32 && c < 127 {
       let ch = ascii.slice(c - 32, c - 31)
-      let shift_digit = ")!@#$%^&*(".index_of(ch)
-      if (mods & ui::mod_shift_key) != 0 && shift_digit >= 0 {
-        shift_digit.to_string()
+      // Some hosts send the shifted glyph, others the underlying key.
+      let bases = "0123456789,./;'[]\\`-="
+      let shifted = ")!@#$%^&*(<>?:\"{}|~_+".index_of(ch)
+      if (mods & ui::mod_shift_key) != 0 && shifted >= 0 {
+        bases.slice(shifted, shifted + 1)
       } else if c >= 97 && c <= 122 {
         ascii.slice(c - 64, c - 63)
-      } else if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || ",./;'[]\\`-=".contains(ch) {
+      } else if (c >= 65 && c <= 90) || bases.contains(ch) {
         ch
       } else {
         ""
@@ -1371,7 +1375,10 @@ fn Kite::caught(self : Kite, input : ui::KeyIn) -> Unit {
         "Backspace" => ui::key_code_backspace
         "Delete" => ui::key_code_delete
         _ if key.length() == 1 => 1000 + key.code_unit_at(0)
-        _ if key.starts_with("F") => ui::key_code_f1 + digits(key.slice(1, key.length())) - 1
+        _ if key.starts_with("F") && key.length() <= 3 => {
+          let n = digits(key.slice(1, key.length()))
+          if n >= 1 && n <= 12 && key == "F\{n}" { ui::key_code_f1 + n - 1 } else { 0 }
+        }
         _ => 0
       }
       self.record_key(code, mods) |> ignore

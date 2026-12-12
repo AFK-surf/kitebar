@@ -232,6 +232,34 @@ static BOOL skip_types(NSArray<NSPasteboardType> *types) {
   }
   return NO;
 }
+// Optional formats must never displace usable text. The history charges
+// the preview at insertion, so reserve both blobs before accepting an image.
+static void capture_part(Clip *c, int i, NSData *d) {
+  if (!d.length || d.length > KB_MAX_ENTRY) return;
+  size_t part = sizeof(Blob) + d.length;
+  size_t available = KB_MAX_ENTRY - c->cost;
+  if (part > available) return;
+  if (i == KB_FMT_TEXT || (i == KB_FMT_URL && !c->parts[KB_FMT_TEXT])) {
+    NSString *text = utf8(d.bytes, (int)d.length);
+    if (!text.length || memchr(d.bytes, 0, d.length)) return;
+    if (!add_part(c, KB_FMT_TEXT, d.bytes, d.length)) return;
+    prefix(c->text, text.UTF8String, KB_MAX_TEXT);
+    // A URL-only pasteboard needs searchable text first. Restore its
+    // native representation as well only when two copies fit.
+    if (i == KB_FMT_TEXT || part > available / 2) return;
+  }
+  if (i == KB_FMT_PNG || i == KB_FMT_BITMAP) {
+    Blob *thumb = thumbnail(d);
+    if (!thumb) return;
+    if (sizeof(Blob) + thumb->size > available - part || !add_part(c, i, d.bytes, d.length)) {
+      free(thumb);
+      return;
+    }
+    c->thumb = thumb;
+    return;
+  }
+  add_part(c, i, d.bytes, d.length);
+}
 static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *source) {
   if (skip_types(pb.types) || pb.changeCount != seq) return NULL;
   NSArray<NSPasteboardItem *> *items = pb.pasteboardItems;
@@ -243,22 +271,7 @@ static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *source) {
   for (int i = 0; i < KB_FMT_FORMATS; ++i) {
     if (![item.types containsObject:types[i]] || pb.changeCount != seq) continue;
     if (i == KB_FMT_BITMAP && c->thumb) continue;
-    NSData *d = [item dataForType:types[i]];
-    if (!d.length || d.length > KB_MAX_ENTRY || d.length + sizeof(Blob) > KB_MAX_ENTRY - c->cost) continue;
-    if (i == KB_FMT_TEXT || (i == KB_FMT_URL && !c->parts[KB_FMT_TEXT])) {
-      NSString *text = utf8(d.bytes, (int)d.length);
-      if (!text.length || memchr(d.bytes, 0, d.length)) continue;
-      // URL-only items also need a plain-text representation for search
-      // and paste. Never open the URL or load anything it points to.
-      if (i == KB_FMT_URL && !add_part(c, KB_FMT_TEXT, d.bytes, d.length)) continue;
-      prefix(c->text, text.UTF8String, KB_MAX_TEXT);
-    }
-    if (i == KB_FMT_PNG || i == KB_FMT_BITMAP) {
-      Blob *thumb = thumbnail(d);
-      if (!thumb) continue;
-      c->thumb = thumb;
-    }
-    if (!add_part(c, i, d.bytes, d.length)) { drop(c); return NULL; }
+    capture_part(c, i, [item dataForType:types[i]]);
   }
   return c;
 }

@@ -516,6 +516,9 @@ test "navigation Tab explicitly focuses clipboard consent before Enter enables r
   t.key(ui::key_code_enter)
   t.frame(ms=16.0)
   debug_assert(k.watching.get() && calls.log.contains("monitor true"), "explicit opt-in")
+  t.type_text("会议")
+  t.frame(ms=16.0)
+  debug_assert(k.field.focused() && k.query.get() == "会议", "type immediately after keyboard consent")
   w.close()
   t.dispose()
 }
@@ -835,6 +838,8 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   debug_assert(focused_label(t) == "记录剪贴板历史" && !k.watching.get(), "Tab alone does not opt in")
   t.key(ui::key_code_enter)
   debug_assert(k.watching.get() && calls.log.contains("monitor true"), "consent activated by Enter")
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "记录剪贴板历史" && !k.field.is_focus_asked(), "settings toggle keeps focus")
   t.tab()
   t.frame(ms=16.0)
   debug_assert(focused_label(t) == "编辑 Google 搜索", "edit first link")
@@ -951,4 +956,82 @@ test "desktop Windows recording catches modified editor keys and Alt only until 
   debug_assert(k.settings.get().clip_key == default_clip_key, "later input not recorded")
   w.close()
   t.dispose()
+}
+
+test "timing paste wakes while every native command is still queued" {
+  let (worker, io) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (timer, clock) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false),
+    put_clip: fn(_id, _plain, _paste) { 3 },
+    retry_paste: fn() {
+      calls.log.push("retry")
+      2
+    },
+  }
+  let k = bind_workers(sys, worker, timer)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, platform=3)
+  // Leave the native receiver idle. A sentinel keeps recv bounded even on
+  // the old single queue, without sleeping or depending on CPU load.
+  (k.send)(Cmd::LoadApps)
+  (k.send)(Cmd::Icon("demo"))
+  (k.send)(Cmd::Launch("demo"))
+  k.put(1, false, true)
+  timer.send(Cmd::Wait(0, "sentinel")) |> ignore
+  let wakes = hostapi::wake_count()
+  match clock.recv() {
+    Some(Cmd::Wait(12, tag)) if tag.starts_with("paste:") => clock.emit(Ev::Waited(tag))
+    _ => debug_assert(false, "paste timer stuck behind native work")
+  }
+  debug_assert(hostapi::wake_count() == wakes + 1, "external wake for the hidden panel")
+  t.frame(ms=12.0)
+  debug_assert(calls.log == ["retry"], "timer delivered alone")
+  worker.close()
+  timer.close()
+  let queued : Array[String] = []
+  io.run_loop(fn(c : Cmd, _emit : (Ev) -> Unit) {
+    match c {
+      Cmd::LoadApps => queued.push("apps")
+      Cmd::Icon(_) => queued.push("icon")
+      Cmd::Launch(_) => queued.push("launch")
+      _ => debug_assert(false, "no timers in native queue")
+    }
+  })
+  debug_assert(queued == ["apps", "icon", "launch"], "native work pending in order")
+  t.dispose()
+}
+
+test "timing Windows shell apps use translated display names in initial suggestions" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  k.apps.set([
+    ("A", "C:\\Apps\\A.lnk"), ("B", "C:\\Apps\\B.lnk"), ("C", "C:\\Apps\\C.lnk"),
+    ("记事本", "shell:AppsFolder\\OpaqueEditor!Main"),
+    ("计算器", "shell:AppsFolder\\OpaqueMath!App"),
+    ("Microsoft Edge", "shell:AppsFolder\\OpaqueBrowser!App"),
+  ])
+  let rows = k.rows.get()
+  debug_assert(rows[0].title == "记事本" && rows[1].title == "计算器" && rows[2].title == "Microsoft Edge", "shell suggestions")
+  k.set_query("OpaqueMath")
+  debug_assert(k.rows.get().length() == 0, "never index the shell identifier")
+  w.close()
+}
+
+test "timing shifted punctuation records the underlying key" {
+  let mods = ui::mod_ctrl | ui::mod_shift_key
+  for pair in [('<', ","), ('>', "."), ('?', "/"), (':', ";"), ('"', "'"), ('{', "["), ('}', "]"),
+               ('|', "\\"), ('~', "`"), ('_', "-"), ('+', "=")] {
+    debug_assert(accel_of(ui::key_of_char(pair.0), mods) == "Ctrl+Shift+" + pair.1, "normalize " + pair.1)
+  }
+}
+
+test "timing only canonical F1 through F12 names can register a function key" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  k.start_recording("launcher")
+  for key in ["F0", "F01", "F13", "F1024", "Ffoo", "F99999999999999999999999"] {
+    k.caught(ui::KeyIn::Key(true, key, "", ui::key_in_ctrl))
+    debug_assert(k.recording.get() == "launcher" && k.key_error.get().contains("不支持"), "reject " + key)
+  }
+  k.caught(ui::KeyIn::Key(true, "F12", "F12", ui::key_in_ctrl))
+  debug_assert(k.settings.get().launcher_key == "Ctrl+F12", "accept F12")
+  w.close()
 }
