@@ -35,12 +35,21 @@ jobs:
           persist-credentials: false
           path: kitebar
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: AFK-surf/invar
-          ref: 7cfb7af6a08c2e5eca0b8dc009b2f81c37a0ff09
-          persist-credentials: false
-          path: invar
+      - name: Fetch pinned public Invar source
+        shell: bash
+        env:
+          INVAR_REV: 7cfb7af6a08c2e5eca0b8dc009b2f81c37a0ff09
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init -q invar
+          git -C invar fetch -q --no-tags --depth=1 https://github.com/AFK-surf/invar.git "$INVAR_REV"
+          fetched=$(git -C invar rev-parse --verify FETCH_HEAD)
+          if [[ "$fetched" != "$INVAR_REV" ]]; then
+            echo "::error::Unexpected Invar revision $fetched"
+            exit 1
+          fi
+          git -C invar checkout -q --detach FETCH_HEAD
 
       - name: Restore Pion dependencies and compilation cache
         id: cache
@@ -51,23 +60,47 @@ jobs:
           restore-keys: |
             kitebar-${{ matrix.os }}-${{ hashFiles('kitebar/scripts/build.py', 'kitebar/.github/workflows/desktop.yml') }}-
 
-      - name: Configure the x64 Windows SDK and MSVC
+      - name: Test, package and observe the Windows launcher panel
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
-        with:
-          arch: x64
+        working-directory: kitebar
+        shell: cmd
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          @echo off
+          setlocal EnableExtensions DisableDelayedExpansion
+          set "VS_ROOT="
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\kitebar-vswhere.txt"
+          if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
+          for /f "usebackq delims=" %%I in ("%RUNNER_TEMP%\kitebar-vswhere.txt") do (
+            if defined VS_ROOT exit /b 1
+            set "VS_ROOT=%%I"
+          )
+          if not defined VS_ROOT exit /b 1
+          call "%VS_ROOT%\VC\Auxiliary\Build\vcvars64.bat"
+          if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
+          if not defined INCLUDE exit /b 1
+          if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" exit /b 1
+          python scripts/build.py --ci
+          exit /b %ERRORLEVEL%
 
-      - name: Test, package and observe the launcher panel
+      - name: Test, package and observe the macOS launcher panel
+        if: runner.os == 'macOS'
         working-directory: kitebar
         shell: bash
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
-        run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            python scripts/build.py --ci
-          else
-            python3 scripts/build.py --ci
-          fi
+        run: python3 scripts/build.py --ci
+
+      - name: Upload native Windows panel pictures
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+          (success() || hashFiles('kitebar/out/windows-shots/*.png') != '') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Kitebar-Windows-x64-3x
+          path: kitebar/out/windows-shots/*.png
+          if-no-files-found: error
 
       - name: Test panel focus and restoration on a disposable Mac
         if: runner.os == 'macOS' && runner.environment == 'github-hosted'
@@ -89,16 +122,6 @@ jobs:
           $app = (Resolve-Path -LiteralPath out/launcher-test/Kitebar.exe).ProviderPath
           ./out/win_launcher.exe "$app"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload native Windows panel pictures
-        if: >-
-          ${{ !cancelled() && runner.os == 'Windows' &&
-          (success() || hashFiles('kitebar/out/windows-shots/*.png') != '') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: Kitebar-Windows-x64-3x
-          path: kitebar/out/windows-shots/*.png
-          if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

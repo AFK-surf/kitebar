@@ -13,6 +13,8 @@ git -C ../invar checkout --detach 7cfb7af6a08c2e5eca0b8dc009b2f81c37a0ff09
 
 Pion resolves the package tags in the manifests, including the same `url-v0.1.3` that Invar uses. No separate pion-packages checkout is needed. The build downloads the official compiler archive for `413204a153e1511a0d34b83ef392b3a3889d9fbf` from `ci-toolchains-4` into `out/` and verifies its SHA-256 on every use. The operating system's installed compiler version is irrelevant.
 
+The root package `kitebar` shares a workspace and a lockfile with `engine` and `desktop`. The `shots` program depends on the launcher and keeps its own `shots/pion.lock` outside the workspace. This keeps the launcher as the root build entry point. Before packaging on either platform, the driver checks that the executable contains `KITEBAR_SMOKE` and rejects one containing `KITEBAR_SHOTS`.
+
 ## macOS
 
 Install the Xcode command line tools with the macOS 15 SDK or newer. Run `python3 scripts/build.py`. The deployment target and the bundle's minimum system version are both 15.0. The build verifies the architecture, signs locally with the ad hoc identity, checks the signature and writes `out/Kitebar-macOS-arm64.zip`. No certificate or notarization service is used.
@@ -31,7 +33,7 @@ The `Desktop` workflow runs on pull requests and main. On each hosted OS, `scrip
 
 On Windows CI, the driver downloads ccache 4.14.4, verifies its SHA-256 and unpacks it under `RUNNER_TEMP`. Pion launches `CC` as a single executable when building the MSVC runtime. The driver copies ccache to `clang.exe` and `clang++.exe` and checks both copies with `--version`. Pion receives their absolute paths in `CC` and `CXX`. The copies find the real compilers through `CCACHE_PATH`, which contains only the LLVM bin directory. Native tests and the smoke observer still call LLVM directly.
 
-Pion's test, release and screenshot commands share the temporary cache. It reads Clang's dependency files to reuse matching C and C++ objects. The log shows each command's duration and cumulative cache statistics after tests and again after the release and screenshots finish. The driver removes the cache without uploading it. Local builds and macOS do not require ccache.
+Pion's test and release commands share the temporary cache. It reads Clang's dependency files to reuse matching C and C++ objects. The log shows each command's duration and cumulative cache statistics after tests and again after the release build. The driver removes the cache without uploading it. Local builds and macOS do not require ccache.
 
 Further integration tests run only on disposable GitHub-hosted runners. The Mac fixture opens its own destination window and a separate panel, checks focus restoration and uses a private pasteboard. Windows tests exercise clipboard and foreground handover using synthetic data, then start the same unpacked copy of `Kitebar.exe` to check global hotkeys. **These Windows tests replace the clipboard and must never run on a workstation.**
 
@@ -56,7 +58,9 @@ KITEBAR_SHOTS="$PWD/out/shots" pionc run shots
 
 The separate `shots/` program uses Invar's offscreen renderer to draw the app's panel with synthetic data in light and dark modes at 3×. Set `KITEBAR_FILM=1` in the same command to also write a 60 fps interaction recording to `Kitebar.mp4`, or `KITEBAR_FILM=only` for video alone. The packaged app does not run this program.
 
-On Windows, the hosted job runs `pionc run shots` with `KITEBAR_SHOTS` set to an empty directory. It reuses the test compilation cache while the release build runs. The program renders the same panel with synthetic Windows applications, shortcut paths and clipboard entries. Invar uses DirectWrite and a Direct3D 11 WARP offscreen device. The Windows path writes PNG files directly from the rendered pixels. The Mac film path stays separate.
+Windows CI runs `pionc test . shots` with `KITEBAR_SHOTS` pointing to an empty temporary directory. The picture test renders only on Windows with a nonempty destination. The driver checks the PNGs and publishes the complete set to `out/windows-shots` before building the release. It compiles the smoke observer alongside the tests. macOS CI runs `pionc test .` to skip the Windows picture test.
+
+Use `pionc check shots` to check the picture program or `pionc run shots` to run it independently. On Windows, it renders the same panel with synthetic applications, shortcut paths and clipboard entries. Invar uses DirectWrite and a Direct3D 11 WARP offscreen device. The Windows path writes PNG files directly from the rendered pixels. The Mac film path stays separate.
 
 The `Kitebar-Windows-x64-3x` artifact contains eight 2040 × 1320 PNGs covering suggestions, `gh invar`, shortcut settings and clipboard actions in both themes. The pictures are separate from the application archive. They show the panel only, without the Windows desktop.
 

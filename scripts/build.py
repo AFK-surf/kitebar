@@ -150,6 +150,7 @@ def native_tests(windows):
         run(OUT / "win_test.exe")
         windows_exe("desktop/tests/win_integration.c", "out/win_integration.exe", *WIN_LIBS)
         windows_exe("desktop/tests/win_launcher.c", "out/win_launcher.exe", *WIN_LIBS, "dwmapi.lib")
+        windows_exe("scripts/observe.c", OUT / "observe.exe", "user32.lib", "dwmapi.lib")
     else:
         for name in ("mac_test", "mac_focus_test"):
             run("clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", f"desktop/tests/{name}.m",
@@ -158,17 +159,17 @@ def native_tests(windows):
         run(OUT / "mac_test")
 
 
-def windows_pictures(pionc, env):
+def windows_tests(pionc, env):
     fonts = Path(os.environ["SystemRoot"]) / "Fonts"
     for pattern in ("msyh*.ttc", "simsun.ttc", "simhei.ttf"):
         matches = sorted(f.name for f in fonts.glob(pattern) if f.is_file())
         print("Windows CJK font files", pattern, ", ".join(matches) or "none", flush=True)
-    # Reuse the dev objects from the panel tests. Publish only complete sets.
+    # Render in the same Pion test invocation. Publish only complete sets.
     with tempfile.TemporaryDirectory(dir=OUT) as temp:
         shots = Path(temp) / "shots"
         shots.mkdir()
-        run_pion(pionc, "run", "shots", env=dict(env, MBUI_NO_SINGLE_INSTANCE="1",
-                                                KITEBAR_SHOTS=str(shots)))
+        run_pion(pionc, "test", ".", "shots",
+                 env=dict(env, MBUI_NO_SINGLE_INSTANCE="1", KITEBAR_SHOTS=str(shots)))
         for page in ("01-suggestions", "03-link", "10-keys", "11-actions"):
             for mode in ("light", "dark"):
                 image = shots / f"{page}-{mode}.png"
@@ -177,6 +178,13 @@ def windows_pictures(pionc, env):
                 if header[:8] != b"\x89PNG\r\n\x1a\n" or header[16:24] != struct.pack(">II", 2040, 1320):
                     raise SystemExit(f"Expected a 3x panel PNG: {image}")
         shots.rename(OUT / "windows-shots")
+
+
+def verify_launcher(exe):
+    # A successful link can still select the standalone picture program.
+    data = exe.read_bytes()
+    if b"KITEBAR_SMOKE" not in data or b"KITEBAR_SHOTS" in data:
+        raise SystemExit(f"Expected the Kitebar launcher entry point: {exe}")
 
 
 def verify_windows(exe):
@@ -203,9 +211,7 @@ def smoke(exe, windows):
     # A clean hosted runner only. The observer sees window bounds and the
     # child PID, never keystrokes, accessibility data, or clipboard contents.
     observer = OUT / ("observe.exe" if windows else "observe")
-    if windows:
-        windows_exe("scripts/observe.c", observer, "user32.lib", "dwmapi.lib")
-    else:
+    if not windows:
         run("clang", "scripts/observe.c", "-o", observer, "-framework", "CoreGraphics", "-framework", "CoreFoundation")
     child = subprocess.Popen([exe], env=dict(os.environ, KITEBAR_SMOKE="1"))
     try:
@@ -243,19 +249,21 @@ def main():
             shutil.rmtree(bundle)
         exe = bundle / ("Kitebar.exe" if windows else "Contents/MacOS/Kitebar")
         exe.parent.mkdir(parents=True)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            if ci:
+        if ci:
+            with ThreadPoolExecutor(max_workers=1) as pool:
                 native = pool.submit(native_tests, windows)
-                run_pion(pionc, "test", "--only-pkg", "engine", "desktop", ".",
-                         env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
+                if windows:
+                    windows_tests(pionc, env)
+                else:
+                    run_pion(pionc, "test", ".",
+                             env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
                 native.result()
-                if ccache:
-                    run(ccache, "--show-stats", env=env)
-            pictures = pool.submit(windows_pictures, pionc, env) if ci and windows else None
-            run_pion(pionc, "build", "--release", ".", "-o", exe, env=env)
-            if pictures:
-                pictures.result()
+            if ccache:
                 run(ccache, "--show-stats", env=env)
+        run_pion(pionc, "build", "--release", ".", "-o", exe, env=env)
+        verify_launcher(exe)
+        if ccache:
+            run(ccache, "--show-stats", env=env)
         if windows:
             verify_windows(exe)
             licenses(home, bundle / "Licenses")

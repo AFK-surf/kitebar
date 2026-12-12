@@ -1,0 +1,13 @@
+import "host"
+import "ui"
+
+test "render Windows panel pictures when requested" (world : World) {
+  if host::native_host().platform() == 3 && env_get(world, "KITEBAR_SHOTS").is_some() {
+    host::install()
+    let dir = ui::env("KITEBAR_SHOTS")
+    if dir != "" {
+      let status = windows_pictures(world, dir)
+      debug_assert(status == 0, "Windows panel rendering failed")
+    }
+  }
+}
