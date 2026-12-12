@@ -27,6 +27,7 @@ pub struct Settings {
   launcher_key : String
   clip_key : String
   links : Array[Link]
+  favorites : Array[String]
   uses : Array[Use]
   clip_on : Bool
   seq : Int
@@ -54,6 +55,7 @@ pub fn default_settings() -> Settings {
     launcher_key: default_launcher_key,
     clip_key: default_clip_key,
     links: default_links(),
+    favorites: [],
     uses: [],
     clip_on: false,
     seq: 0,
@@ -132,7 +134,24 @@ pub fn parse_settings(text : String) -> Settings {
     }
     _ => ()
   }
+  let favorites : Array[String] = []
+  match o.get("favorites") {
+    Some(codec::Json::Array(xs)) => {
+      let seen : Map[String, Bool] = Map::new()
+      for x in xs {
+        match x {
+          codec::Json::String(id) if stable_id(id) && !seen.contains(id) => {
+            seen.set(id, true)
+            favorites.push(id)
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
   Settings::{
+    favorites,
     launcher_key: jstr(o, "launcher_key", d.launcher_key),
     clip_key: jstr(o, "clip_key", d.clip_key),
     links,
@@ -166,6 +185,11 @@ pub fn settings_text(s : Settings) -> String {
     links.push(codec::Json::object(lm))
   }
   m.set("links", codec::Json::array(links))
+  let favorites : Array[codec::Json] = []
+  for id in s.favorites {
+    if stable_id(id) { favorites.push(codec::Json::string(id)) }
+  }
+  m.set("favorites", codec::Json::array(favorites))
   let uses : Array[codec::Json] = []
   for u in s.uses {
     let um : collections::OrderedMap[String, codec::Json] = collections::ordered_map_new()
@@ -236,5 +260,11 @@ pub fn settings_without_link(s : Settings, id : String) -> Settings {
       uses.push(u)
     }
   }
-  Settings::{ ..s, links, uses }
+  Settings::{ ..s, links, uses, favorites: remove_word(s.favorites, "link:" + id) }
+}
+
+// Only catalog entries have persistent identities. A typed path, a clip and a link invocation do not.
+fn stable_id(id : String) -> Bool {
+  (id.starts_with("app:") && id.length() > 4) || (id.starts_with("link:") && id.length() > 5) ||
+    ["cmd:clips", "cmd:new-link", "cmd:links", "cmd:settings", "cmd:reload", "cmd:quit"].contains(id)
 }

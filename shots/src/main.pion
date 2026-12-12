@@ -13,69 +13,61 @@ pub fn main(world : World) -> Int {
   if hostapi::platform() == 3 {
     return windows_pictures(world, dir)
   }
-  let real_icons = hostapi::platform() == 0
-  let mut ok = true
   let mode = ui::env("KITEBAR_FILM")
-  let pages = if mode == "only" { [] } else { kitebar::demo_pages() }
-  for page in pages {
+  let windows = ui::env("KITEBAR_WINDOWS") == "1" || mode == "filters"
+  let compare = windows && ui::env("KITEBAR_COMPARE") == "1"
+  let real_icons = !windows && hostapi::platform() == 0
+  let selection = ui::env("KITEBAR_SHOT_PAGES")
+  let selected : Array[String] = if selection == "" { [] } else { selection.split(",") }
+  let available = if windows { windows_pages() } else { kitebar::demo_pages() }
+  let toasts : Array[String] = if windows { [] } else { ["12-toast", "12-toast-windows-simulated", "12-toast-stopped"] }
+  for page in selected {
+    if !available.contains(page) && !toasts.contains(page) {
+      io_println(world, "Unknown picture: " + page)
+      return 1
+    }
+  }
+  let want = fn(page : String) -> Bool {
+    mode != "only" && mode != "filters" && (selected.length() == 0 || selected.contains(page))
+  }
+  for page in available {
+    if !want(page) { continue }
     for dark in [false, true] {
-      let k = kitebar::demo_state(page, real_icons=real_icons)
-      let path = dir + "/" + page + (if dark { "-dark" } else { "-light" }) + ".png"
+      let k = kitebar::demo_state(page, real_icons=real_icons, windows=windows)
+      let panel = match demo_panel(world, k, page, compare=compare) {
+        Some(tree) => tree
+        None => return 1
+      }
+      let name = if windows { page.replace("-windows-simulated", "") } else { page }
+      let path = dir + "/" + name + (if dark { "-dark" } else { "-light" }) + ".png"
       let made = film::picture(
-        fn(root : view::View) { kitebar::panel(root, k) },
+        panel,
         path=path,
-        w=kitebar::panel_w,
-        h=kitebar::panel_h,
-        // Same panel, Windows controls and key dispatch simulated by the offscreen Tester.
-        platform=if page.contains("windows-simulated") { 3 } else { 0 },
-        scale=3.0,
-        dark=dark,
-        at=400.0,
-        transparent=true,
-        theme=kitebar::app_theme,
+        w=if compare { 768.0 } else { kitebar::panel_w },
+        h=if compare { 492.0 } else { kitebar::panel_h },
+        platform=if windows || page.contains("windows-simulated") { 3 } else { 0 },
+        scale=3.0, dark=dark, at=400.0, transparent=!compare, theme=kitebar::app_theme,
       )
       hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
-      ok = ok && made
+      if !made { return 1 }
     }
   }
-  if mode != "only" {
-    for name in ["12-toast", "12-toast-windows-simulated", "12-toast-stopped"] {
-      let mac = !name.contains("windows-simulated")
-      for dark in [false, true] {
-        let path = dir + "/" + name + (if dark { "-dark" } else { "-light" }) + ".png"
-        let made = film::picture(
-          fn(root : view::View) { kitebar::demo_toast(root, mac, stopped=name == "12-toast-stopped") },
-          path=path, w=kitebar::toast_w, h=kitebar::toast_h, platform=if mac { 0 } else { 3 },
-          scale=3.0, dark=dark, at=300.0, transparent=true, theme=kitebar::app_theme,
-        )
-        hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
-        ok = ok && made
-      }
+  for name in toasts {
+    if !want(name) { continue }
+    let mac = !name.contains("windows-simulated")
+    for dark in [false, true] {
+      let path = dir + "/" + name + (if dark { "-dark" } else { "-light" }) + ".png"
+      let made = film::picture(
+        fn(root : view::View) { kitebar::demo_toast(root, mac, stopped=name == "12-toast-stopped") },
+        path=path, w=kitebar::toast_w, h=kitebar::toast_h, platform=if mac { 0 } else { 3 },
+        scale=3.0, dark=dark, at=300.0, transparent=true, theme=kitebar::app_theme,
+      )
+      hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
+      if !made { return 1 }
     }
   }
-  if mode == "1" || mode == "only" {
-    let k = kitebar::demo_state("01-suggestions", real_icons=real_icons)
-    let path = dir + "/Kitebar.mp4"
-    let script = [
-      "wait 650", "tapxy 118 28", "type b", "wait 140", "type w", "wait 140", "type l",
-      "until =备忘录", "wait 550", "key cmd+k", "until =在访达中显示", "wait 440",
-      "key down", "wait 480", "key escape", "wait 200", "key escape", "wait 460",
-      "tap =剪贴板历史", "until =开启剪贴板历史", "wait 640", "tap =开启剪贴板历史",
-      "until =最近复制", "wait 480", "key down", "wait 420", "key cmd+k",
-      "until =粘贴为纯文本", "wait 700", "key escape", "wait 280", "key escape", "wait 400",
-      "type gh", "wait 300", "key tab", "wait 240", "type invar", "until =invar", "wait 780",
-    ].join("\n")
-    let made = film::film(
-      fn(root : view::View) {
-        // H.264 has no alpha. Keep the panel top-aligned over a quiet backdrop.
-        root.ground(0x424956FFL) |> ignore
-        kitebar::panel(root, k)
-      },
-      script=script, out=path, w=kitebar::panel_w, h=kitebar::panel_h,
-      scale=3.0, fps=60, dark=true, theme=kitebar::app_theme,
-    )
-    hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
-    ok = ok && made
+  if mode == "1" || mode == "only" || mode == "filters" {
+    if !record(dir, windows, mode == "filters", real_icons) { return 1 }
   }
-  if ok { 0 } else { 1 }
+  0
 }

@@ -46,6 +46,58 @@ static void test_budget(NSData *image) {
   puts("URL and image plus preview exact fit and one-byte overflow preserved text");
 }
 
+static void copy_source_fixture(NSPasteboard *pb, NSData *marker, NSString *frontmost) {
+  [pb clearContents];
+  NSPasteboardItem *item = [NSPasteboardItem new];
+  assert([item setString:@"same text" forType:NSPasteboardTypeString]);
+  if (marker) assert([item setData:marker forType:@"org.nspasteboard.source"]);
+  assert([pb writeObjects:@[item]]);
+  observe(pb, frontmost);
+  assert(length == 1 && !strcmp(history[0]->text, "same text"));
+}
+
+static void test_sources(NSPasteboard *pb) {
+  NSString *other = @"Other App";
+  NSString *identifier = @"org.example.Copy-Fixture2";
+  copy_source_fixture(pb, [identifier dataUsingEncoding:NSUTF8StringEncoding], other);
+  assert(!strcmp(history[0]->source, identifier.UTF8String));
+  int idBefore = history[0]->id;
+  Rows *before = kb_clips();
+  copy_source_fixture(pb, nil, other);
+  assert(history[0]->id == idBefore && !strcmp(history[0]->source, "Other App（推测）"));
+  assert(!strcmp(kb_second(before, 0), identifier.UTF8String));
+  kb_release(before);
+  NSString *longName = [@"" stringByPaddingToLength:100 withString:@"图" startingAtIndex:0];
+  copy_source_fixture(pb, nil, longName);
+  assert([[NSString stringWithUTF8String:history[0]->source] hasSuffix:@"（推测）"]);
+  copy_source_fixture(pb, nil, nil);
+  assert(!history[0]->source[0]);
+
+  NSString *longID = [@"org." stringByPaddingToLength:256 withString:@"a" startingAtIndex:0];
+  for (NSData *marker in @[[NSData data], [NSData dataWithBytes:"org.\xff" length:5],
+                           [NSData dataWithBytes:"org.\0app" length:8],
+                           [@"org.example.\nApp" dataUsingEncoding:NSUTF8StringEncoding],
+                           [@"org..example" dataUsingEncoding:NSUTF8StringEncoding],
+                           [@"org.example/App" dataUsingEncoding:NSUTF8StringEncoding],
+                           [longID dataUsingEncoding:NSUTF8StringEncoding]]) {
+    copy_source_fixture(pb, marker, other);
+    assert(!history[0]->source[0]);
+  }
+  // Exercise the setString: convention and a local display name if Finder
+  // is running. This also works on a machine with no logged-in desktop.
+  [pb clearContents];
+  NSPasteboardItem *item = [NSPasteboardItem new];
+  assert([item setString:@"same text" forType:NSPasteboardTypeString]);
+  assert([item setString:@"com.apple.finder" forType:@"org.nspasteboard.source"]);
+  assert([pb writeObjects:@[item]]);
+  observe(pb, other);
+  NSString *finder = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"].firstObject.localizedName;
+  assert(length == 1 && !strcmp(history[0]->source, finder.length ? finder.UTF8String : "com.apple.finder"));
+  assert(history[0]->id == idBefore);
+  kb_clear();
+  puts("source marker, deduplication, inferred and unknown sources passed");
+}
+
 static void test_pasteboard(void) {
   NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
   assert([pb setString:@"before" forType:NSPasteboardTypeString]);
@@ -58,10 +110,12 @@ static void test_pasteboard(void) {
     NSPasteboardItem *privateItem = [NSPasteboardItem new];
     [privateItem setString:@"private" forType:NSPasteboardTypeString];
     [privateItem setString:@"1" forType:type];
+    [privateItem setString:@"org.example.Private" forType:@"org.nspasteboard.source"];
     assert([pb writeObjects:@[privateItem]]);
     observe(pb, @"Fixture");
     assert(!length);
   }
+  test_sources(pb);
   [pb clearContents];
   assert([pb setString:@"https://example.com/path" forType:NSPasteboardTypeURL]);
   observe(pb, @"Fixture");
@@ -121,8 +175,12 @@ static void test_pasteboard(void) {
   puts("isolated pasteboard, rich and plain text, opt-in, private markers, images and self-write passed");
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
   @autoreleasepool {
+    if (argc == 2 && !strcmp(argv[1], "--pasteboard-only")) {
+      test_pasteboard();
+      return 0;
+    }
     test_history();
     test_focus();
     NSFileManager *fm = NSFileManager.defaultManager;

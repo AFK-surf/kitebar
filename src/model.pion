@@ -14,6 +14,7 @@ import "utf16"
 pub enum Page {
   Search
   Clips
+  Links
   LinkForm
   Settings
 }
@@ -72,6 +73,9 @@ pub struct Sys {
 struct Catalog {
   items : Array[engine::Item]
   rows : Array[Row]
+  /// Empty-query rows cached only when favorites need a separate ranking.
+  initial : Array[Row]
+  favorite_count : Int
 }
 
 pub struct Kite {
@@ -94,10 +98,19 @@ pub struct Kite {
   icons : signals::Signal[Int]
   selected : signals::Signal[Int]
   top : signals::Signal[Int]
+  action_field : ui::Field
+  action_query : signals::Signal[String]
+  type_field : ui::Field
+  type_query : signals::Signal[String]
+  link_type : signals::Signal[String]
+  clip_type : signals::Signal[String]
+  types_open : signals::Signal[Bool]
+  type_sel : signals::Signal[Int]
   actions_open : signals::Signal[Bool]
   action_sel : signals::Signal[Int]
   notice : signals::Signal[String]
   recording : signals::Signal[String]
+  clip_registered : signals::Signal[Bool]
   key_error : signals::Signal[String]
   editing : signals::Signal[String]
   name_f : ui::Field
@@ -117,7 +130,7 @@ pub struct Kite {
 }
 
 /// Rows the list shows at once.
-pub let visible_rows : Int = 6
+pub let visible_rows : Int = 8
 
 /// Results asked of the search at most.
 let result_cap : Int = 60
@@ -128,6 +141,12 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let apps : signals::Signal[Array[(String, String)]] = signals::signal_by([], same=fn(_a, _b) { false })
   let settings = signals::signal_by(default_settings(), same=fn(a, b) { a == b })
   let clips : signals::Signal[Array[desktop::Clip]] = signals::signal_by([], same=fn(_a, _b) { false })
+  let clip_type = signals::signal("all")
+  let link_type = signals::signal("all")
+  let links = signals::computed_by(
+    fn(_old) { link_catalog(settings.get().links, link_type.get()) },
+    same=fn(_a, _b) { false },
+  )
   let clip_index = signals::computed_by(
     fn(_old) { clip_catalog(clips.get()) },
     same=fn(_a, _b) { false },
@@ -139,7 +158,8 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let rows = signals::computed_by(
     fn(_old) {
       match page.get() {
-        Page::Clips => if settings.get().clip_on { clip_rows(clip_index.get(), query.get()) } else { [] }
+        Page::Clips => if settings.get().clip_on { clip_rows(clip_index.get(), query.get(), clip_type.get()) } else { [] }
+        Page::Links => link_rows(links.get(), query.get())
         _ => search_rows(catalog.get(), settings.get(), query.get(), sys.home)
       }
     },
@@ -162,10 +182,19 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     icons: signals::signal(0),
     selected: signals::signal(0),
     top: signals::signal(0),
+    action_field: ui::Field::new(),
+    action_query: signals::signal(""),
+    type_field: ui::Field::new(),
+    type_query: signals::signal(""),
+    link_type,
+    clip_type,
+    types_open: signals::signal(false),
+    type_sel: signals::signal(0),
     actions_open: signals::signal(false),
     action_sel: signals::signal(0),
     notice: signals::signal(""),
     recording: signals::signal(""),
+    clip_registered: signals::signal(false),
     key_error: signals::signal(""),
     editing: signals::signal(""),
     name_f: ui::Field::new(),
@@ -210,6 +239,13 @@ fn builtins(mac : Bool) -> Array[Builtin] {
       subtitle: "用关键词直达网页搜索",
       icon: "link",
       keywords: ["quicklink", "new link", "添加"],
+    },
+    Builtin::{
+      id: "cmd:links",
+      title: "搜索快捷链接",
+      subtitle: "按名称、网址或关键词查找",
+      icon: "link",
+      keywords: ["quicklinks"],
     },
     Builtin::{
       id: "cmd:settings",
@@ -298,7 +334,7 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, old : 
     let keys : Array[String] = if l.trigger != "" { [l.trigger] } else { [] }
     let host = host_of(l.url)
     items.push(engine::item(id, l.name, host, "link", keys, count, last))
-    rows.push(Row::{ id, title: l.name, subtitle: host, kind: "link", icon: "globe", image: "", tag: "链接", hint: l.trigger })
+    rows.push(link_row(l, host))
   }
 
   // Registration order breaks ties for unused entries. Start with familiar
@@ -339,7 +375,37 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, old : 
   for i in start..<rest.length() {
     add_app(rest[i])
   }
-  Catalog::{ items, rows }
+  if s.favorites.length() == 0 {
+    return Catalog::{ items, rows, initial: [], favorite_count: 0 }
+  }
+  // Claim each ID once, first in saved order, then in registration order.
+  // Rank only the remaining items, with the same cap as an unpinned list.
+  let available : Map[String, Int] = Map::new()
+  for i, r in rows {
+    if !available.contains(r.id) { available.set(r.id, i) }
+  }
+  let initial : Array[Row] = []
+  for id in s.favorites {
+    match available.get(id) {
+      Some(i) => {
+        initial.push(rows[i])
+        available.remove(id)
+      }
+      None => ()
+    }
+  }
+  let favorite_count = initial.length()
+  let ordinary : Array[engine::Item] = []
+  let indices : Array[Int] = []
+  for i, r in rows {
+    if available.contains(r.id) {
+      ordinary.push(items[i])
+      indices.push(i)
+      available.remove(r.id)
+    }
+  }
+  for i in engine::search(ordinary, "", result_cap) { initial.push(rows[indices[i]]) }
+  Catalog::{ items, rows, initial, favorite_count }
 }
 
 /// A path typed as one (`/…`, `~/…`, `C:\…`): the full path it names ("" none).
@@ -496,6 +562,7 @@ fn go_row(l : Link, words : String) -> Row {
 }
 
 fn search_rows(c : Catalog, s : Settings, q : String, home : String) -> Array[Row] {
+  if q == "" && c.initial.length() > 0 { return c.initial }
   let out : Array[Row] = []
   let skip = match link_typed(s, q) {
     Some((l, words)) => {
@@ -538,7 +605,7 @@ fn clip_catalog(clips : Array[desktop::Clip]) -> Catalog {
   let items : Array[engine::Item] = []
   let rows : Array[Row] = []
   for c in clips {
-    let link = c.text.starts_with("http://") || c.text.starts_with("https://")
+    let kind = clip_kind(c)
     let title = if c.image { if c.text != "" { c.text } else { "图片" } } else { clip_title(c.text) }
     items.push(engine::item("clip:\{c.id}", title, c.source, "clip", if c.image { [] } else { [c.text] }, 0, 0))
     rows.push(Row::{
@@ -546,19 +613,19 @@ fn clip_catalog(clips : Array[desktop::Clip]) -> Catalog {
       title: title,
       subtitle: c.source,
       kind: "clip",
-      icon: if c.image { "image" } else if link { "link" } else { "file-text" },
+      icon: if c.image { "image" } else if kind == "link" { "link" } else { "file-text" },
       image: if c.image { "clip:\{c.id}" } else { "" },
-      tag: if c.image { "图片" } else if link { "链接" } else { "文本" },
+      tag: clip_type_label(kind),
       hint: "",
     })
   }
-  Catalog::{ items, rows }
+  Catalog::{ items, rows, initial: [], favorite_count: 0 }
 }
 
-fn clip_rows(c : Catalog, q : String) -> Array[Row] {
+fn clip_rows(c : Catalog, q : String, kind : String) -> Array[Row] {
   let out : Array[Row] = []
   for i in engine::search(c.items, q, 100) {
-    if i >= 0 && i < c.rows.length() {
+    if i >= 0 && i < c.rows.length() && (kind == "all" || c.rows[i].tag == clip_type_label(kind)) {
       out.push(c.rows[i])
     }
   }
@@ -618,11 +685,11 @@ pub fn Kite::select(self : Kite, i : Int) -> Unit {
 /// The query changed: the first row selected again, the list from its top, the action menu closed.
 pub fn Kite::set_query(self : Kite, q : String) -> Unit {
   self.pending.v = None
+  self.close_menus()
   signals::batch(fn() {
     self.query.set(q)
     self.selected.set(0)
     self.top.set(0)
-    self.actions_open.set(false)
   })
 }
 
@@ -650,6 +717,7 @@ fn Kite::used(self : Kite, id : String) -> Unit {
 pub fn Kite::settings_came(self : Kite, text : String) -> Unit {
   let s = parse_settings(text)
   self.settings.set(s)
+  self.key_error.set("")
   self.apply_hotkey("launcher", s.launcher_key)
   self.apply_hotkey("clip", s.clip_key)
   self.loaded.set(true)
@@ -665,9 +733,11 @@ pub fn Kite::settings_came(self : Kite, text : String) -> Unit {
 fn Kite::apply_hotkey(self : Kite, id : String, accel : String) -> Bool {
   if accel == "" {
     (self.sys.hotkey_clear)(id)
+    if id == "clip" { self.clip_registered.set(false) }
     return true
   }
   let ok = (self.sys.hotkey_set)(id, accel)
+  if id == "clip" { self.clip_registered.set(ok) }
   if !ok {
     self.key_error.set("\{hotkey_label(accel, self.sys.mac)} 无法注册：可能已被系统或其他应用占用")
   }
@@ -703,9 +773,11 @@ pub fn Kite::dismiss(self : Kite) -> Unit {
   }
   (self.sys.hide_panel)()
   self.pending.v = None
+  self.close_menus(refocus=false)
   signals::batch(fn() {
     self.shown.set(false)
-    self.actions_open.set(false)
+    self.clip_type.set("all")
+    self.link_type.set("all")
     self.recording.set("")
     self.notice.set("")
   })
@@ -717,6 +789,7 @@ pub fn Kite::dismiss(self : Kite) -> Unit {
 }
 
 pub fn Kite::open_page(self : Kite, page : Page, direct~ : Bool = false) -> Unit {
+  self.close_menus(refocus=false)
   self.direct_clips.v = direct
   self.pending.v = None
   if page != Page::Clips {
@@ -725,14 +798,18 @@ pub fn Kite::open_page(self : Kite, page : Page, direct~ : Bool = false) -> Unit
   signals::batch(fn() {
     self.page.set(page)
     self.recording.set("")
-    self.actions_open.set(false)
+    self.clip_type.set("all")
+    self.link_type.set("all")
     self.notice.set("")
     self.form_error.set("")
   })
   self.clear_query()
   match page {
-    Page::Clips => self.refresh_clips()
-    Page::Search | Page::LinkForm => self.field.focus()
+    Page::Clips => {
+      self.refresh_clips()
+      self.field.focus()
+    }
+    Page::Search | Page::Links | Page::LinkForm => self.field.focus()
     Page::Settings => ()
   }
 }
@@ -842,7 +919,11 @@ pub fn Kite::choose(self : Kite, how : String) -> Unit {
 }
 
 fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
-  self.actions_open.set(false)
+  self.close_menus()
+  if act == "favorite" {
+    self.toggle_favorite(r.id)
+    return
+  }
   if r.id.starts_with("app:") {
     let path = r.id.slice(4, r.id.length())
     match act {
@@ -867,16 +948,20 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
           "edit" => self.edit_link(l)
           "delete" => {
             self.save(settings_without_link(self.settings.get(), l.id))
+            let n = self.rows.get().length()
+            if self.selected.get() >= n { self.select(if n > 0 { n - 1 } else { 0 }) }
+            self.scroll_by(0)
             self.notice.set("已删除“\{l.name}”")
           }
           "copy" => self.copy_text(l.url, "已复制网址")
           _ => {
             let words = match link_typed(self.settings.get(), self.query.get()) {
-              Some((tl, w)) if tl.id == l.id => w
+              Some((tl, w)) if r.id.starts_with("go:") && tl.id == l.id => w
               _ => ""
             }
             if words == "" && l.url.contains("{query}") && l.trigger != "" {
               // (no words yet: the trigger typed for them, the person types the rest)
+              if self.page.get() == Page::Links { self.open_page(Page::Search) }
               self.field.set(l.trigger + " ")
               self.set_query(l.trigger + " ")
             } else {
@@ -954,6 +1039,7 @@ fn Kite::copy_text(self : Kite, text : String, said : String) -> Unit {
 fn Kite::command(self : Kite, id : String) -> Unit {
   match id {
     "cmd:clips" => self.open_page(Page::Clips)
+    "cmd:links" => self.open_page(Page::Links)
     "cmd:new-link" => self.edit_link(Link::{ id: "", name: "", trigger: "", url: "https://" })
     "cmd:settings" => self.open_page(Page::Settings)
     "cmd:reload" => {
@@ -981,6 +1067,8 @@ pub fn Kite::enable_clips(self : Kite) -> Unit {
 }
 
 pub fn Kite::disable_clips(self : Kite) -> Unit {
+  if self.page.get() == Page::Clips { self.close_menus() }
+  self.clip_type.set("all")
   (self.sys.monitor)(false) |> ignore
   self.watching.set(false)
   (self.sys.clear_clips)()
@@ -1116,7 +1204,7 @@ fn Kite::retry_after(self : Kite, tag : String) -> Unit {
 // ---------------------------------------------------------------------------------------------------------------
 // Actions (⌘K)
 
-pub fn Kite::acts(self : Kite) -> Array[Act] {
+fn Kite::row_actions(self : Kite) -> Array[Act] {
   let mac = self.sys.mac
   let cmd = if mac { "⌘" } else { "Ctrl+" }
   let enter = if mac { "↵" } else { "Enter" }
@@ -1138,16 +1226,24 @@ pub fn Kite::acts(self : Kite) -> Array[Act] {
             out.push(Act::{ id: "reveal", title: reveal, keys: "", icon: "folder", danger: false })
           }
           out.push(Act::{ id: "copy", title: "复制路径", keys: "", icon: "copy", danger: false })
+          self.add_favorite_action(out, r)
           out
         }
-        "command" => [Act::{ id: "default", title: "运行", keys: enter, icon: "zap", danger: false }]
-        "link" =>
-          [
+        "command" => {
+          let out = [Act::{ id: "default", title: "运行", keys: enter, icon: "zap", danger: false }]
+          self.add_favorite_action(out, r)
+          out
+        }
+        "link" => {
+          let out = [
             Act::{ id: "default", title: "打开", keys: enter, icon: "external-link", danger: false },
             Act::{ id: "edit", title: "编辑链接", keys: "", icon: "edit", danger: false },
             Act::{ id: "copy", title: "复制网址", keys: "", icon: "copy", danger: false },
-            Act::{ id: "delete", title: "删除链接", keys: "", icon: "trash", danger: true },
           ]
+          self.add_favorite_action(out, r)
+          out.push(Act::{ id: "delete", title: "删除链接", keys: "", icon: "trash", danger: true })
+          out
+        }
         "file" =>
           [
             Act::{ id: "default", title: reveal, keys: enter, icon: "folder", danger: false },
@@ -1163,7 +1259,7 @@ pub fn Kite::acts(self : Kite) -> Array[Act] {
           }
           for a in [
             Act::{ id: "pause", title: if self.watching.get() { "暂停记录" } else { "继续记录" }, keys: "", icon: if self.watching.get() { "pause" } else { "play" }, danger: false },
-            Act::{ id: "delete", title: "删除条目", keys: if mac { "⌘⌫" } else { "Ctrl+Del" }, icon: "trash", danger: true },
+            Act::{ id: "delete", title: "删除条目", keys: if !self.clip_delete_enabled() { "" } else if mac { "⌘⌫" } else { "Ctrl+Del" }, icon: "trash", danger: true },
             Act::{ id: "clear", title: "清空全部", keys: "", icon: "eraser", danger: true },
           ] {
             out.push(a)
@@ -1177,15 +1273,19 @@ pub fn Kite::acts(self : Kite) -> Array[Act] {
 
 pub fn Kite::toggle_actions(self : Kite) -> Unit {
   if self.actions_open.get() {
-    self.actions_open.set(false)
+    self.close_menus()
   } else if self.acts().length() > 0 {
+    self.pending.v = None
+    self.close_menus(refocus=false)
+    self.field.let_go()
     self.action_sel.set(0)
     self.actions_open.set(true)
+    self.action_field.focus()
   }
 }
 
 pub fn Kite::run_act(self : Kite, id : String) -> Unit {
-  self.actions_open.set(false)
+  self.close_menus()
   match self.current() {
     Some(r) => self.run(r, id)
     None => if id == "pause" { self.toggle_pause() }
@@ -1427,6 +1527,7 @@ pub fn Kite::record_key(self : Kite, code : Int, mods : Int) -> Bool {
   // Both hosts register the replacement before releasing the old chord,
   // preserving the original binding if another app owns the new chord.
   if (self.sys.hotkey_set)(which, accel) {
+    if which == "clip" { self.clip_registered.set(true) }
     self.key_error.set("")
     if accel == mine {
       return true
@@ -1451,26 +1552,30 @@ pub fn Kite::reset_hotkeys(self : Kite) -> Unit {
     self.apply_hotkey("clip", s.clip_key) |> ignore
     return
   }
-  (self.sys.hotkey_clear)("launcher")
-  (self.sys.hotkey_clear)("clip")
-  let ok1 = (self.sys.hotkey_set)("launcher", default_launcher_key)
-  let ok2 = ok1 && (self.sys.hotkey_set)("clip", default_clip_key)
+  self.apply_hotkey("launcher", "") |> ignore
+  self.apply_hotkey("clip", "") |> ignore
+  let ok1 = self.apply_hotkey("launcher", default_launcher_key)
+  let ok2 = ok1 && self.apply_hotkey("clip", default_clip_key)
   if ok1 && ok2 {
     self.key_error.set("")
     self.save(Settings::{ ..s, launcher_key: default_launcher_key, clip_key: default_clip_key })
     return
   }
-  // (a default taken by another program: the bindings before put back, nothing kept changed)
-  (self.sys.hotkey_clear)("launcher")
-  (self.sys.hotkey_clear)("clip")
-  if s.launcher_key != "" {
-    (self.sys.hotkey_set)("launcher", s.launcher_key) |> ignore
-  }
-  if s.clip_key != "" {
-    (self.sys.hotkey_set)("clip", s.clip_key) |> ignore
-  }
+  // Only the launcher default could have succeeded. Restore both independently.
+  if ok1 { self.apply_hotkey("launcher", "") |> ignore }
+  let launcher = self.apply_hotkey("launcher", s.launcher_key)
+  let clip = self.apply_hotkey("clip", s.clip_key)
   let taken = if ok1 { default_clip_key } else { default_launcher_key }
-  self.key_error.set("\{hotkey_label(taken, self.sys.mac)} 已被系统或其他应用占用，已保留原快捷键")
+  let outcome = if launcher && clip {
+    "已保留原快捷键"
+  } else if !launcher && !clip {
+    "两个原快捷键均未能恢复"
+  } else if !clip {
+    "剪贴板历史的原快捷键未能恢复"
+  } else {
+    "打开 Kitebar 的原快捷键未能恢复"
+  }
+  self.key_error.set("\{hotkey_label(taken, self.sys.mac)} 已被占用，\{outcome}")
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1480,11 +1585,11 @@ pub fn Kite::reset_hotkeys(self : Kite) -> Unit {
 pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
   // (the input method choosing words: its keys are its own)
   let composing = match self.page.get() {
-    Page::Search | Page::Clips => self.field.composing()
+    Page::Search | Page::Clips | Page::Links => self.field.composing()
     Page::LinkForm => self.name_f.composing() || self.trigger_f.composing() || self.url_f.composing()
     Page::Settings => false
   }
-  if composing {
+  if composing || self.action_field.composing() || self.type_field.composing() {
     return false
   }
   if code == 0 {
@@ -1492,33 +1597,6 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
   }
   let primary = if self.sys.mac { ui::mod_cmd } else { ui::mod_ctrl }
   let page = self.page.get()
-  if self.actions_open.get() {
-    let acts = self.acts()
-    if code == ui::key_escape || (code == ui::key_of_char('k') && mods == primary) {
-      self.actions_open.set(false)
-      return true
-    }
-    if code == ui::key_code_down {
-      if acts.length() > 0 {
-        self.action_sel.set((self.action_sel.get() + 1) % acts.length())
-      }
-      return true
-    }
-    if code == ui::key_code_up {
-      if acts.length() > 0 {
-        self.action_sel.set((self.action_sel.get() + acts.length() - 1) % acts.length())
-      }
-      return true
-    }
-    if code == ui::key_code_enter {
-      let i = self.action_sel.get()
-      if i >= 0 && i < acts.length() {
-        self.run_act(acts[i].id)
-      }
-      return true
-    }
-    return false
-  }
   if page == Page::LinkForm {
     if code == ui::key_escape {
       self.open_page(Page::Search)
@@ -1538,10 +1616,28 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
     }
     return false
   }
+  if code == ui::key_of_char('k') && mods == primary {
+    self.toggle_actions()
+    return true
+  }
+  if code == ui::key_of_char(',') && mods == primary {
+    self.open_page(Page::Settings)
+    return true
+  }
+  if code == ui::key_of_char('p') && mods == primary && (page == Page::Clips || page == Page::Links) {
+    self.toggle_types()
+    return true
+  }
+  if page == Page::Clips && mods != 0 && !self.types_open.get() && self.clip_shortcut(code, mods, primary) {
+    return true
+  }
+  if self.actions_open.get() || self.types_open.get() {
+    return self.menu_key(code, mods)
+  }
   if code == ui::key_escape {
     if self.query.get() != "" {
       self.clear_query()
-    } else if page == Page::Clips && !self.direct_clips.v {
+    } else if page == Page::Links || (page == Page::Clips && !self.direct_clips.v) {
       self.open_page(Page::Search)
     } else {
       self.dismiss()
@@ -1556,30 +1652,12 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
     self.move_by(-1)
     return true
   }
-  if code == ui::key_of_char('k') && mods == primary {
-    self.toggle_actions()
-    return true
-  }
-  if code == ui::key_of_char(',') && mods == primary {
-    self.open_page(Page::Settings)
-    return true
-  }
   if page == Page::Clips && !self.settings.get().clip_on && code != ui::key_tab {
     // (history off: nothing to paste, the opt-in button the only way on)
     return code == ui::key_code_enter && self.field.focused()
   }
   if code == ui::key_code_enter {
-    if mods == primary {
-      self.choose(if page == Page::Clips { "copy" } else { "default" })
-    } else if mods == ui::mod_shift_key && page == Page::Clips {
-      self.choose("plain")
-    } else {
-      self.choose("default")
-    }
-    return true
-  }
-  if page == Page::Clips && mods == primary && (code == ui::key_code_backspace || code == ui::key_code_delete) {
-    self.choose("delete")
+    self.choose("default")
     return true
   }
   if code == ui::key_tab && page == Page::Search {

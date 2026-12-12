@@ -163,9 +163,44 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
     // (the desktop package reads icons of the apps it has listed)
     demo_icons.v = desktop::applications().length() > 0
   }
-  let (k, _w) = demo_kite(Calls::new(demo_clips(mac=mac)), mac=mac)
+  let color_scene = page == "17-clip-color" || page == "21-color-actions"
+  let clips = demo_clips(mac=mac)
+  if color_scene {
+    // Replace just the last sample. The five newer entries and their IDs
+    // stay in order, and the comparison film keeps the original blue.
+    clips.remove(clips.length() - 1) |> ignore
+    for i, hex in ["#d3c1ec", "#f89038", "#a83830"] {
+      clips.push(desktop::Clip::{ id: 4 - i, text: hex, source: "Comet", image: false })
+    }
+  }
+  let (k, _w) = demo_kite(Calls::new(clips), mac=mac)
   k.shown.set(true)
   match page {
+    "15-favorites" | "16-vsc" => {
+      // The same sample catalogue at rest and after typing. Leave demo_apps and
+      // its usage history alone so the original pictures stay comparable.
+      let start = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\"
+      let apps : Array[(String, String)] = []
+      let favorites : Array[String] = []
+      for name in ["Slack", "Cursor", "Spotify", "Claude", "Comet"] {
+        let path = start + name + ".lnk"
+        apps.push((name, path))
+        favorites.push("app:" + path)
+      }
+      let code = start + "Visual Studio Code.lnk"
+      let drive = start + "OneDrive.lnk"
+      apps.push(("Visual Studio Code", code))
+      apps.push(("OneDrive", drive))
+      k.event(Ev::Apps(apps_text(apps)))
+      k.save(Settings::{ ..k.settings.get(), favorites })
+      k.used("cmd:links")
+      k.used("app:" + drive)
+      k.used("app:" + code)
+      if page == "16-vsc" {
+        k.field.set("vsc")
+        k.set_query("vsc")
+      }
+    }
     "01-suggestions" => {
       let apps = demo_apps(mac=mac)
       k.used("app:" + apps[0].1)
@@ -190,11 +225,22 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
       k.set_query("sa")
       k.toggle_actions()
     }
-    "05-clips" => {
+    "05-clips" | "11-windows-simulated-actions" | "17-clip-color" | "18-clip-types" |
+    "19-action-filter" | "21-color-actions" => {
       k.enable_clips()
       k.open_page(Page::Clips)
-      k.select(1)
+      k.select(if color_scene { 6 } else { 1 })
+      if page == "21-color-actions" { k.key(ui::key_of_char('k'), ui::mod_ctrl) |> ignore }
+      if page == "18-clip-types" { k.toggle_types() }
+      if page == "11-windows-simulated-actions" || page == "19-action-filter" {
+        k.toggle_actions()
+        if page == "19-action-filter" {
+          k.action_field.set("纯文本")
+          k.set_action_query("纯文本")
+        }
+      }
     }
+    "20-links" => k.open_page(Page::Links)
     "06-new-link" => {
       k.edit_link(Link::{ id: "", name: "", trigger: "", url: "https://" })
       k.name_f.set("掘金搜索")
@@ -212,12 +258,6 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
         k.settings.set(Settings::{ ..k.settings.get(), launcher_key: "Ctrl+Alt+Shift+Cmd+Space", clip_key: "Ctrl+Alt+Shift+F12" })
       }
       k.open_page(Page::Settings)
-    }
-    "11-windows-simulated-actions" => {
-      k.enable_clips()
-      k.open_page(Page::Clips)
-      k.select(1)
-      k.toggle_actions()
     }
     "09-many-links" => {
       k.settings.set(many_links(k.settings.get()))

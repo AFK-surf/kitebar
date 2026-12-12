@@ -260,11 +260,49 @@ static void capture_part(Clip *c, int i, NSData *d) {
   }
   add_part(c, i, d.bytes, d.length);
 }
-static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *source) {
+
+// NSPasteboard.org's source marker is display metadata only. Even an empty
+// marker is intentional: the writer does not know the original application.
+static NSString *clip_source(NSPasteboardItem *item, NSString *frontmost) {
+  NSString *type = @"org.nspasteboard.source";
+  enum { capacity = sizeof(((Clip *)0)->source) };
+  if (![item.types containsObject:type]) {
+    if (!frontmost.length) return nil;
+    // Preserve the qualifier even for a long, multibyte application name.
+    char name[capacity - sizeof("（推测）") + 1] = {0};
+    prefix(name, frontmost.UTF8String, sizeof(name) - 1);
+    return [[NSString stringWithUTF8String:name] stringByAppendingString:@"（推测）"];
+  }
+
+  NSData *data = [item dataForType:type];
+  if (!data.length || data.length >= capacity) return nil;
+  // Bundle IDs use an ASCII subset of UTF-8. Check the entire payload,
+  // including any embedded NULs, before passing it to AppKit.
+  const unsigned char *bytes = data.bytes;
+  for (NSUInteger i = 0; i < data.length; ++i) {
+    unsigned char ch = bytes[i];
+    if (ch == '.') {
+      if (!i || i + 1 == data.length || bytes[i - 1] == '.') return nil;
+    } else if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
+               !(ch >= '0' && ch <= '9') && ch != '-') {
+      return nil;
+    }
+  }
+  NSString *identifier = utf8(data.bytes, (int)data.length);
+  for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier]) {
+    NSString *name = app.localizedName;
+    if (name.length) return name;
+  }
+  return identifier;
+}
+
+static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *frontmost) {
   if (skip_types(pb.types) || pb.changeCount != seq) return NULL;
   NSArray<NSPasteboardItem *> *items = pb.pasteboardItems;
   if (items.count != 1 || skip_types(items.firstObject.types) || pb.changeCount != seq) return NULL;
   NSPasteboardItem *item = items.firstObject;
+  NSString *source = clip_source(item, frontmost);
+  if (pb.changeCount != seq) return NULL;
   Clip *c = new_clip(source.UTF8String);
   if (!c) return NULL;
   NSArray *types = formats();
@@ -276,12 +314,12 @@ static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *source) {
   return c;
 }
 
-static void observe(NSPasteboard *pb, NSString *source) {
+static void observe(NSPasteboard *pb, NSString *frontmost) {
   uint64_t g = ticket();
   if (!g) return;
   NSInteger seq = pb.changeCount;
   if (!begin_read(g, seq)) return;
-  Clip *c = read_clip(pb, seq, source);
+  Clip *c = read_clip(pb, seq, frontmost);
   finish_read(g, seq, pb.changeCount, c);
 }
 

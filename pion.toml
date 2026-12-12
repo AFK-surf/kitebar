@@ -15,6 +15,7 @@ hostapi = { path = "../invar/packages/hostapi" }
 icons = { path = "../invar/packages/icons" }
 paint = { path = "../invar/packages/paint" }
 signals = { path = "../invar/packages/signals" }
+text = { path = "../invar/packages/text" }
 ui = { path = "../invar/packages/ui" }
 utf16 = { path = "../invar/packages/utf16" }
 view = { path = "../invar/packages/view" }

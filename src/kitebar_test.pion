@@ -94,17 +94,19 @@ test "a new quick link is made, edited and removed in Chinese" {
   k.name_f.set("掘金")
   k.trigger_f.set("jj")
   k.url_f.set("ftp://bad")
-  k.save_link()
+  t.click(view::Role::Button, label="保存快捷链接")
   t.frame(ms=16.0)
   debug_assert(k.form_error.get() != "", "a bad URL refused with a reason")
   k.url_f.set("https://juejin.cn/search?query={query}")
-  k.save_link()
+  t.click(view::Role::Button, label="保存快捷链接")
   t.frame(ms=16.0)
   debug_assert(k.page.get() == Page::Search, "back to search")
   let links = k.settings.get().links
   debug_assert(links[links.length() - 1].trigger == "jj", "link kept")
   k.edit_link(links[links.length() - 1])
-  k.delete_editing()
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="删除")
+  t.frame(ms=16.0)
   debug_assert(k.settings.get().links.length() == links.length() - 1, "link removed")
   w.close()
   t.dispose()
@@ -221,19 +223,21 @@ test "keys during an input method's composition stay with it" {
   let (k, w) = demo_kite(calls)
   let t = panel_tester(k)
   t.compose("ji")
-  t.key(ui::key_code_enter)
   t.key(ui::key_code_down)
+  debug_assert(k.field.composing() && k.selected.get() == 0, "Down stays with the candidate list")
   t.key(ui::key_escape)
-  debug_assert(!has(calls.log, "hide"), "Escape during composition does not dismiss")
-  debug_assert(k.selected.get() == 0, "arrows during composition do not move the selection")
-  t.type_text("计算")
+  debug_assert(k.shown.get() && k.field.focused() && !has(calls.log, "hide"), "Escape cancels only the composition")
+  t.compose("计算")
+  t.key(ui::key_code_enter)
   t.frame(ms=16.0)
+  debug_assert(k.shown.get() && !k.field.composing() && k.query.get() == "计算", "Enter only commits the candidate")
   debug_assert(cur(k, title=true) == "计算器", "committed words search")
   k.command("cmd:new-link")
   t.frame(ms=16.0)
-  t.compose("mi")
+  t.compose("名称")
   t.key(ui::key_code_enter)
-  debug_assert(k.page.get() == Page::LinkForm, "Enter during composition does not save the form")
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::LinkForm && k.name_f.text() == "名称" && k.form_error.get() == "", "Enter commits without saving")
   w.close()
   t.dispose()
 }
@@ -436,8 +440,26 @@ test "Windows control shortcuts and long bindings work in the shared panel" {
   t.frame(ms=16.0)
   t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
   t.frame(ms=16.0)
-  debug_assert(t.find("Ctrl+Enter").is_some() && t.find("Shift+Enter").is_some() && t.find("Ctrl+Del").is_some(), "Windows menu shortcuts")
+  let menu = t.get(view::Role::Menu, label="操作菜单").rect
+  debug_assert(menu == (392.0, 145.0, 350.0, 280.0), "six actions at \{menu.0},\{menu.1} \{menu.2}x\{menu.3}")
+  debug_assert(t.get(view::Role::Button, label="删除条目").rect == (400.0, 320.0, 334.0, 32.0), "15 point divider before delete")
+  debug_assert(t.find("Shift").is_some() && t.find("Del").is_some() && !t.find("Ctrl+").is_some() && !t.find("Enter").is_some(), "Windows menu has separate keycaps")
+  t.tap(510.0, 311.0)
+  t.frame(ms=16.0)
+  debug_assert(k.actions_open.get() && k.action_field.focused(), "divider keeps focus")
   t.assert_ui_craft()
+  let mut aligned = 0
+  for word in t.words() {
+    if word.1 >= menu.0 && word.2 >= menu.1 + 32.0 && word.2 < menu.1 + menu.3 - 41.0 {
+      for act in k.acts() {
+        if word.0 == act.title {
+          debug_assert(word.1 == 432.0, "action \{word.0} starts at \{word.1}")
+          aligned += 1
+        }
+      }
+    }
+  }
+  debug_assert(aligned == 6, "all six menu labels aligned")
   t.key(ui::key_escape)
   t.key(ui::key_code_delete, mods=ui::mod_ctrl)
   debug_assert(has(calls.log, "delete 9"), "Ctrl+Del")
@@ -715,54 +737,383 @@ test "paste toast restarts on repeat and hides once after fading" {
   t.dispose()
 }
 
-test "compact search keeps the first row fixed and resizes only at boundaries" {
+fn assert_panel_surface(t : ui::Tester, color : Int64, gradient : Bool) -> Unit {
+  let mut surface = false
+  for rect in t.drawn_rect_corners() {
+    if rect.2 == panel_w && rect.3 == panel_h && rect.4 == color {
+      debug_assert(rect.5 == (8.0, 8.0, 8.0, 8.0), "panel keeps its corners")
+      surface = true
+    }
+  }
+  debug_assert(surface, "panel ground \{color}")
+  let mut shaded = false
+  for inst in t.drawn_instances() {
+    if inst[5] == 16.0 && inst[2] == panel_w - 2.0 && inst[3] == panel_h - 2.0 { shaded = true }
+  }
+  debug_assert(shaded == gradient, "only the dark Windows fallback is shaded")
+}
+
+test "panel backdrop keeps opaque defaults and selects a tint only for Acrylic" {
+  debug_assert(panel_spec(false).contains("\"clear\":true") && panel_spec(true) == panel_spec(false).replace("\"clear\":true", "\"clear\":false"), "only clear changes")
+  debug_assert(panel_ground(false, false, false) == 0xFAFAFAFFL && panel_ground(false, true, false) == 0x191919FFL, "opaque fallback")
+  debug_assert(panel_ground(false, true, true) == 0x171717B8L && panel_ground(false, false, true) == 0xFAFAFAD9L, "live tint")
   for mac in [true, false] {
     let (k, w) = demo_kite(Calls::new([]), mac=mac)
-    let sizes : Array[Double] = []
-    k.shown.set(true)
-    k.apps.set([("Qxz", "/Qxz.app"), ("Qxz Studio", "/Qxz Studio.app"), ("Qxy", "/Qxy.app")])
-    let t = ui::Tester::tree(fn(root : view::View) {
-      panel(root, k, resize=fn(h : Double) { sizes.push(h) })
-    }, w=panel_w, h=panel_h, platform=if mac { 0 } else { 3 }, theme=app_theme)
-    k.field.focus()
+    let t = panel_tester(k, dark=true)
+    t.set_window_backdrop_supported(true)
     t.frame(ms=16.0)
-    t.type_text("qx")
-    t.frame(ms=16.0)
-    debug_assert(k.rows.get().length() == 3 && panel_height(k) == 440.0, "three results stay full")
-    let start = t.find("Qxz")
-    t.type_text("z")
-    t.frame(ms=16.0)
-    debug_assert(k.rows.get().length() == 2 && panel_height(k) == 238.0, "two results")
-    debug_assert(start.is_some() && t.find("Qxz") == start, "first row stays put")
-    t.type_text("s")
-    t.frame(ms=16.0)
-    debug_assert(k.rows.get().length() == 1 && k.field.focused(), "one result keeps focus")
-    t.type_text("qqqq")
-    t.frame(ms=16.0)
-    debug_assert(k.rows.get().length() == 0 && sizes.length() == 1 && sizes[0] == 238.0, "one resize for two, one and zero")
-    k.summon(Page::Search, toggle=false)
-    t.frame(ms=16.0)
-    debug_assert(sizes.length() == 2 && sizes[1] == panel_h && k.query.get() == "", "reopen restores height")
-    k.open_page(Page::Clips)
-    k.set_query("qxz")
-    debug_assert(panel_height(k) == panel_h, "clipboard never compact")
+    debug_assert(panel_acrylic_supported() == !mac, "only Windows opts in")
+    debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "offscreen tree never sets a backdrop")
+    assert_panel_surface(t, if mac { 0x202020FFL } else { 0x191919FFL }, !mac)
     w.close()
     t.dispose()
   }
 }
 
-test "compact search gives the four link actions room below the input" {
-  let k = demo_state("03-link")
-  let t = panel_tester(k)
-  debug_assert(panel_height(k) == 238.0, "one link")
-  t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+test "panel backdrop applies on the panel's first frame alone and rechecks support" {
+  for mode in ["lost support", "rejected", "enabled", "clear"] {
+    let supported = mode != "lost support"
+    let enabled = mode == "enabled"
+    let (k, w) = demo_kite(Calls::new([]), mac=false)
+    k.shown.set(true)
+    let t = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=3, dark=true)
+    install_window_tree(k)
+    debug_assert(!panel_acrylic_supported(), "old Windows keeps clear")
+    t.set_window_backdrop_supported(mode != "clear")
+    let spec = panel_spec(panel_acrylic_supported())
+    let wid = ui::window_open_here(spec)
+    let calls : Array[Int] = []
+    let host = hostapi::host()
+    let set = host.set_window_backdrop
+    host.set_window_backdrop = Some(fn(kind : Int) {
+      calls.push(hostapi::window_current())
+      debug_assert(ui::current_window_id() == wid && kind == hostapi::WindowBackdrop::Acrylic.to_code(), "only the panel requests Acrylic")
+      match set {
+        Some(f) => mode != "rejected" && f(kind)
+        None => false
+      }
+    })
+    // Build the panel tree while the native window is still the first.
+    ui::as_window(wid, fn() { debug_assert(wid > 0 && hostapi::window_current() == 0, "different windows") })
+    debug_assert(calls.is_empty() && t.window_backdrop() == hostapi::WindowBackdrop::None, "never set the first window")
+    t.set_window_beside_size(wid, panel_w, panel_h)
+    t.set_window_backdrop_supported(supported)
+    t.frame(ms=16.0)
+    let expected = if enabled { hostapi::WindowBackdrop::Acrylic } else { hostapi::WindowBackdrop::None }
+    debug_assert(t.window_backdrop() == expected, "check support on the first panel frame: " + mode)
+    t.in_window(wid, fn() {
+      assert_panel_surface(t, if enabled { 0x171717B8L } else { 0x191919FFL }, !enabled)
+      k.field.focus()
+    })
+    t.frame(ms=16.0)
+    t.in_window(wid, fn() { t.type_text("计算") })
+    t.set_dark(false)
+    t.set_window_backdrop_supported(!supported)
+    t.frame(ms=16.0)
+    t.in_window(wid, fn() {
+      assert_panel_surface(t, if enabled { 0xFAFAFAD9L } else { 0xFAFAFAFFL }, false)
+      debug_assert(k.field.focused() && k.query.get() == "计算" && cur(k, title=true) == "计算器", "theme preserves focus and results")
+      t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+      debug_assert(k.actions_open.get(), "shortcut still works")
+    })
+    debug_assert(t.window_backdrop() == expected, "theme changes do not reapply the backdrop")
+    debug_assert(calls == (if enabled || mode == "rejected" { [wid] } else { [] }), "request once, only in an eligible window")
+    host.set_window_backdrop = set
+    w.close()
+    t.dispose()
+  }
+}
+
+test "panel backdrop never touches a toast or a panel closed before its first frame" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=3)
+  install_window_tree(k)
+  t.set_window_backdrop_supported(true)
+  let wid = ui::window_open_here(panel_spec(true))
+  t.in_window(wid, fn() { debug_assert(hostapi::window_current() == wid, "panel is current during construction") })
+  ui::window_close_here(wid)
+  let toast = ui::window_open_here(toast_spec)
   t.frame(ms=16.0)
-  debug_assert(k.acts().length() == 4 && panel_height(k) == 292.0, "menu height")
-  debug_assert(t.find("删除链接").is_some() && t.find("编辑链接").is_some(), "all menu rows visible")
+  debug_assert(toast > 0 && t.window_backdrop() == hostapi::WindowBackdrop::None, "no stale request")
+  w.close()
+  t.dispose()
+}
+
+fn button_words(t : ui::Tester, label : String) -> Array[String] {
+  let row = t.get(view::Role::Button, label=label).rect
+  let out : Array[String] = []
+  for word in t.words() {
+    if word.1 >= row.0 && word.1 < row.0 + row.2 &&
+       word.2 >= row.1 && word.2 < row.1 + row.3 && word.5 > 0.0 {
+      out.push(word.0)
+    }
+  }
+  out
+}
+
+test "fixed panel only shows the registered clipboard shortcut and follows remaps" {
+  for mac in [false, true] {
+    let calls = Calls::new([])
+    calls.taken.push(default_clip_key)
+    let (k, w) = demo_kite(calls, mac=mac)
+    let t = panel_tester(k)
+    t.type_text("剪贴板历史")
+    t.frame(ms=16.0)
+    let alt = if mac { "⌥" } else { "Alt" }
+    debug_assert(cur(k) == "cmd:clips" && !button_words(t, "剪贴板历史").contains(alt), "unregistered chord hidden")
+    k.start_recording("clip")
+    k.record_key(ui::key_code_f12, ui::mod_alt | ui::mod_shift_key) |> ignore
+    t.frame(ms=16.0)
+    let caps = button_words(t, "剪贴板历史")
+    debug_assert(caps.contains(alt) && caps.contains(if mac { "⇧" } else { "Shift" }) && caps.contains("F12"), "new chord in separate keycaps")
+    k.settings_came("{\"clip_key\":\"\"}")
+    t.frame(ms=16.0)
+    let cleared = button_words(t, "剪贴板历史")
+    debug_assert(!cleared.contains(alt) && !cleared.contains("F12"), "empty chord hidden")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "fixed panel link form has a single row of focusable footer actions" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = panel_tester(k)
+  k.command("cmd:new-link")
+  t.frame(ms=16.0)
+  debug_assert(t.all(view::Role::Button, label="删除").length() == 0, "cannot delete new link")
+  t.click(view::Role::Button, label="取消")
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Search, "cancel returns to search")
+  k.edit_link(k.settings.get().links[0])
+  t.frame(ms=16.0)
+  t.assert_ui_craft()
+  debug_assert(t.all(view::Role::Button, has="保存").length() == 1, "single save")
+  t.tab()
+  t.tab()
+  for label in ["删除", "取消", "保存快捷链接"] {
+    t.tab()
+    t.frame(ms=16.0)
+    debug_assert(focused_label(t) == label && t.get(view::Role::Button, label=label).rect.1 >= 434.0, "footer focus " + label)
+  }
+  k.name_f.set("新名称")
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Search && k.settings.get().links[0].name == "新名称", "save once on Enter")
+  w.close()
+  t.dispose()
+}
+
+test "fixed panel anchors the first row and footer through every search" {
+  for mac in [true, false] {
+    let (k, w) = demo_kite(Calls::new([]), mac=mac)
+    k.apps.set([("Qxz", "/Qxz.app"), ("Qxz Studio", "/Qxz Studio.app"), ("Qxy", "/Qxy.app")])
+    let t = panel_tester(k)
+    debug_assert(panel_w == 750.0 && panel_h == 475.0, "fixed Windows canvas")
+    t.type_text("qx")
+    t.frame(ms=16.0)
+    let first = t.get(view::Role::Button, label="Qxz").rect
+    debug_assert(first == (8.0, 97.0, 734.0, 38.0), "first row at \{first.0},\{first.1} \{first.2}x\{first.3}")
+    let menu = t.get(view::Role::Button, label="Kitebar 菜单").rect
+    debug_assert(menu.1 >= 434.0 && menu.1 + menu.3 <= panel_h, "footer position")
+    t.type_text("z")
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get().length() == 2 && t.get(view::Role::Button, label="Qxz").rect == first, "two results")
+    t.type_text("s")
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get().length() == 1 && k.field.focused(), "one result keeps focus")
+    t.type_text("qqqq")
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get().length() == 0 && t.get(view::Role::Button, label="Kitebar 菜单").rect == menu, "zero results")
+    k.summon(Page::Search, toggle=false)
+    t.frame(ms=16.0)
+    debug_assert(k.query.get() == "" && t.get(view::Role::Button, label="Kitebar 菜单").rect == menu, "reopen")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "fixed panel grouped favorites fill eight slots then scroll and filter without stale headings" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let rows = k.rows.get()
+  let ids : Array[String] = []
+  for i in 0..<5 { ids.push(rows[i].id) }
+  k.settings.set(Settings::{ ..k.settings.get(), favorites: ids })
+  let t = panel_tester(k, dark=true)
+  debug_assert(t.find("收藏").is_some() && t.find("建议").is_some(), "two groups")
+  for i in 0..<8 {
+    let rect = t.get(view::Role::Button, label=rows[i].title).rect
+    let y = 97.0 + i.to_double() * 38.0 + (if i >= 5 { 32.0 } else { 0.0 })
+    debug_assert(rect == (8.0, y, 734.0, 38.0), "slot \{i} at \{rect.1}")
+  }
+  t.assert_ui_craft()
+  t.wheel(300.0, 250.0, 190.0)
+  t.frame(ms=16.0)
+  debug_assert(k.top.get() == 5 && !t.find("收藏").is_some(), "scrolled past favorites")
+  debug_assert(t.get(view::Role::Button, label=rows[5].title).rect.1 == 97.0, "new group starts at the same anchor")
+  t.wheel(300.0, 250.0, 1520.0)
+  t.frame(ms=16.0)
+  let last = rows[rows.length() - 1]
+  let bottom = t.get(view::Role::Button, label=last.title).rect
+  debug_assert(k.top.get() == rows.length() - visible_rows && bottom.1 + bottom.3 <= 433.0, "wheel reaches last full row")
+  k.select(rows.length() - 1)
+  t.frame(ms=16.0)
+  debug_assert(t.get(view::Role::Button, label=last.title, selected=true).rect == bottom, "last item stays visible")
+  t.type_text("计算")
+  t.frame(ms=16.0)
+  debug_assert(t.find("结果").is_some() && !t.find("建议").is_some(), "only results")
+  w.close()
+  t.dispose()
+}
+
+test "fixed panel launcher menu supports keyboard, pointer, back and settings" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = panel_tester(k)
+  t.click(view::Role::Button, label="Kitebar 菜单")
+  t.frame(ms=16.0)
+  debug_assert(t.find("退出 Kitebar").is_some(), "menu opens")
+  t.wheel(400.0, 180.0, 114.0)
+  t.frame(ms=16.0)
+  debug_assert(k.top.get() == 0, "overlay blocks background scroll")
+  t.tap(80.0, 115.0)
+  t.frame(ms=16.0)
+  debug_assert(!t.find("退出 Kitebar").is_some() && k.shown.get() && k.field.focused(), "outside closes without launching")
+  t.click(view::Role::Button, label="Kitebar 菜单")
+  t.frame(ms=16.0)
+  t.type_text("hidden")
+  t.frame(ms=16.0)
+  debug_assert(!k.field.focused() && k.query.get() == "" && k.field.text() == "", "no typing behind menu")
+  t.assert_ui_craft()
+  t.tab()
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Button, label="新建快捷链接", selected=true).is_some(), "Tab advances")
+  t.tab(back=true)
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Button, label="剪贴板历史", selected=true).is_some(), "Shift+Tab returns")
   t.key(ui::key_escape)
   t.frame(ms=16.0)
-  debug_assert(panel_height(k) == 238.0 && k.field.focused(), "returns to search")
+  debug_assert(k.shown.get() && k.field.focused() && !t.find("退出 Kitebar").is_some(), "escape only dismisses menu")
+  t.type_text("计算")
+  t.frame(ms=16.0)
+  debug_assert(k.query.get() == "计算", "typing resumes")
+  t.key(ui::key_escape)
+  t.click(view::Role::Button, label="Kitebar 菜单")
+  t.frame(ms=16.0)
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_up)
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Clips && !k.watching.get(), "opens clipboard without consent")
+  t.click(view::Role::Button, label="返回")
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Search && k.field.focused(), "back")
+  t.click(view::Role::Button, label="设置")
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Settings && !t.find("操作").is_some(), "settings owns the whole panel")
+  w.close()
   t.dispose()
+}
+
+test "fixed panel filters link actions and restores focus on Escape or outside click" {
+  let k = demo_state("03-link")
+  let t = panel_tester(k)
+  t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+  t.frame(ms=16.0)
+  debug_assert(t.find("删除链接").is_some() && t.find("编辑链接").is_some(), "all menu rows visible")
+  let edit = t.get(view::Role::Button, label="编辑链接").rect
+  debug_assert(edit.0 == 400.0 && edit.2 == 334.0 && edit.3 == 32.0, "action menu anchored at right")
+  t.tap(500.0, edit.1 - 48.0)
+  t.frame(ms=16.0)
+  debug_assert(k.actions_open.get() && k.action_field.focused(), "header is inside the menu")
+  t.type_text("编辑")
+  t.frame(ms=16.0)
+  debug_assert(t.find("编辑链接").is_some() && !t.find("删除链接").is_some(), "filter menu")
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  debug_assert(!k.actions_open.get() && k.field.focused(), "returns to search")
+  t.click(view::Role::Button, label="操作")
+  t.frame(ms=16.0)
+  debug_assert(t.find("删除链接").is_some(), "reopening clears the action filter")
+  t.tap(80.0, 115.0)
+  t.frame(ms=16.0)
+  debug_assert(!k.actions_open.get() && k.field.focused() && k.shown.get(), "outside click dismisses only the menu")
+  t.click(view::Role::Button, label="操作")
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="编辑链接")
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::LinkForm && k.name_f.focused() && !k.actions_open.get(), "click runs the menu action")
+  t.dispose()
+}
+
+test "fixed panel traverses the type picker and reopens actions after switching pages" {
+  for mac in [false, true] {
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let calls = Calls::new(demo_clips(mac=mac))
+    let (k, w) = demo_kite(calls, mac=mac)
+    let t = panel_tester(k)
+    k.enable_clips()
+    for page in [Page::Clips, Page::Links] {
+      k.open_page(page)
+      t.frame(ms=16.0)
+      let label = if page == Page::Clips { "全部类型" } else { "全部快捷链接" }
+      t.tab()
+      t.frame(ms=16.0)
+      debug_assert(focused_label(t) == label, "Tab reaches " + label)
+      t.tab(back=true)
+      t.frame(ms=16.0)
+      debug_assert(k.field.focused(), "Shift+Tab returns to search")
+      t.tab()
+      t.key(ui::key_code_enter)
+      t.frame(ms=16.0)
+      debug_assert(k.types_open.get() && k.type_field.focused(), "Enter opens the picker")
+      t.assert_ui_craft()
+      t.tap(632.0, 145.0)
+      t.frame(ms=16.0)
+      debug_assert(k.types_open.get() && k.type_field.focused(), "divider inside picker keeps it open")
+      t.tab()
+      debug_assert(k.type_sel.get() == 1 && k.type_field.focused(), "next type")
+      t.tab(back=true)
+      debug_assert(k.type_sel.get() == 0 && k.type_field.focused(), "previous type")
+      t.type_text(if page == Page::Clips { "文本" } else { "搜索" })
+      t.frame(ms=16.0)
+      t.key(ui::key_code_enter)
+      t.frame(ms=16.0)
+      debug_assert(!k.types_open.get() && k.field.focused() && k.query.get() == "", "filter confirmed")
+      debug_assert(if page == Page::Clips { k.clip_type.get() == "text" } else { k.link_type.get() == "search" }, "right filter")
+      t.key(ui::key_of_char('k'), mods=primary)
+      t.frame(ms=16.0)
+      debug_assert(k.actions_open.get() && k.action_field.focused(), "actions on the filtered page")
+      if page == Page::Clips {
+        let cmd = if mac { "⌘" } else { "Ctrl" }
+        let copy = button_words(t, "仅复制")
+        let del = button_words(t, "删除条目")
+        debug_assert(copy.contains(cmd) && copy.contains("↵"), "separate copy keys")
+        debug_assert(del.contains(cmd) && del.contains(if mac { "⌫" } else { "Del" }), "separate delete keys")
+      }
+      t.assert_ui_craft()
+      t.tab()
+      debug_assert(k.action_sel.get() == 1 && k.action_field.focused(), "next action")
+      t.tab(back=true)
+      debug_assert(k.action_sel.get() == 0 && k.action_field.focused(), "previous action")
+      t.type_text("复制")
+      t.frame(ms=16.0)
+      debug_assert(k.action_field.focused() && k.acts().length() == 1, "Tab stays in actions")
+      t.key(ui::key_escape)
+      t.frame(ms=16.0)
+      debug_assert(k.field.focused() && k.page.get() == page, "Escape stays on page")
+      t.key(ui::key_escape)
+      t.frame(ms=16.0)
+      t.key(ui::key_of_char('k'), mods=primary)
+      t.frame(ms=16.0)
+      debug_assert(k.page.get() == Page::Search && k.action_field.focused(), "actions on return")
+      t.key(ui::key_escape)
+      t.frame(ms=16.0)
+    }
+    for line in calls.log {
+      debug_assert(!line.starts_with("put ") && !line.starts_with("open "), "no accidental activation")
+    }
+    w.close()
+    t.dispose()
+  }
 }
 
 test "paste retry distinguishes immediate copy from losing clipboard ownership on either platform" {
@@ -814,7 +1165,7 @@ test "desktop Windows launch focus cannot summon before the first frame" {
 test "desktop panel stays inside short work areas and keeps the normal anchor" {
   debug_assert(panel_top(20.0, 900.0) == 200.0, "normal work area")
   debug_assert(panel_top(-500.0, 480.0) + panel_h == -20.0, "bottom visible on upper monitor")
-  debug_assert(panel_top(24.0, 440.0) == 24.0 && panel_top(24.0, 420.0) == 24.0, "top pinned")
+  debug_assert(panel_top(24.0, 475.0) == 24.0 && panel_top(24.0, 420.0) == 24.0, "top pinned")
 }
 
 test "desktop settings accept Tab and Enter for recording, consent, editing and adding" {

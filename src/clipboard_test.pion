@@ -1,0 +1,204 @@
+import "desktop"
+import "ui"
+import "utf16"
+import "view"
+
+test "clipboard view shares exact CSS hex colors with the filter" {
+  debug_assert(clip_color(" #aB0\n") == Some(0xAABB00FFL), "short RGB")
+  debug_assert(clip_color("#F901") == Some(0xFF990011L), "short RGBA")
+  debug_assert(clip_color("#D3c1ec") == Some(0xD3C1ECFFL), "RGB")
+  debug_assert(clip_color("#00112280") == Some(0x00112280L), "RGBA")
+  debug_assert(clip_color("#0000") == Some(0L), "transparent is a color")
+  for s in ["#12", "#12345", "f89038", "#00zz00", "#123\nbody", "#123456789"] {
+    debug_assert(clip_color(s).is_none(), "not a single swatch")
+  }
+}
+
+test "clipboard view counts user characters only when the native prefix is complete" {
+  debug_assert(clip_counts("汉é👩‍💻\r\n尾") == Some((5, 2)), "graphemes and CRLF")
+  debug_assert(clip_counts("a\rb\n") == Some((4, 3)), "both line breaks")
+  debug_assert(clip_counts(utf16::str_repeat("x", 4092)) == Some((4092, 1)), "fits")
+  for n in 4093..<4097 {
+    debug_assert(clip_counts(utf16::str_repeat("x", n)).is_none(), "possible UTF-8 truncation")
+  }
+}
+
+test "clipboard view changes the detail by clip identity and clears it with empty results" {
+  let calls = Calls::new([
+    desktop::Clip::{ id: 11, text: "首行\n" + utf16::str_repeat("中间行\n", 35) + "末行", source: "记事本", image: false },
+    desktop::Clip::{ id: 22, text: "#a03", source: "画图", image: false },
+    desktop::Clip::{ id: 33, text: "", source: "", image: true },
+    desktop::Clip::{ id: 44, text: utf16::str_repeat("x", 4096), source: "文档", image: false },
+  ])
+  let (k, w) = demo_kite(calls, mac=false)
+  k.enable_clips()
+  k.open_page(Page::Clips)
+  let t = panel_tester(k, dark=true)
+  let first = t.get(view::Role::Button, label="首行").rect
+  debug_assert(first == (8.0, 97.0, 268.0, 38.0), "left list at \{first.0},\{first.1} \{first.2}x\{first.3}")
+  debug_assert(t.find("记事本").is_some() && t.find("字符数").is_some(), "source and counts")
+  t.assert_ui_craft()
+  let info = t.find("信息")
+  let source = t.find("来源").unwrap_or((-1.0, -1.0))
+  debug_assert(info.unwrap_or((-1.0, -1.0)).1 == 304.0 && source.1 == 334.0, "information anchors")
+  let start = t.find("中间行")
+  t.wheel(460.0, 155.0, 100.0)
+  t.frame(ms=16.0)
+  debug_assert(start.is_some() && start != t.find("中间行") && info == t.find("信息"), "only preview scrolls")
+  k.select(1)
+  t.frame(ms=16.0)
+  debug_assert(t.find("画图").is_some() && t.find("记事本").is_none() && t.find("RGB").is_some() && t.find("170, 0, 51").is_some() && t.find("信息") == info, "swatch")
+  k.select(2)
+  t.frame(ms=16.0)
+  debug_assert(t.find("图片预览不可用").is_some() && t.find("RGB").is_none() && t.find("信息") == info, "no thumbnail")
+  // FakeHost decodes an in-memory fixture at 400 × 300.
+  k.keep_picture("clip:33", "fixture thumbnail".to_bytes())
+  t.frame(ms=16.0)
+  t.frame(ms=200.0)
+  let mut contained = false
+  for img in t.drawn_images() {
+    if img[0] > 284.0 && img[3] > 100.0 {
+      contained = img[2] <= 433.0 && img[3] <= 184.0 && img[1] >= 81.0 && img[1] + img[3] <= 265.0 && (img[2] * 3.0 - img[3] * 4.0).abs() < 4.0
+    }
+  }
+  debug_assert(contained && t.find("图片预览不可用").is_none(), "4:3 thumbnail fits preview")
+  k.select(3)
+  t.frame(ms=16.0)
+  debug_assert(t.find("预览可能不完整").is_some() && t.find("字符数").is_none() && t.find("信息") == info, "no invented totals")
+  k.set_clip_type("link")
+  t.frame(ms=16.0)
+  debug_assert(k.rows.get().length() == 0 && t.find("预览可能不完整").is_none(), "no stale preview")
+  t.click(view::Role::Button, label="链接")
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="全部类型")
+  t.frame(ms=16.0)
+  debug_assert(cur(k) == "clip:11" && t.find("记事本").is_some(), "recovered from empty")
+  k.dismiss()
+  debug_assert(!ui::has_image("clip:33"), "thumbnail released on close")
+  w.close()
+  t.dispose()
+}
+
+test "clipboard view shares the searchable picker across clips and quicklinks" {
+  for mac in [true, false] {
+    let calls = Calls::new(demo_clips(mac=mac))
+    let (k, w) = demo_kite(calls, mac=mac)
+    k.enable_clips()
+    k.open_page(Page::Clips)
+    let t = panel_tester(k, dark=mac)
+    let button = t.get(view::Role::Button, label="全部类型").rect
+    debug_assert(button == (538.0, 16.0, 196.0, 32.0), "type trigger at \{button.0},\{button.1} \{button.2}x\{button.3}")
+    t.tap(620.0, 32.0)
+    t.frame(ms=16.0)
+    debug_assert(k.types_open.get() && k.type_field.focused(), "search focused")
+    t.assert_ui_craft()
+    let menu = t.get(view::Role::Menu, label="筛选类型").rect
+    debug_assert(menu.0 == button.0 && menu.1 == 56.0 && menu.2 == button.2, "aligned with trigger")
+    t.tap(menu.0 + 3.0, menu.1 + 64.0)
+    t.frame(ms=16.0)
+    debug_assert(k.types_open.get() && k.type_field.focused(), "menu padding absorbs the press")
+    t.type_text("颜色")
+    t.frame(ms=16.0)
+    debug_assert(k.filtered_types() == ["color"] && k.query.get() == "", "isolated query")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(k.clip_type.get() == "color", "Enter selects color, got \{k.clip_type.get()}")
+    debug_assert(!k.types_open.get(), "Enter closes the type menu")
+    debug_assert(k.field.focused(), "search regains focus after Enter")
+    debug_assert(cur(k) == "clip:4", "selected color clip, got \{cur(k)}")
+    k.open_page(Page::Links)
+    t.frame(ms=16.0)
+    debug_assert(t.get(view::Role::Button, label="全部快捷链接").rect == button, "same trigger")
+    t.tap(620.0, 32.0)
+    t.frame(ms=16.0)
+    t.assert_ui_craft()
+    t.click(view::Role::Button, label="网站")
+    t.frame(ms=16.0)
+    debug_assert(k.link_type.get() == "site" && !k.types_open.get(), "only link type")
+    t.tap(620.0, 32.0)
+    t.frame(ms=16.0)
+    t.type_text("无此类型")
+    t.frame(ms=16.0)
+    debug_assert(t.find("没有匹配的类型").is_some(), "empty menu")
+    t.assert_ui_craft()
+    t.tap(50.0, 115.0)
+    t.frame(ms=16.0)
+    debug_assert(!k.types_open.get(), "outside press closes the type menu")
+    debug_assert(k.field.focused(), "search regains focus after outside press")
+    debug_assert(k.link_type.get() == "site", "outside press preserves link filter")
+    for line in calls.log {
+      debug_assert(!line.starts_with("put ") && !line.starts_with("open "), "no paste or navigation")
+    }
+    w.close()
+    t.dispose()
+  }
+}
+
+test "clipboard view refreshes the source when deduplication reuses an id" {
+  let clip = desktop::Clip::{ id: 9, text: "同一段文字", source: "记事本", image: false }
+  let calls = Calls::new([clip])
+  let (k, w) = demo_kite(calls, mac=false)
+  k.enable_clips()
+  k.open_page(Page::Clips)
+  let t = panel_tester(k)
+  debug_assert(t.find("记事本").is_some(), "original source")
+  calls.clips.v = [desktop::Clip::{ ..clip, source: "浏览器" }]
+  k.refresh_clips()
+  t.frame(ms=16.0)
+  debug_assert(cur(k) == "clip:9" && t.find("浏览器").is_some() && t.find("记事本").is_none(), "new source on the same clip")
+  w.close()
+  t.dispose()
+}
+
+test "clipboard view holds the color card and information in place in both themes" {
+  for dark in [true, false] {
+    let calls = Calls::new([
+      desktop::Clip::{ id: 2, text: " #f89038 ", source: "画图", image: false },
+      desktop::Clip::{ id: 1, text: "#Ad03", source: "记事本", image: false },
+    ])
+    let (k, w) = demo_kite(calls, mac=false)
+    k.enable_clips()
+    k.open_page(Page::Clips)
+    let t = panel_tester(k, dark=dark)
+    debug_assert(ui::tree_theme().dark == dark, "requested panel theme")
+    let mut card = false
+    let mut outline = false
+    let mut swatch = false
+    let mut divider = false
+    for r in t.drawn_rect_corners() {
+      if r.0 == 423.5 && r.1 == 97.0 && r.2 == 188.0 && r.3 == 168.0 {
+        if r.4 == 0xFFFFFFFFL && r.5 == (8.0, 8.0, 8.0, 8.0) { card = true }
+      }
+      if r.0 == 427.5 && r.1 == 101.0 && r.2 == 180.0 && r.3 == 120.0 {
+        swatch = r.4 == 0xF89038FFL && r.5 == (4.0, 4.0, 4.0, 4.0)
+      }
+      if r.0 == 285.0 && r.1 == 281.0 && r.2 == 465.0 && r.3 == 1.0 { divider = true }
+    }
+    debug_assert(card, "white rounded card")
+    // Invar composites the stroke over the white card before drawing it.
+    // The 20% black light-theme border becomes #CCC, the clear dark one #FFF.
+    let channel = if dark { 1.0 } else { 0.8 }
+    for inst in t.drawn_instances() {
+      if inst[0] == 423.5 && inst[1] == 97.0 && inst[2] == 188.0 && inst[3] == 168.0 &&
+        inst[5] == 0.0 && inst[11] == 0.0 {
+        debug_assert(inst[6] == 1.0 && inst[15] == 1.0, "opaque one-point card edge")
+        for i in 12..<15 {
+          debug_assert((inst[i] - channel).abs() < 1.0e-5, "composited card edge channel")
+        }
+        outline = true
+      }
+    }
+    debug_assert(outline, "card edge drawn over its content")
+    debug_assert(swatch, "inset swatch")
+    debug_assert(divider, "fixed information separator")
+    debug_assert(t.find_last("#f89038").unwrap_or((0.0, 0.0)).1 == 243.0, "original hex on card")
+    debug_assert(t.find("248, 144, 56").is_some(), "three channels")
+    t.assert_ui_craft()
+    k.select(1)
+    t.frame(ms=16.0)
+    debug_assert(t.find_last("#Ad03").unwrap_or((0.0, 0.0)).1 == 243.0, "original case")
+    debug_assert(t.find("RGBA").is_some() && t.find("170, 221, 0, 51").is_some(), "alpha channel")
+    w.close()
+    t.dispose()
+  }
+}

@@ -1,0 +1,278 @@
+import "desktop"
+import "icons"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// One CSS hex literal, in the same RGBA order as the view's ink.
+fn clip_color(text : String) -> Option[Int64] {
+  let s = text.trim()
+  let n = s.length() - 1
+  if !s.starts_with("#") || !(n == 3 || n == 4 || n == 6 || n == 8) {
+    return None
+  }
+  let mut color = 0L
+  for i in 1..<s.length() {
+    let c = s.code_unit_at(i)
+    let digit = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 {
+      c - 55
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return None
+    }
+    color = if n <= 4 { color * 256L + digit.to_int64() * 17L } else { color * 16L + digit.to_int64() }
+  }
+  Some(if n == 3 || n == 6 { color * 256L + 255L } else { color })
+}
+
+/// The native prefix (KB_MAX_TEXT) can end up to three bytes short after
+/// backing up to a UTF-8 boundary. Never claim totals in that range.
+fn clip_counts(s : String) -> Option[(Int, Int)] {
+  if s.length() >= 4096 - 3 { return None }
+  let mut chars = 0
+  let mut lines = 1
+  let mut i = 0
+  while i < s.length() {
+    let b = s.code_unit_at(i)
+    if b == 10 || b == 13 { lines += 1 }
+    i = text::next_grapheme_utf8(s, i)
+    chars += 1
+  }
+  Some((chars, lines))
+}
+
+fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
+  parent.box(fn(slot : view::View) {
+    slot.fixed(22.0, 22.0)
+    slot.pick(fn() {
+      let row = r()
+      if row.tag == clip_type_label("color") { "color" } else { row.icon }
+    }, fn(tile : view::View, kind : String) {
+      tile.fixed(22.0, 22.0).radius(4.0).clips(true)
+        .align_items(view::Along::Middle).lies_along(view::Lies::Middle)
+      match kind {
+        "color" => {
+          tile.ground(fn() { clip_color(r().title).unwrap_or(0L) })
+            .edge(fn() { (1.0, if ui::tree_theme().dark { 0xFFFFFFAAL } else { 0x00000033L }) })
+        }
+        "image" => clip_picture(tile, k, fn() { r().image }, small=true)
+        _ => {
+          tile.ground(fn() { pal().cap })
+          icons::icon_node(tile, if kind == "link" { "link" } else { "file" }, size=16.0, ink=fn() { pal().ink }) |> ignore
+        }
+      }
+    }, at_once=true)
+  })
+}
+
+/// Use only the model's in-memory thumbnail, shared with the visible row.
+fn clip_picture(v : view::View, k : Kite, key : () -> String, small~ : Bool = false) -> Unit {
+  v.pick(fn() {
+    let _ = k.icons.get()
+    ui::has_image(key())
+  }, fn(image : view::View, ready : Bool) {
+    if small { image.fixed(22.0, 22.0) } else { image.fill() }
+    if ready {
+      image.image(fn() { Some((key(), "", if small { 66 } else { 512 })) }).image_contains(true)
+    } else {
+      image.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(8.0)
+      icons::icon_node(image, "image", size=if small { 18.0 } else { 28.0 }, ink=fn() { pal().muted }) |> ignore
+      if !small {
+        image.box(fn(w : view::View) {
+          w.words("图片预览不可用", look=look(13.0)).ink(fn() { pal().muted })
+        })
+      }
+    }
+  }, at_once=true)
+}
+
+fn clip_split(v : view::View, k : Kite) -> Unit {
+  v.row(true)
+  v.box(fn(left : view::View) {
+    left.width(284.0).rigid().clips(true)
+    list(left, k)
+  })
+  v.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
+  // Native deduplication preserves the id but replaces the source. The
+  // selected row includes that source even though the list hides it.
+  v.pick(fn() { k.current() }, fn(right : view::View, selection : Option[Row]) {
+    right.fill().clips(true)
+    let key = match selection { Some(row) => row.id, None => "" }
+    if !key.starts_with("clip:") { return }
+    let id = digits(key.slice(5, key.length()))
+    for c in signals::untracked(fn() { k.clips.get() }) {
+      if c.id == id {
+        clip_detail(right, k, key, c)
+        break
+      }
+    }
+  }, at_once=true)
+}
+
+fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip) -> Unit {
+  let kind = clip_kind(c)
+  let info : Array[(String, String)] = [
+    ("来源", if c.source == "" { "未知" } else { c.source }),
+    ("类型", clip_type_label(kind)),
+  ]
+  right.box(fn(preview : view::View) {
+    preview.fill().clips(true)
+    if c.image {
+      preview.padding((16.0, 16.0, 16.0, 16.0))
+      clip_picture(preview, k, fn() { key })
+    } else if kind == "color" {
+      let literal = c.text.trim()
+      let color = clip_color(literal).unwrap_or(0L)
+      preview.padding((0.0, 32.0, 0.0, 0.0)).align_items(view::Along::Middle)
+      preview.box(fn(card : view::View) {
+        card.fixed(188.0, 168.0).radius(8.0).ground(0xFFFFFFFFL)
+          .edge(fn() { (1.0, if ui::tree_theme().dark { 0L } else { 0x00000033L }) })
+        card.box(fn(swatch : view::View) {
+          swatch.fixed(180.0, 120.0).margin((4.0, 4.0, 4.0, 0.0))
+            .radius(4.0).ground(color)
+        })
+        card.box(fn(label : view::View) {
+          label.fill().padding((8.0, 0.0, 8.0, 0.0)).lies_along(view::Lies::Middle)
+          label.box(fn(w : view::View) {
+            w.words(literal, look=look(12.0)).ink(0x000000FFL)
+          })
+        })
+      })
+      let r = (color >> 24) & 255L
+      let g = (color >> 16) & 255L
+      let b = (color >> 8) & 255L
+      let a = color & 255L
+      if literal.length() == 5 || literal.length() == 9 {
+        info.push(("RGBA", "\{r}, \{g}, \{b}, \{a}"))
+      } else {
+        info.push(("RGB", "\{r}, \{g}, \{b}"))
+      }
+    } else {
+      preview.scroll_column(fn(content : view::View) {
+        content.padding((16.0, 16.0, 16.0, 16.0))
+        content.box(fn(w : view::View) {
+          w.words_runs([text::span(c.text, mono=true)], look=view::WordsLook::of(12.0, line=14.5))
+            .ink(fn() { pal().ink })
+        })
+      })
+      match clip_counts(c.text) {
+        Some((chars, lines)) => {
+          info.push(("字符数", "\{chars}"))
+          info.push(("行数", "\{lines}"))
+        }
+        None => info.push(("预览", "预览可能不完整"))
+      }
+    }
+  })
+  detail_info(right, info)
+}
+
+/// Reserve four rows even for shorter lists so the preview and first
+/// metadata row stay aligned across clips and quick links.
+fn detail_info(right : view::View, info : Array[(String, String)]) -> Unit {
+  right.box(fn(line : view::View) { line.height(1.0).rigid().ground(fn() { pal().line }) })
+  right.box(fn(details : view::View) {
+    details.height(151.0).rigid().padding((16.0, 0.0, 16.0, 0.0))
+    details.box(fn(title : view::View) {
+      title.height(38.0).rigid().padding((0.0, 6.0, 0.0, 0.0)).lies_along(view::Lies::Middle)
+      title.box(fn(w : view::View) { w.words("信息", look=look(12.0, weight=500)).ink(fn() { pal().faint }) })
+    })
+    for i, pair in info {
+      if i > 0 {
+        details.box(fn(sep : view::View) { sep.height(1.0).rigid().ground(fn() { pal().line }) })
+      }
+      details.box(fn(row : view::View) {
+        // Keep the 29-point pitch; the fourth row ends at the footer rule.
+        row.row(true).height(if i == 3 { 26.0 } else { 28.0 }).rigid().gap(16.0).align_items(view::Along::Middle)
+        row.box(fn(label : view::View) {
+          label.rigid().words(pair.0, look=look(12.0)).ink(fn() { pal().faint })
+        })
+        row.box(fn(space : view::View) { space.fill() })
+        row.box(fn(value : view::View) {
+          value.shrink(1.0).min_width(0.0).words(pair.1, look=look(12.0, weight=500))
+            .ellipsis_past(true).ink(fn() { pal().ink })
+        })
+      })
+    }
+  })
+}
+
+/// The same control stays mounted when switching directly between the two pages.
+fn clip_type_button(v : view::View, k : Kite) -> Unit {
+  let links = fn() { k.page.get() == Page::Links }
+  let label = fn() {
+    if links() { link_type_label(k.link_type.get()) } else { clip_type_label(k.clip_type.get()) }
+  }
+  v.fixed(196.0, 32.0).row(true).padding((12.0, 0.0, 10.0, 0.0)).gap(6.0)
+    .align_items(view::Along::Middle).radius(7.0)
+    .edge(fn() { (1.0, if k.types_open.get() || v.pointed() { pal().faint } else { pal().cap_edge }) })
+    .ground(fn() { if v.pointed() { pal().tile } else { 0L } })
+    .says(fn() { Some(view::said(view::Role::Button, label=label(), expanded=k.types_open.get(), haspopup=view::SaidPopup::Menu)) })
+    .on_press(fn() { k.toggle_types() })
+  v.show(links, fn(icon : view::View) {
+    icons::icon_node(icon, "link", size=16.0, ink=fn() { pal().ink }) |> ignore
+  }, at_once=true)
+  v.box(fn(w : view::View) {
+    w.fill().words(label, look=look(14.0, weight=500)).ellipsis_past(true).ink(fn() { pal().ink })
+  })
+  v.pick(fn() { k.types_open.get() }, fn(arrow : view::View, open : Bool) {
+    icons::icon_node(arrow, if open { "chevron-up" } else { "chevron-down" }, size=12.0, ink=fn() { pal().ink }) |> ignore
+  }, at_once=true)
+}
+
+fn clip_type_overlay(layer : view::View, k : Kite) -> Unit {
+  layer.box(fn(outside : view::View) {
+    outside.over(true).says(Some(view::said(view::Role::Button, label="关闭类型菜单")))
+      .on_press(fn() { k.toggle_types() })
+  })
+  layer.box(fn(menu : view::View) {
+    menu.over(true, edges=(None, Some(56.0), Some(16.0), None)).width(196.0)
+      .radius(8.0).ground(fn() { pal().menu }).edge(fn() { (1.0, pal().menu_edge) })
+      .shadow((24.0, 8.0, 0x00000038L))
+      .says(Some(view::said(view::Role::Menu, label="筛选类型")))
+      // As in Invar's popover, keep presses on the card's padding off the backdrop.
+      .on_drag(fn(_) { })
+    menu.box(fn(input : view::View) {
+      input.height(40.0).rigid().padding((16.0, 0.0, 16.0, 0.0)).lies_along(view::Lies::Middle)
+      ui::field(input, k.type_field, placeholder_by=fn() { "搜索…" }, font_size=14.0, max_lines=1,
+        colors_by=fn() { (pal().ink, pal().faint, pal().accent) },
+        edited=fn(q : String) { k.set_type_query(q) }, enter_sends=true,
+        submitted=fn(_s : String) { () }, label="搜索类型") |> ignore
+    })
+    menu.box(fn(sep : view::View) { sep.height(1.0).rigid().ground(fn() { pal().line }) })
+    menu.pick(fn() { k.filtered_types() }, fn(rows : view::View, kinds : Array[String]) {
+      rows.rigid().padding((8.0, 8.0, 8.0, 8.0))
+      if kinds.length() == 0 {
+        rows.box(fn(empty : view::View) {
+          empty.height(32.0).align_items(view::Along::Middle).lies_along(view::Lies::Middle)
+          empty.box(fn(w : view::View) {
+            w.words("没有匹配的类型", look=look(13.0)).ink(fn() { pal().muted })
+          })
+        })
+      }
+      for i, kind in kinds {
+        if i == 1 && kinds[0] == "all" {
+          rows.box(fn(gap : view::View) {
+            gap.height(16.0).rigid().lies_along(view::Lies::Middle)
+            gap.box(fn(line : view::View) { line.height(1.0).ground(fn() { pal().line }) })
+          })
+        }
+        rows.box(fn(row : view::View) {
+          let selected = fn() { k.type_sel.get() == i }
+          let title = fn() { if k.page.get() == Page::Links { link_type_label(kind) } else { clip_type_label(kind) } }
+          row.height(32.0).rigid().padding((8.0, 0.0, 8.0, 0.0)).lies_along(view::Lies::Middle).radius(6.0)
+            .ground(fn() { if selected() { pal().bar } else if row.pointed() { pal().tile } else { 0L } })
+            .says(fn() { Some(view::said(view::Role::Button, label=title(), selected=selected())) })
+            .on_press(fn() {
+              if k.page.get() == Page::Links { k.set_link_type(kind) } else { k.set_clip_type(kind) }
+            })
+          row.box(fn(w : view::View) {
+            w.words(title, look=look(14.0, weight=500)).ink(fn() { pal().ink })
+          })
+        })
+      }
+    }, at_once=true)
+  })
+}

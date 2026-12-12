@@ -159,6 +159,25 @@ def native_tests(windows):
         run(OUT / "mac_test")
 
 
+def verify_windows_shots(shots):
+    pages = ("01-suggestions", "03-link", "05-clips", "06-new-link", "10-keys", "11-actions",
+             "15-favorites", "16-vsc", "17-clip-color", "18-clip-types", "19-action-filter", "20-links",
+             "21-color-actions")
+    expected = {f"{page}-{mode}.png" for page in pages for mode in ("light", "dark")}
+    actual = {file.name for file in shots.iterdir()}
+    if expected != actual:
+        raise SystemExit(f"Missing pictures {sorted(expected - actual)}, unexpected {sorted(actual - expected)}")
+    header = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 2250, 1425)
+    for name in sorted(expected):
+        image = shots / name
+        with image.open("rb") as stream:
+            if stream.read(len(header)) != header:
+                raise SystemExit(f"Expected a 2250 x 1425 panel PNG: {image}")
+            stream.seek(-12, os.SEEK_END)
+            if stream.read() != b"\0\0\0\0IEND\xae\x42\x60\x82":
+                raise SystemExit(f"Incomplete panel PNG: {image}")
+
+
 def windows_tests(pionc, env):
     fonts = Path(os.environ["SystemRoot"]) / "Fonts"
     for pattern in ("msyh*.ttc", "simsun.ttc", "simhei.ttf"):
@@ -171,13 +190,7 @@ def windows_tests(pionc, env):
         run_pion(pionc, "test", "--package", "engine", "--package", "desktop",
                  "--package", "kitebar", "--package", "kitebar_shots", "shots",
                  env=dict(env, MBUI_NO_SINGLE_INSTANCE="1", KITEBAR_SHOTS=str(shots)))
-        for page in ("01-suggestions", "03-link", "10-keys", "11-actions"):
-            for mode in ("light", "dark"):
-                image = shots / f"{page}-{mode}.png"
-                with image.open("rb") as stream:
-                    header = stream.read(24)
-                if header[:8] != b"\x89PNG\r\n\x1a\n" or header[16:24] != struct.pack(">II", 2040, 1320):
-                    raise SystemExit(f"Expected a 3x panel PNG: {image}")
+        verify_windows_shots(shots)
         shots.rename(OUT / "windows-shots")
 
 

@@ -1,0 +1,62 @@
+import "film"
+import "kitebar"
+import "view"
+
+// The comparison has a constant backdrop and even pixel dimensions for H.264.
+// Anchor the panel at the top of its own centered, full-height window.
+fn staged(root : view::View, k : kitebar::Kite) -> Unit {
+  root.ground(0x424956FFL).lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+  root.box(fn(stage : view::View) {
+    stage.width(kitebar::panel_w).height(kitebar::panel_h).rigid()
+    kitebar::panel(stage, k)
+  }) |> ignore
+}
+
+fn windows_script() -> String {
+  [
+    "timeout 900", "wait 500", "key down", "wait 320", "key up", "wait 330",
+    "type e", "wait 120", "type d", "wait 120", "type g", "wait 120", "type e",
+    "until =Microsoft Edge", "wait 400", "key ctrl+k", "until =复制路径", "wait 540",
+    "key down", "wait 380", "key escape", "wait 220", "key escape", "wait 320",
+    "type 计算", "until =计算器", "wait 550", "key escape", "wait 330",
+    "type 剪贴板", "until =剪贴板历史", "wait 350", "key enter",
+    "until 会议改到", "wait 500", "key down", "wait 550", "key ctrl+k",
+    "until =粘贴为纯文本", "wait 650", "key escape", "wait 300", "key escape",
+    "until =Microsoft Edge", "wait 350",
+  ].join("\n")
+}
+
+fn mac_script() -> String {
+  [
+    "wait 650", "type b", "wait 140", "type w", "wait 140", "type l",
+    "until =备忘录", "wait 550", "key cmd+k", "until =在访达中显示", "wait 440",
+    "key down", "wait 480", "key escape", "wait 200", "key escape", "wait 460",
+    "tap =剪贴板历史", "until =开启剪贴板历史", "wait 640", "tap =开启剪贴板历史",
+    "until =最近复制", "wait 480", "key down", "wait 420", "key cmd+k",
+    "until =粘贴为纯文本", "wait 700", "key escape", "wait 280", "key escape", "wait 400",
+    "type gh", "wait 300", "key tab", "wait 240", "type invar", "until =invar", "wait 780",
+  ].join("\n")
+}
+
+fn filter_script() -> String {
+  [
+    "timeout 900", "wait 450", "key ctrl+p", "until =颜色", "wait 500",
+    "key up", "wait 360", "key enter", "until =#2F55E8", "wait 650",
+    "key ctrl+k", "until =粘贴为纯文本", "wait 460", "type 纯文本",
+    "gone =删除条目", "wait 700", "key escape", "wait 400",
+  ].join("\n")
+}
+
+fn record(dir : String, windows : Bool, filters : Bool, real_icons : Bool) -> Bool {
+  let page = if filters { "05-clips" } else { "01-suggestions" }
+  let k = kitebar::demo_state(page, real_icons=real_icons, windows=windows)
+  if windows && !filters { k.enable_clips() }
+  let script = if filters { filter_script() } else if windows { windows_script() } else { mac_script() }
+  film::film(
+    fn(root : view::View) { staged(root, k) },
+    prepare="wait 400\ntapxy 145 54", script=script,
+    out=dir + (if filters { "/Kitebar-filters.mp4" } else { "/Kitebar.mp4" }),
+    w=768.0, h=492.0, platform=if windows { 3 } else { 0 },
+    scale=3.0, fps=60, dark=true, theme=kitebar::app_theme,
+  )
+}

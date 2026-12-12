@@ -23,11 +23,30 @@ pub fn main(world : World) -> Int {
 
 /// The panel's window as the host opens it: a borderless floating panel that takes the keys without bringing Kitebar
 /// in front, so the app the person was in stays the one a paste goes to.
-let panel_spec : String = "{\"panel\":true,\"noActivate\":true,\"borderless\":true,\"clear\":true,\"level\":\"floating\",\"visible\":false,\"w\":680,\"h\":440,\"title\":\"Kitebar\",\"what\":\"kitebar-panel\"}"
+fn panel_spec(acrylic : Bool) -> String {
+  let clear = !acrylic
+  "{\"panel\":true,\"noActivate\":true,\"borderless\":true,\"clear\":\{clear},\"level\":\"floating\",\"visible\":false,\"w\":750,\"h\":475,\"title\":\"Kitebar\",\"what\":\"kitebar-panel\"}"
+}
+
+fn panel_acrylic_supported() -> Bool {
+  hostapi::platform() == 3 && hostapi::window_backdrop_supported()
+}
+
+// A clipboard check in the first window can build the panel's tree before
+// the host switches windows. Run once on that tree's own first frame.
+// The tree cancels its callback if the panel closes before then.
+fn panel_material(root : view::View, wid : Int, what : String) -> () -> Bool {
+  if wid <= 0 || what != panel_spec(true) { return fn() { false } }
+  let applied = signals::signal(false)
+  ui::after(root, 0.0, fn() {
+    if ui::current_window_id() == wid && hostapi::window_current() == wid && panel_acrylic_supported() {
+      applied.set(hostapi::set_window_backdrop(hostapi::WindowBackdrop::Acrylic))
+    }
+  }) |> ignore
+  fn() { applied.get() }
+}
 
 let panel_wid : signals::Ref[Int] = signals::ref_new(0)
-let panel_anchor : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
-let panel_size : signals::Ref[Double] = signals::ref_new(panel_h)
 
 pub fn app_theme() -> ui::Theme {
   let base = if ui::system_dark_now() { ui::Theme::dark() } else { ui::Theme::light() }
@@ -73,7 +92,7 @@ fn native_sys() -> Sys {
   }
 }
 
-// Anchor for the largest page. Short searches must not move the field.
+// Keep the top edge reachable even when the work area is shorter than the panel.
 fn panel_top(y : Double, height : Double) -> Double {
   if height <= panel_h { return y }
   let space = height - panel_h
@@ -84,7 +103,7 @@ fn panel_top(y : Double, height : Double) -> Double {
 /// (Windows may refuse the foreground: then brought in front as an app's window is, once).
 fn show_panel() -> Bool {
   if panel_wid.v <= 0 {
-    panel_wid.v = ui::window_open_here(panel_spec)
+    panel_wid.v = ui::window_open_here(panel_spec(panel_acrylic_supported()))
   }
   let wid = panel_wid.v
   if wid <= 0 {
@@ -94,11 +113,7 @@ fn show_panel() -> Bool {
   ui::window_move_to_cursor_screen(wid) |> ignore
   let (x, y, w, h) = ui::screen_work_area(wid)
   if w > 0.0 && h > 0.0 {
-    // Every summon clears the query. Remember this screen's top-left
-    // anchor so moving the pointer cannot move the window while typing.
-    panel_anchor.v = (x + (w - panel_w) / 2.0, panel_top(y, h))
-    panel_size.v = panel_h
-    hostapi::window_set_frame(wid, panel_anchor.v.0, panel_anchor.v.1, panel_w, panel_h)
+    hostapi::window_set_frame(wid, x + (w - panel_w) / 2.0, panel_top(y, h), panel_w, panel_h)
   }
   hostapi::window_set_visible(wid, true)
   ui::window_focus_no_activate(wid) || ui::window_front_here(wid)
@@ -120,6 +135,21 @@ fn tray_opens(json : String) -> Bool {
     Some(event) => event.kind == "primary" || event.kind == "keyboard"
     None => false
   }
+}
+
+fn install_window_tree(k : Kite) -> Unit {
+  ui::set_window_tree(fn(wid : Int, what : String) {
+    fn(root : view::View) {
+      ui::set_tree_theme(app_theme)
+      if what.contains("kitebar-panel") {
+        panel(root, k, acrylic=panel_material(root, wid, what))
+      } else if what.contains("kitebar-toast") {
+        toast_view(root, toast_state, fn() {
+          if toast_wid.v == wid { hostapi::window_set_visible(wid, false) }
+        })
+      }
+    }
+  })
 }
 
 fn run_app(worker : ui::Worker[Cmd, Ev], timer : ui::Worker[Cmd, Ev]) -> Unit {
@@ -152,23 +182,7 @@ fn run_app(worker : ui::Worker[Cmd, Ev], timer : ui::Worker[Cmd, Ev]) -> Unit {
       }
     }
   })
-  ui::set_window_tree(fn(wid : Int, what : String) {
-    fn(root : view::View) {
-      ui::set_tree_theme(app_theme)
-      if what.contains("kitebar-panel") {
-        panel(root, k, resize=fn(height : Double) {
-          if panel_wid.v == wid && k.shown.get() && panel_size.v != height {
-            panel_size.v = height
-            hostapi::window_set_frame(wid, panel_anchor.v.0, panel_anchor.v.1, panel_w, height)
-          }
-        })
-      } else if what.contains("kitebar-toast") {
-        toast_view(root, toast_state, fn() {
-          if toast_wid.v == wid { hostapi::window_set_visible(wid, false) }
-        })
-      }
-    }
-  })
+  install_window_tree(k)
   ui::when_window_closed(fn(wid : Int) {
     if wid == toast_wid.v { toast_wid.v = 0 }
     if wid == panel_wid.v {

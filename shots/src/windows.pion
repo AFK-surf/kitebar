@@ -6,7 +6,14 @@ import "hostapi"
 import "kitebar"
 import "pixels"
 import "ui"
-import "view"
+
+fn windows_pages() -> Array[String] {
+  [
+    "01-suggestions", "03-link", "05-clips", "06-new-link",
+    "10-windows-simulated-keys", "11-windows-simulated-actions",
+    "15-favorites", "16-vsc", "17-clip-color", "18-clip-types", "19-action-filter", "20-links", "21-color-actions",
+  ]
+}
 
 fn windows_pictures(world : World, dir : String) -> Int {
   let w = kitebar::panel_w
@@ -20,11 +27,15 @@ fn windows_pictures(world : World, dir : String) -> Int {
   }
   let live = ui::Live::{ host: host::native_host(), turn: fn() { () } }
   let rgba = FixedArray::make(pw * ph * 4, 0.to_byte())
-  for page in ["01-suggestions", "03-link", "10-windows-simulated-keys", "11-windows-simulated-actions"] {
+  for page in windows_pages() {
     for dark in [false, true] {
       let k = kitebar::demo_state(page, windows=true)
+      let panel = match demo_panel(world, k, page) {
+        Some(tree) => tree
+        None => return 1
+      }
       let t = ui::Tester::tree(
-        fn(root : view::View) { kitebar::panel(root, k) },
+        panel,
         w=w, h=h, scale=scale, platform=3, dark=dark, live=live, theme=kitebar::app_theme,
         corners_held=false,
       )

@@ -58,6 +58,16 @@ KITEBAR_SHOTS="$PWD/out/shots" pionc run shots
 
 The separate `shots/` program uses Invar's offscreen renderer to draw the app's panel with synthetic data in light and dark modes at 3×. Set `KITEBAR_FILM=1` in the same command to also write a 60 fps interaction recording to `Kitebar.mp4`, or `KITEBAR_FILM=only` for video alone. The packaged app does not run this program.
 
+On a Mac, set `KITEBAR_WINDOWS=1` to preview the Windows catalogue and Ctrl shortcuts on Metal. The Tester uses platform 3. These pictures still use the Mac text renderer. For a shorter run, set `KITEBAR_SHOT_PAGES` to a comma-separated list of scene names. For example, to draw just the favorites page and its search result in both themes, run
+
+```sh
+KITEBAR_WINDOWS=1 KITEBAR_SHOT_PAGES=15-favorites,16-vsc KITEBAR_SHOTS="$PWD/out/shots" pionc run shots
+```
+
+Use the scene names in `shots/src/windows.pion` for Windows previews, including `10-windows-simulated-keys` and `11-windows-simulated-actions`. The Windows filenames omit `-windows-simulated`. For the default Mac set, use the names in `demo_pages()` or the toast names in `shots/src/main.pion`. Set `KITEBAR_COMPARE=1` with the Windows preview to center pictures on the same 768 × 492 canvas as the films. At 3× this gives H.264 an even 2304 × 1476 frame. Use `KITEBAR_FILM=filters` with the Windows preview for a separate recording of clipboard type selection and action search in `Kitebar-filters.mp4`.
+
+For scenes 15 and 16 only, the picture program can read seven local PNGs from `KITEBAR_DEMO_ICONS` before mounting the panel. The directory must contain `slack.png`, `cursor.png`, `spotify.png`, `claude.png`, `comet.png`, `vscode.png` and `onedrive.png`. Without this optional directory the synthetic Windows apps use the launcher's fallback icons. The files are neither downloaded nor bundled with the app.
+
 Windows CI uses `shots` as the only test root so Pion resolves the shared dependencies once. It selects the four packages explicitly and points `KITEBAR_SHOTS` at an empty temporary directory.
 
 ```sh
@@ -68,7 +78,7 @@ The picture test renders only on Windows with a nonempty destination. The driver
 
 Use `pionc check shots` to check the picture program or `pionc run shots` to run it independently. On Windows, it renders the same panel with synthetic applications, shortcut paths and clipboard entries. Invar uses DirectWrite and a Direct3D 11 WARP offscreen device. The Windows path writes PNG files directly from the rendered pixels. The Mac film path stays separate.
 
-The `Kitebar-Windows-x64-3x` artifact contains eight 2040 × 1320 PNGs covering suggestions, `gh invar`, shortcut settings and clipboard actions in both themes. The pictures are separate from the application archive. They show the panel only, without the Windows desktop.
+The `Kitebar-Windows-x64-3x` artifact contains 26 native 2250 × 1425 PNGs, one per theme for each of 13 scenes. They cover suggestions, `gh invar`, a clipboard text preview, the quick link form, shortcut settings, clipboard actions, favorites, `vsc`, a color preview, the type picker, filtered actions, the quick links list and color actions. Scenes `17-clip-color` and `21-color-actions` share eight clips with `#f89038` from Comet selected in row seven. Scene 21 opens the menu with Ctrl+K. The other scenes and films keep the original samples. The Windows test always renders the full set. The driver rejects missing or extra filenames, incorrect dimensions and incomplete PNGs. The pictures are separate from the application archive. They show the panel only, without the Windows desktop.
 
 ## Assets and notices
 
