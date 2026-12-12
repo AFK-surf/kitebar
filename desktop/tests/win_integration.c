@@ -5,13 +5,30 @@
 
 #define CHECK(x) do { if (!(x)) { \
   fprintf(stderr, "Windows fixture line %d failed: %s (last error %lu)\n", __LINE__, #x, GetLastError()); \
+  if (handoff) report_handoff(); \
   exit(1); } } while (0)
 #define CHECK_HR(call) do { if (FAILED(ICON_HR(call))) exit(1); } while (0)
-enum { READY = WM_APP + 1, WRITE_SAMPLE, PASTED, CHANGE_FIELD };
+enum { READY = WM_APP + 1, WRITE_SAMPLE, PASTED, CHANGE_FIELD, ALLOW_PANEL };
 static const wchar_t sample[] = L"\x4e2d\x6587\r\nKitebar \xd83c\xdf0f";
 static HWND coordinator, editor, field, other, selected;
-static int pasted;
+static DWORD coordinator_pid;
+static int pasted, handoff, result = -1;
 static wchar_t self_path[32768];
+
+static void report_handoff(void) {
+  HWND front = GetForegroundWindow(), focus = NULL;
+  if (front && (front == editor || front == coordinator)) {
+    GUITHREADINFO info = {0};
+    info.cbSize = sizeof(info);
+    DWORD tid = GetWindowThreadProcessId(front, NULL);
+    if (tid && GetGUIThreadInfo(tid, &info)) focus = info.hwndFocus;
+  }
+  // The fixture editor has exactly two child controls.
+  fprintf(stderr, "handoff=%d foreground=%s focus=%s result=%d pasted=%d\n", handoff,
+          !front ? "none" : front == editor ? "editor" : front == coordinator ? "coordinator" : "external",
+          !focus ? "unknown" : focus == field ? "field" : focus == front ? "window" :
+          IsChild(editor, focus) ? "other" : "unknown", result, pasted);
+}
 
 static int env_is(const char *name, const char *value) {
   const char *v = getenv(name);
@@ -42,6 +59,13 @@ static LRESULT CALLBACK fixture(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return 1;
   }
   if (msg == PASTED && w == coordinator && (HWND)wp == editor) { ++pasted; return 1; }
+  if (msg == ALLOW_PANEL && w == editor && (HWND)lp == coordinator) {
+    DWORD pid = 0;
+    return GetWindowThreadProcessId(coordinator, &pid) && pid && pid != (DWORD)-1 &&
+           pid == coordinator_pid && same_executable(coordinator) &&
+           GetForegroundWindow() == editor && GetFocus() == field &&
+           AllowSetForegroundWindow(pid);
+  }
   if (msg == WRITE_SAMPLE && w == editor && (HWND)lp == coordinator) {
     copy_sample(w, wp ? sample : L"before monitoring");
     return 1;
@@ -83,6 +107,7 @@ static void pump(DWORD ms) {
 
 static int run_editor(HWND parent, HWND window) {
   CHECK(same_executable(parent));
+  CHECK(GetWindowThreadProcessId(parent, &coordinator_pid) && coordinator_pid && coordinator_pid != (DWORD)-1);
   coordinator = parent;
   editor = window;
   field = CreateWindowW(L"EDIT", L"", WS_VISIBLE | WS_CHILD | ES_MULTILINE, 0, 0, 240, 70,
@@ -140,6 +165,20 @@ static int entries(void) {
   kb_release(r);
   return count;
 }
+static void open_panel(void) {
+  // There is no user hotkey in this fixture. The foreground editor grants
+  // its coordinator permission for each simulated panel opening.
+  ++handoff;
+  result = -1;
+  CHECK(SendMessageW(editor, ALLOW_PANEL, 0, (LPARAM)coordinator));
+  ShowWindow(coordinator, SW_SHOWNOACTIVATE);
+  if (!SetForegroundWindow(coordinator)) {
+    fputs("SetForegroundWindow returned false\n", stderr);
+    report_handoff();
+  }
+  AWAIT(GetForegroundWindow() == coordinator);
+}
+
 static void check_clipboard(void) {
   if (GetForegroundWindow() != editor) SetForegroundWindow(editor);
   AWAIT(foreground().field == field);
@@ -158,13 +197,12 @@ static void check_clipboard(void) {
   kb_release(r);
   kb_capture();
   CHECK(target.window == editor && target.field == field && same_executable(target.window));
-  ShowWindow(coordinator, SW_SHOW);
-  SetForegroundWindow(coordinator);
-  AWAIT(GetForegroundWindow() == coordinator);
+  open_panel();
   // Hold our own foreground through the write to force the asynchronous
   // branch. A fresh external copy invalidates it permanently, even once
   // focus returns. Retries must never put our old data back.
-  CHECK(kb_put(id, 0, 1) == 3);
+  result = kb_put(id, 0, 1);
+  CHECK(result == 3);
   CHECK(SendMessageW(editor, WRITE_SAMPLE, 0, (LPARAM)coordinator));
   DWORD changed = GetClipboardSequenceNumber();
   CHECK(kb_retry_paste() == 1 && kb_retry_paste() == 1 && GetClipboardSequenceNumber() == changed);
@@ -173,12 +211,10 @@ static void check_clipboard(void) {
   CHECK(!pasted && same_executable(editor));
   kb_capture();
   CHECK(target.field == field);
-  ShowWindow(coordinator, SW_SHOW);
-  SetForegroundWindow(coordinator);
-  AWAIT(GetForegroundWindow() == coordinator);
+  open_panel();
   ShowWindow(coordinator, SW_HIDE);
   // No helper focus call or pre-wait: exercise the actual panel transition.
-  int result = kb_put(id, 0, 1);
+  result = kb_put(id, 0, 1);
   DWORD written = GetClipboardSequenceNumber();
   ULONGLONG end = GetTickCount64() + 500;
   while (result == 3 && GetTickCount64() < end) {
