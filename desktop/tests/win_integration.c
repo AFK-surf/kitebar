@@ -1,13 +1,15 @@
 // Destructive clipboard fixture. CI must opt into a disposable, hosted runner.
 // Never run on a workstation. No pre-existing clipboard data is requested.
+#define KB_ICON_DIAGNOSTICS
 #include "../native/win.c"
 
 #define CHECK(x) do { if (!(x)) { \
   fprintf(stderr, "Windows fixture line %d failed: %s (last error %lu)\n", __LINE__, #x, GetLastError()); \
   exit(1); } } while (0)
+#define CHECK_HR(call) do { if (FAILED(ICON_HR(call))) exit(1); } while (0)
 enum { READY = WM_APP + 1, WRITE_SAMPLE, PASTED, CHANGE_FIELD };
 static const wchar_t sample[] = L"\x4e2d\x6587\r\nKitebar \xd83c\xdf0f";
-static HWND coordinator, editor, field, other;
+static HWND coordinator, editor, field, other, selected;
 static int pasted;
 static wchar_t self_path[32768];
 
@@ -44,8 +46,13 @@ static LRESULT CALLBACK fixture(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     copy_sample(w, wp ? sample : L"before monitoring");
     return 1;
   }
+  if (msg == WM_SETFOCUS && w == editor && selected) {
+    SetFocus(selected);
+    return 0;
+  }
   if (msg == CHANGE_FIELD && w == editor && (HWND)lp == coordinator) {
-    SetFocus(other);
+    selected = other;
+    SetFocus(selected);
     return GetFocus() == other;
   }
   if (msg == WM_COMMAND && w == editor && (HWND)lp == field && HIWORD(wp) == EN_CHANGE) {
@@ -83,6 +90,7 @@ static int run_editor(HWND parent, HWND window) {
   other = CreateWindowW(L"EDIT", L"", WS_VISIBLE | WS_CHILD, 0, 78, 240, 22,
                         editor, NULL, GetModuleHandleW(NULL), NULL);
   CHECK(field && other);
+  selected = field;
   ShowWindow(editor, SW_SHOW);
   SetForegroundWindow(editor);
   SetFocus(field);
@@ -99,16 +107,31 @@ static int run_editor(HWND parent, HWND window) {
 static void make_link(const wchar_t *path) {
   IShellLinkW *link = NULL;
   IPersistFile *file = NULL;
-  wchar_t args[128];
+  wchar_t args[128], icon_path[32768];
+  DWORD n = GetFullPathNameW(L"out\\launcher-test\\Kitebar.exe", 32768, icon_path, NULL);
+  CHECK(n && n < 32768);
+  DWORD attrs = GetFileAttributesW(icon_path);
+  CHECK(attrs != INVALID_FILE_ATTRIBUTES && !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)));
+  HICON icon = NULL;
+  CHECK(ExtractIconExW(icon_path, 0, &icon, NULL, 1) == 1 && icon);
+  CHECK(DestroyIcon(icon));
   swprintf(args, 128, L"--editor %llu", (unsigned long long)(uintptr_t)coordinator);
-  CHECK(SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link)));
-  CHECK(SUCCEEDED(IShellLinkW_SetPath(link, self_path)));
-  CHECK(SUCCEEDED(IShellLinkW_SetArguments(link, args)));
-  CHECK(SUCCEEDED(IShellLinkW_SetIconLocation(link, self_path, 0)));
-  CHECK(SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file)));
-  CHECK(SUCCEEDED(IPersistFile_Save(file, path, TRUE)));
+  CHECK_HR(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link));
+  CHECK_HR(IShellLinkW_SetPath(link, self_path));
+  CHECK_HR(IShellLinkW_SetArguments(link, args));
+  CHECK_HR(IShellLinkW_SetIconLocation(link, icon_path, 0));
+  CHECK_HR(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file));
+  CHECK_HR(IPersistFile_Save(file, path, TRUE));
   IPersistFile_Release(file);
   IShellLinkW_Release(link);
+}
+
+static void check_png(Blob *icon, const char *operation) {
+  if (kb_size(icon) <= 8 || memcmp(icon->bytes, "\x89PNG\r\n\x1a\n", 8)) {
+    fprintf(stderr, "%s returned no valid PNG\n", operation);
+    exit(1);
+  }
+  kb_free(icon);
 }
 
 static int entries(void) {
@@ -190,7 +213,7 @@ int main(int argc, char **argv) {
   }
   CloseDesktop(desk);
   CHECK(GetModuleFileNameW(NULL, self_path, 32768));
-  CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)));
+  CHECK_HR(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
   WNDCLASSW cls = {0};
   cls.hInstance = GetModuleHandleW(NULL);
   cls.lpfnWndProc = fixture;
@@ -205,7 +228,8 @@ int main(int argc, char **argv) {
   coordinator = w;
   GUID guid;
   wchar_t temp[MAX_PATH], name[40];
-  CHECK(GetTempPathW(MAX_PATH, temp) && SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(&guid, name, 40));
+  CHECK_HR(CoCreateGuid(&guid));
+  CHECK(GetTempPathW(MAX_PATH, temp) && StringFromGUID2(&guid, name, 40));
   wchar_t *dir = join(temp, name);
   CHECK(dir && CreateDirectoryW(dir, NULL));
   wchar_t *path = join(dir, L"Kitebar & Fixture.lnk");
@@ -216,9 +240,14 @@ int main(int argc, char **argv) {
   publish(rows);
   char *s = utf8(path);
   CHECK(s && kb_count(rows) == 1 && !strcmp(kb_second(rows, 0), s));
-  Blob *icon = kb_icon(s, (int)strlen(s));
-  CHECK(icon && kb_size(icon) > 8 && !memcmp(icon->bytes, "\x89PNG", 4));
-  kb_free(icon);
+  check_png(kb_icon(s, (int)strlen(s)), "kb_icon");
+  // Exercise the same real shell link even when GetImage succeeded.
+  IWICImagingFactory *wic = factory();
+  if (!wic) exit(1);
+  Blob *icon = shortcut_icon(wic, path);
+  IWICImagingFactory_Release(wic);
+  check_png(icon, "shortcut_icon");
+  puts("packaged icon resource, kb_icon and direct shortcut HICON passed");
   CHECK(kb_launch(s, (int)strlen(s)));
   AWAIT(editor != NULL);
   puts("temporary shortcut indexed, icon decoded and fixture process launched");

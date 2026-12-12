@@ -229,7 +229,17 @@ static void test_local_files(void) {
   shortcuts(r, dir, 0);
   assert(kb_count(r) == 1 && !strcmp(kb_first(r, 0), "Test & Mock"));
   kb_release(r);
-  assert(DeleteFileW(path) && RemoveDirectoryW(dir));
+  char *unlisted = utf8(path);
+  assert(unlisted && !kb_icon(unlisted, (int)strlen(unlisted)));
+  free(unlisted);
+  IWICImagingFactory *wic = factory();
+  assert(wic && !shortcut_icon(wic, path)); // empty shortcut
+  assert(!shortcut_icon(wic, L"shell:AppsFolder\\Fixture!App"));
+  assert(!shortcut_icon(wic, L"relative.lnk"));
+  assert(DeleteFileW(path) && CreateDirectoryW(path, NULL));
+  assert(!shortcut_icon(wic, path)); // directory named *.lnk
+  IWICImagingFactory_Release(wic);
+  assert(RemoveDirectoryW(path) && RemoveDirectoryW(dir));
   free(path);
   free(dir);
   puts("temporary settings and synthetic shortcut passed");

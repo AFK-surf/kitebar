@@ -160,13 +160,24 @@ int kb_launch(const char *s, int n) {
   return ok;
 }
 
+#ifdef KB_ICON_DIAGNOSTICS
+static HRESULT icon_status(const char *operation, HRESULT hr) {
+  if (FAILED(hr)) fprintf(stderr, "icon %s HRESULT=0x%08lx\n", operation, (unsigned long)hr);
+  return hr;
+}
+#define ICON_HR(call) icon_status(#call, (call))
+#else
+#define ICON_HR(call) (call)
+#endif
+
 static IWICImagingFactory *factory(void) {
   IWICImagingFactory *wic = NULL;
-  CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
-                   &IID_IWICImagingFactory, (void **)&wic);
+  ICON_HR(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                           &IID_IWICImagingFactory, (void **)&wic));
   return wic;
 }
 
+#define WIC_FAILED(call) FAILED(ICON_HR(call))
 // Scale on the worker before PNG encoding. The output stream is in memory.
 static Blob *encode(IWICImagingFactory *wic, IWICBitmapSource *source, UINT limit) {
   IWICBitmapScaler *scaled = NULL;
@@ -175,24 +186,24 @@ static Blob *encode(IWICImagingFactory *wic, IWICBitmapSource *source, UINT limi
   IStream *stream = NULL;
   Blob *out = NULL;
   UINT w, h;
-  if (FAILED(IWICBitmapSource_GetSize(source, &w, &h)) || !w || !h || w > KB_MAX_PIXELS / h)
+  if (WIC_FAILED(IWICBitmapSource_GetSize(source, &w, &h)) || !w || !h || w > KB_MAX_PIXELS / h)
     return NULL;
   UINT side = w > h ? w : h;
   if (side > limit) {
     w = (UINT)(((uint64_t)w * limit + side - 1) / side);
     h = (UINT)(((uint64_t)h * limit + side - 1) / side);
-    if (FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &scaled)) ||
-        FAILED(IWICBitmapScaler_Initialize(scaled, source, w, h, WICBitmapInterpolationModeFant))) goto done;
+    if (WIC_FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &scaled)) ||
+        WIC_FAILED(IWICBitmapScaler_Initialize(scaled, source, w, h, WICBitmapInterpolationModeFant))) goto done;
     source = (IWICBitmapSource *)scaled;
   }
-  if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)) ||
-      FAILED(IWICImagingFactory_CreateEncoder(wic, &GUID_ContainerFormatPng, NULL, &encoder)) ||
-      FAILED(IWICBitmapEncoder_Initialize(encoder, stream, WICBitmapEncoderNoCache)) ||
-      FAILED(IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL)) ||
-      FAILED(IWICBitmapFrameEncode_Initialize(frame, NULL)) ||
-      FAILED(IWICBitmapFrameEncode_SetSize(frame, w, h)) ||
-      FAILED(IWICBitmapFrameEncode_WriteSource(frame, source, NULL)) ||
-      FAILED(IWICBitmapFrameEncode_Commit(frame)) || FAILED(IWICBitmapEncoder_Commit(encoder))) goto done;
+  if (WIC_FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)) ||
+      WIC_FAILED(IWICImagingFactory_CreateEncoder(wic, &GUID_ContainerFormatPng, NULL, &encoder)) ||
+      WIC_FAILED(IWICBitmapEncoder_Initialize(encoder, stream, WICBitmapEncoderNoCache)) ||
+      WIC_FAILED(IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL)) ||
+      WIC_FAILED(IWICBitmapFrameEncode_Initialize(frame, NULL)) ||
+      WIC_FAILED(IWICBitmapFrameEncode_SetSize(frame, w, h)) ||
+      WIC_FAILED(IWICBitmapFrameEncode_WriteSource(frame, source, NULL)) ||
+      WIC_FAILED(IWICBitmapFrameEncode_Commit(frame)) || WIC_FAILED(IWICBitmapEncoder_Commit(encoder))) goto done;
   HGLOBAL mem;
   STATSTG info;
   if (SUCCEEDED(IStream_Stat(stream, &info, STATFLAG_NONAME)) && info.cbSize.QuadPart <= KB_MAX_PREVIEW &&
@@ -209,6 +220,31 @@ done:
   return out;
 }
 
+#undef WIC_FAILED
+
+// Only the indexed local shortcut itself goes to the shell. Never resolve
+// its target or ask the shell to fabricate an icon from file attributes.
+static Blob *shortcut_icon(IWICImagingFactory *wic, const wchar_t *path) {
+  if (!wic || PathGetDriveNumberW(path) < 0 || path[2] != L'\\' ||
+      _wcsicmp(PathFindExtensionW(path), L".lnk") || PathIsNetworkPathW(path)) return NULL;
+  WIN32_FILE_ATTRIBUTE_DATA attrs;
+  if (!GetFileAttributesExW(path, GetFileExInfoStandard, &attrs) ||
+      (attrs.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+      (!attrs.nFileSizeLow && !attrs.nFileSizeHigh)) return NULL;
+  SHFILEINFOW info = {0};
+  IWICBitmap *source = NULL;
+  Blob *result = NULL;
+  if (SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON) && info.hIcon &&
+      SUCCEEDED(ICON_HR(IWICImagingFactory_CreateBitmapFromHICON(wic, info.hIcon, &source))) && source)
+    result = encode(wic, (IWICBitmapSource *)source, 96);
+  if (source) IWICBitmap_Release(source);
+#ifdef KB_ICON_DIAGNOSTICS
+  fprintf(stderr, "shortcut HICON=%d png=%d\n", !!info.hIcon, kb_size(result));
+#endif
+  if (info.hIcon) DestroyIcon(info.hIcon);
+  return result;
+}
+
 Blob *kb_icon(const char *s, int n) {
   if (!known(s, n)) return NULL;
   wchar_t *path = wide(s, n);
@@ -220,13 +256,19 @@ Blob *kb_icon(const char *s, int n) {
   HBITMAP bitmap = NULL;
   Blob *result = NULL;
   SIZE size = {96, 96};
-  if (wic && SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItemImageFactory, (void **)&item)) &&
-      SUCCEEDED(IShellItemImageFactory_GetImage(item, size, SIIGBF_ICONONLY, &bitmap)) &&
-      SUCCEEDED(IWICImagingFactory_CreateBitmapFromHBITMAP(wic, bitmap, NULL, WICBitmapUseAlpha, &source)))
+  if (wic && SUCCEEDED(ICON_HR(SHCreateItemFromParsingName(path, NULL, &IID_IShellItemImageFactory,
+                                                          (void **)&item))) && item &&
+      SUCCEEDED(ICON_HR(IShellItemImageFactory_GetImage(item, size, SIIGBF_ICONONLY, &bitmap))) && bitmap &&
+      SUCCEEDED(ICON_HR(IWICImagingFactory_CreateBitmapFromHBITMAP(wic, bitmap, NULL, WICBitmapUseAlpha,
+                                                                  &source))) && source)
     result = encode(wic, (IWICBitmapSource *)source, 96);
   if (source) IWICBitmap_Release(source);
   if (bitmap) DeleteObject(bitmap);
   if (item) IShellItemImageFactory_Release(item);
+#ifdef KB_ICON_DIAGNOSTICS
+  fprintf(stderr, "kb_icon primary_png=%d fallback=%d\n", kb_size(result), wic && !result);
+#endif
+  if (wic && !result) result = shortcut_icon(wic, path);
   if (wic) IWICImagingFactory_Release(wic);
   if (SUCCEEDED(hr)) CoUninitialize();
   free(path);
