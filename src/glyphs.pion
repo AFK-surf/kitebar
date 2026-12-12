@@ -1,0 +1,36 @@
+// Comma desktop glyphs. Only name and logical size affect the SVG.
+// Invar shares the parsed picture and rasterizes at the display scale.
+import "ui_svg"
+import "view"
+
+let glyph_cache : Map[String, String] = Map::new()
+
+fn glyph_svg(name : String, size : Double) -> String {
+  let key = name + ":" + size.to_string()
+  match glyph_cache.get(key) {
+    Some(svg) => return svg
+    None => ()
+  }
+  let raw = glyph_source(name)
+  if raw == "" || size <= 0.0 {
+    return ""
+  }
+  // The generated set has a 24-unit viewBox and only standard 2-unit
+  // strokes. Like comma_ui/icon.pion, keep those at 1.5 screen points.
+  let width = (1.5 * 24.0 / size).to_string()
+  let scaled = raw.replace("stroke-width=\"2\"", "stroke-width=\"" + width + "\"")
+  let svg = if name == "more-vertical" {
+    scaled.replace("fill=\"none\">", "fill=\"none\"><g transform=\"rotate(90 12 12)\">").replace("</svg>", "</g></svg>")
+  } else {
+    scaled
+  }
+  if glyph_cache.length() < 256 {
+    glyph_cache.set(key, svg)
+  }
+  svg
+}
+
+fn glyph_node(parent : view::View, name : String, size~ : Double, ink~ : () -> Int64) -> view::View {
+  let node = ui_svg::SvgIcon(parent, xml=glyph_svg(name, size), size=size, color_by=ink)
+  node.shrink(0.0).points(false)
+}

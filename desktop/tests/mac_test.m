@@ -1,0 +1,246 @@
+#import "../native/mac.m"
+#include "history.h"
+
+static void test_focus(void) {
+  NSObject *window = [NSObject new], *field = [NSObject new], *other = [NSObject new];
+  rememberedWindow = window;
+  assert(observed_focus(YES, YES, window, field) == KB_OTHER);
+  rememberedField = field;
+  assert(observed_focus(NO, NO, nil, nil) == KB_RETURNING);
+  assert(observed_focus(YES, YES, window, nil) == KB_ARRIVING);
+  assert(observed_focus(YES, YES, nil, field) == KB_ARRIVING);
+  assert(observed_focus(YES, NO, window, field) == KB_ARRIVING);
+  assert(observed_focus(NO, NO, other, nil) == KB_OTHER);
+  assert(observed_focus(YES, YES, window, other) == KB_OTHER);
+  assert(observed_focus(YES, YES, window, field) == KB_READY);
+  cancel_paste();
+  puts("incomplete capture, returning focus, changed window and field guards passed");
+}
+
+static void test_budget(NSData *image) {
+  NSData *url = [@"https://example.com/" dataUsingEncoding:NSUTF8StringEncoding];
+  size_t part = sizeof(Blob) + url.length;
+  for (int missing = 0; missing <= 1; ++missing) {
+    Clip *c = new_clip(NULL);
+    // Simulate earlier formats leaving exactly two slots, or one byte less.
+    c->cost = KB_MAX_ENTRY - 2 * part + missing;
+    capture_part(c, KB_FMT_URL, url);
+    assert(c->parts[KB_FMT_TEXT] && !strcmp(c->text, "https://example.com/"));
+    assert(!!c->parts[KB_FMT_URL] == !missing && c->cost <= KB_MAX_ENTRY);
+    drop(c);
+  }
+  Blob *preview = thumbnail(image);
+  assert(preview);
+  size_t both = image.length + preview->size + 2 * sizeof(Blob);
+  free(preview);
+  for (int missing = 0; missing <= 1; ++missing) {
+    Clip *c = example(1);
+    c->cost = KB_MAX_ENTRY - both + missing;
+    capture_part(c, KB_FMT_PNG, image);
+    assert(!!c->thumb == !missing && !!c->parts[KB_FMT_PNG] == !missing);
+    insert(c);
+    assert(length == 1 && !strcmp(history[0]->text, "copy-1"));
+    assert(used == (missing ? KB_MAX_ENTRY - both + 1 : KB_MAX_ENTRY));
+    kb_clear();
+  }
+  puts("URL and image plus preview exact fit and one-byte overflow preserved text");
+}
+
+static void copy_source_fixture(NSPasteboard *pb, NSData *marker, NSString *frontmost) {
+  [pb clearContents];
+  NSPasteboardItem *item = [NSPasteboardItem new];
+  assert([item setString:@"same text" forType:NSPasteboardTypeString]);
+  if (marker) assert([item setData:marker forType:@"org.nspasteboard.source"]);
+  assert([pb writeObjects:@[item]]);
+  observe(pb, frontmost);
+  assert(length == 1 && !strcmp(history[0]->text, "same text"));
+}
+
+static void test_sources(NSPasteboard *pb) {
+  NSString *other = @"Other App";
+  NSString *identifier = @"org.example.Copy-Fixture2";
+  copy_source_fixture(pb, [identifier dataUsingEncoding:NSUTF8StringEncoding], other);
+  assert(!strcmp(history[0]->source, identifier.UTF8String));
+  int idBefore = history[0]->id;
+  Rows *before = kb_clips();
+  copy_source_fixture(pb, nil, other);
+  assert(history[0]->id == idBefore && !strcmp(history[0]->source, "Other App（推测）"));
+  assert(!strcmp(kb_second(before, 0), identifier.UTF8String));
+  kb_release(before);
+  NSString *longName = [@"" stringByPaddingToLength:100 withString:@"图" startingAtIndex:0];
+  copy_source_fixture(pb, nil, longName);
+  assert([[NSString stringWithUTF8String:history[0]->source] hasSuffix:@"（推测）"]);
+  copy_source_fixture(pb, nil, nil);
+  assert(!history[0]->source[0]);
+
+  NSString *longID = [@"org." stringByPaddingToLength:256 withString:@"a" startingAtIndex:0];
+  for (NSData *marker in @[[NSData data], [NSData dataWithBytes:"org.\xff" length:5],
+                           [NSData dataWithBytes:"org.\0app" length:8],
+                           [@"org.example.\nApp" dataUsingEncoding:NSUTF8StringEncoding],
+                           [@"org..example" dataUsingEncoding:NSUTF8StringEncoding],
+                           [@"org.example/App" dataUsingEncoding:NSUTF8StringEncoding],
+                           [longID dataUsingEncoding:NSUTF8StringEncoding]]) {
+    copy_source_fixture(pb, marker, other);
+    assert(!history[0]->source[0]);
+  }
+  // Exercise the setString: convention and a local display name if Finder
+  // is running. This also works on a machine with no logged-in desktop.
+  [pb clearContents];
+  NSPasteboardItem *item = [NSPasteboardItem new];
+  assert([item setString:@"same text" forType:NSPasteboardTypeString]);
+  assert([item setString:@"com.apple.finder" forType:@"org.nspasteboard.source"]);
+  assert([pb writeObjects:@[item]]);
+  observe(pb, other);
+  NSString *finder = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"].firstObject.localizedName;
+  assert(length == 1 && !strcmp(history[0]->source, finder.length ? finder.UTF8String : "com.apple.finder"));
+  assert(history[0]->id == idBefore);
+  kb_clear();
+  puts("source marker, deduplication, inferred and unknown sources passed");
+}
+
+static void test_pasteboard(void) {
+  NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+  assert([pb setString:@"before" forType:NSPasteboardTypeString]);
+  reset_monitor(1, pb.changeCount);
+  observe(pb, @"Fixture");
+  assert(!length);
+  for (NSString *type in @[@"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType",
+                           @"org.nspasteboard.AutoGeneratedType", own]) {
+    [pb clearContents];
+    NSPasteboardItem *privateItem = [NSPasteboardItem new];
+    [privateItem setString:@"private" forType:NSPasteboardTypeString];
+    [privateItem setString:@"1" forType:type];
+    [privateItem setString:@"org.example.Private" forType:@"org.nspasteboard.source"];
+    assert([pb writeObjects:@[privateItem]]);
+    observe(pb, @"Fixture");
+    assert(!length);
+  }
+  test_sources(pb);
+  [pb clearContents];
+  assert([pb setString:@"https://example.com/path" forType:NSPasteboardTypeURL]);
+  observe(pb, @"Fixture");
+  assert(length == 1 && !strcmp(history[0]->text, "https://example.com/path"));
+  assert(history[0]->parts[KB_FMT_TEXT] && history[0]->parts[KB_FMT_URL]);
+  kb_clear();
+  [pb clearContents];
+  NSPasteboardItem *item = [NSPasteboardItem new];
+  [item setString:@"中文 🌏" forType:NSPasteboardTypeString];
+  [item setString:@"<b>test</b>" forType:NSPasteboardTypeHTML];
+  assert([pb writeObjects:@[item]]);
+  observe(pb, @"Fixture");
+  assert(length == 1 && !strcmp(history[0]->text, "中文 🌏"));
+  assert(restore(pb, history[0], 0, 0) == 1);
+  assert([[pb stringForType:NSPasteboardTypeHTML] isEqual:@"<b>test</b>"]);
+  assert(restore(pb, history[0], 1, 0) == 1);
+  assert(![pb.types containsObject:NSPasteboardTypeHTML]);
+  assert([[pb stringForType:NSPasteboardTypeString] isEqual:@"中文 🌏"]);
+  observe(pb, @"Fixture");
+  assert(length == 1);
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(NULL, 512, 512, 8, 0, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGImageRef image = CGBitmapContextCreateImage(ctx);
+  Blob *b = png(image);
+  [pb clearContents];
+  assert([pb setData:[NSData dataWithBytes:b->bytes length:b->size] forType:NSPasteboardTypePNG]);
+  observe(pb, @"Fixture");
+  assert(length == 2 && history[0]->thumb && history[0]->thumb->size < b->size);
+  assert(restore(pb, history[0], 1, 0) == 0 && restore(pb, history[0], 0, 0) == 1);
+  NSData *d = [pb dataForType:NSPasteboardTypePNG];
+  assert(d.length == (size_t)b->size && !memcmp(d.bytes, b->bytes, d.length));
+  kb_free(b);
+  CGImageRelease(image);
+  CGContextRelease(ctx);
+  CGColorSpaceRelease(space);
+  assert(copy_text(pb, "test path", 9));
+  assert([pb.types containsObject:own]);
+  assert([[pb stringForType:NSPasteboardTypeString] isEqual:@"test path"]);
+  observe(pb, @"Fixture");
+  assert(length == 2);
+  pendingBoard = pb;
+  attempt = begin_paste(pb.changeCount, now_ms());
+  assert(copy_text(pb, "another", 7));
+  assert(!attempt.written && kb_retry_paste() == 1);
+  pendingBoard = pb;
+  attempt = begin_paste(pb.changeCount, now_ms());
+  [pb clearContents];
+  assert([pb setString:@"changed" forType:NSPasteboardTypeString]);
+  NSInteger changed = pb.changeCount;
+  assert(!owns_write(pb, changed) && !owns_write(pb, attempt.written));
+  assert(kb_retry_paste() == 1 && kb_retry_paste() == 1 && pb.changeCount == changed);
+  assert([[pb stringForType:NSPasteboardTypeString] isEqual:@"changed"]);
+  reset_monitor(0, 0);
+  kb_clear();
+  [pb releaseGlobally];
+  test_budget(d);
+  puts("isolated pasteboard, rich and plain text, opt-in, private markers, images and self-write passed");
+}
+
+int main(int argc, const char *argv[]) {
+  @autoreleasepool {
+    if (argc == 2 && !strcmp(argv[1], "--pasteboard-only")) {
+      test_pasteboard();
+      return 0;
+    }
+    test_history();
+    test_focus();
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *finder = @"/System/Library/CoreServices/Finder.app";
+    NSString *utilities = @"/System/Applications/Utilities";
+    NSString *safari = @"/Applications/Safari.app";
+    Rows *apps = kb_apps();
+    NSMutableArray *paths = [@[finder, [utilities stringByAppendingPathComponent:@"Terminal.app"]] mutableCopy];
+    if ([fm fileExistsAtPath:safari]) [paths addObject:safari];
+    for (NSString *path in paths) {
+      const char *s = path.UTF8String;
+      assert(known(s, (int)strlen(s)));
+      Blob *icon = kb_icon(s, (int)strlen(s));
+      assert(kb_size(icon) > 8 && !memcmp(icon->bytes, "\x89PNG", 4));
+      printf("indexed %s with PNG (%d bytes)\n", path.lastPathComponent.UTF8String, kb_size(icon));
+      kb_free(icon);
+    }
+    kb_release(apps);
+
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    assert([fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:nil]);
+    NSString *alias = [folder stringByAppendingPathComponent:@"Alias.app"];
+    assert([fm createSymbolicLinkAtPath:alias withDestinationPath:finder error:nil]);
+    assert([fm createSymbolicLinkAtPath:[folder stringByAppendingPathComponent:@"LinkedDirectory"]
+                      withDestinationPath:utilities error:nil]);
+    assert([fm createSymbolicLinkAtPath:[folder stringByAppendingPathComponent:@".Hidden.app"]
+                      withDestinationPath:finder error:nil]);
+    apps = new_rows();
+    scan(apps, @[folder]);
+    publish(apps);
+    assert(kb_count(apps) == 1);
+    // NSTemporaryDirectory may spell /private/var as /var. Normalize the
+    // parent only: resolving the final link would hide a wrong catalogue ID.
+    const char *s = kb_second(apps, 0);
+    NSString *indexed = [NSString stringWithUTF8String:s];
+    assert([indexed.lastPathComponent isEqual:alias.lastPathComponent]);
+    assert([indexed.stringByDeletingLastPathComponent.stringByStandardizingPath
+            isEqual:folder.stringByStandardizingPath]);
+    Blob *aliasIcon = kb_icon(s, (int)strlen(s));
+    assert(kb_size(aliasIcon) > 8);
+    kb_free(aliasIcon);
+    assert([fm removeItemAtPath:alias error:nil]);
+    assert([fm createSymbolicLinkAtPath:alias withDestinationPath:utilities error:nil]);
+    assert(!kb_launch(s, (int)strlen(s)));
+    assert([fm removeItemAtPath:folder error:nil]);
+    kb_release(apps);
+    publish(NULL);
+    puts("visible app link preserved, directory and hidden links skipped, changed target rejected");
+    test_pasteboard();
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    assert(write_settings(dir, "{}", 2));
+    assert(write_settings(dir, "{\"ok\":1}", 8));
+    assert(!write_settings(dir, "", KB_MAX_SETTINGS + 1));
+    Blob *b = read_settings(dir);
+    assert(kb_size(b) == 8 && !memcmp(b->bytes, "{\"ok\":1}", 8));
+    kb_free(b);
+    assert([NSFileManager.defaultManager removeItemAtPath:dir error:nil]);
+    assert(!kb_launch("file:///tmp", 11));
+    assert(!kb_icon("unknown", 7));
+    puts("isolated settings and invalid targets passed");
+  }
+  return 0;
+}

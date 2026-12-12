@@ -1,0 +1,73 @@
+// The panel's pictures: `KITEBAR_SHOTS=<dir> pionc run shots` writes each page light and dark at 3x into <dir>.
+
+import "film"
+import "host"
+import "hostapi"
+import "kitebar"
+import "ui"
+import "view"
+
+pub fn main(world : World) -> Int {
+  host::install()
+  let dir = if ui::env("KITEBAR_SHOTS") != "" { ui::env("KITEBAR_SHOTS") } else { "shots-out" }
+  if hostapi::platform() == 3 {
+    return windows_pictures(world, dir)
+  }
+  let mode = ui::env("KITEBAR_FILM")
+  let windows = ui::env("KITEBAR_WINDOWS") == "1" || mode == "filters"
+  let compare = windows && ui::env("KITEBAR_COMPARE") == "1"
+  let real_icons = !windows && hostapi::platform() == 0
+  let selection = ui::env("KITEBAR_SHOT_PAGES")
+  let selected : Array[String] = if selection == "" { [] } else { selection.split(",") }
+  let available = if windows { windows_pages() } else { kitebar::demo_pages() }
+  let toasts : Array[String] = if windows { [] } else { ["12-toast", "12-toast-windows-simulated", "12-toast-stopped"] }
+  for page in selected {
+    if !available.contains(page) && !toasts.contains(page) {
+      io_println(world, "Unknown picture: " + page)
+      return 1
+    }
+  }
+  let want = fn(page : String) -> Bool {
+    mode != "only" && mode != "filters" && (selected.length() == 0 || selected.contains(page))
+  }
+  for page in available {
+    if !want(page) { continue }
+    for dark in [false, true] {
+      let k = kitebar::demo_state(page, real_icons=real_icons, windows=windows)
+      let panel = match demo_panel(world, k, page, compare=compare) {
+        Some(tree) => tree
+        None => return 1
+      }
+      let name = if windows { page.replace("-windows-simulated", "") } else { page }
+      let path = dir + "/" + name + (if dark { "-dark" } else { "-light" }) + ".png"
+      let made = film::picture(
+        panel,
+        path=path,
+        w=if compare { 768.0 } else { kitebar::panel_w },
+        h=if compare { 492.0 } else { kitebar::panel_h },
+        platform=if windows || page.contains("windows-simulated") { 3 } else { 0 },
+        scale=3.0, dark=dark, at=400.0, transparent=!compare, theme=kitebar::app_theme,
+      )
+      hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
+      if !made { return 1 }
+    }
+  }
+  for name in toasts {
+    if !want(name) { continue }
+    let mac = !name.contains("windows-simulated")
+    for dark in [false, true] {
+      let path = dir + "/" + name + (if dark { "-dark" } else { "-light" }) + ".png"
+      let made = film::picture(
+        fn(root : view::View) { kitebar::demo_toast(root, mac, stopped=name == "12-toast-stopped") },
+        path=path, w=kitebar::toast_w, h=kitebar::toast_h, platform=if mac { 0 } else { 3 },
+        scale=3.0, dark=dark, at=300.0, transparent=true, theme=kitebar::app_theme,
+      )
+      hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
+      if !made { return 1 }
+    }
+  }
+  if mode == "1" || mode == "only" || mode == "filters" {
+    if !record(dir, windows, mode == "filters", real_icons) { return 1 }
+  }
+  0
+}

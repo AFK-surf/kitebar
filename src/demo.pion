@@ -1,0 +1,283 @@
+// Clearly synthetic data for the offscreen pictures and the tests: a fixture `Sys` that records what it is asked and
+// touches nothing of the machine's (no clipboard, no windows, no hotkeys), and made-up clips.
+
+import "codec"
+import "desktop"
+import "signals"
+import "ui"
+import "view"
+
+/// What a fixture system was asked, in order.
+pub struct Calls {
+  log : Array[String]
+  clips : signals::Ref[Array[desktop::Clip]]
+  taken : Array[String]
+}
+
+pub fn Calls::new(clips : Array[desktop::Clip]) -> Calls {
+  Calls::{ log: [], clips: signals::ref_new(clips), taken: ["Ctrl+Alt+K"] }
+}
+
+pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
+  Sys::{
+    capture_target: fn() { calls.log.push("capture") },
+    monitor: fn(on) {
+      calls.log.push("monitor \{on}")
+      true
+    },
+    clips: fn() { calls.clips.v },
+    preview: fn(_id) { "".to_bytes() },
+    delete_clip: fn(id) {
+      calls.log.push("delete \{id}")
+      let left : Array[desktop::Clip] = []
+      for c in calls.clips.v {
+        if c.id != id {
+          left.push(c)
+        }
+      }
+      calls.clips.v = left
+    },
+    clear_clips: fn() {
+      calls.log.push("clear")
+      calls.clips.v = []
+    },
+    put_clip: fn(id, plain, paste) {
+      calls.log.push("put \{id} plain=\{plain} paste=\{paste}")
+      if paste { 2 } else { 1 }
+    },
+    show_panel: fn() {
+      calls.log.push("show")
+      true
+    },
+    hide_panel: fn() { calls.log.push("hide") },
+    open_url: fn(url) {
+      calls.log.push("open " + url)
+      true
+    },
+    reveal: fn(path) {
+      calls.log.push("reveal " + path)
+      true
+    },
+    copy_text: fn(_text) {
+      calls.log.push("copy")
+      true
+    },
+    retry_paste: fn() {
+      calls.log.push("retry")
+      2
+    },
+    hotkey_set: fn(id, accel) {
+      calls.log.push("hotkey \{id} \{accel}")
+      !calls.taken.contains(accel)
+    },
+    hotkey_clear: fn(id) { calls.log.push("unhotkey " + id) },
+    notify: fn(text) { calls.log.push("notify " + text) },
+    quit: fn() { calls.log.push("quit") },
+    log: fn(text) { calls.log.push("log " + text) },
+    home: if mac { "/Users/demo" } else { "C:\\Users\\demo" },
+    mac,
+  }
+}
+
+/// Made-up applications on the fixture platform.
+pub fn demo_apps(mac~ : Bool = true) -> Array[(String, String)] {
+  if !mac {
+    let start = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\"
+    return [
+      ("Microsoft Edge", start + "Microsoft Edge.lnk"),
+      ("记事本", start + "Notepad.lnk"),
+      ("计算器", start + "Calculator.lnk"),
+      ("画图", start + "Paint.lnk"),
+      ("Windows 终端", start + "Windows Terminal.lnk"),
+    ]
+  }
+  [
+    ("Safari 浏览器", "/Applications/Safari.app"),
+    ("访达", "/System/Library/CoreServices/Finder.app"),
+    ("备忘录", "/System/Applications/Notes.app"),
+    ("日历", "/System/Applications/Calendar.app"),
+    ("计算器", "/System/Applications/Calculator.app"),
+    ("系统设置", "/System/Applications/System Settings.app"),
+    ("终端", "/System/Applications/Utilities/Terminal.app"),
+    ("预览", "/System/Applications/Preview.app"),
+    ("音乐", "/System/Applications/Music.app"),
+    ("邮件", "/System/Applications/Mail.app"),
+  ]
+}
+
+/// Made-up clips, newest first.
+pub fn demo_clips(mac~ : Bool = true) -> Array[desktop::Clip] {
+  [
+    desktop::Clip::{ id: 9, text: "https://example.com/docs/getting-started", source: if mac { "Safari 浏览器" } else { "Microsoft Edge" }, image: false },
+    desktop::Clip::{ id: 8, text: "会议改到周四下午三点，地点不变", source: if mac { "备忘录" } else { "记事本" }, image: false },
+    desktop::Clip::{ id: 7, text: "let total = items.map(fn(x) { x.price }).sum()", source: if mac { "终端" } else { "Windows 终端" }, image: false },
+    desktop::Clip::{ id: 6, text: "示例收件人 <lin@example.com>", source: if mac { "邮件" } else { "Outlook" }, image: false },
+    desktop::Clip::{ id: 5, text: "Q4 计划要点\n一、发布节奏\n二、质量门禁", source: if mac { "备忘录" } else { "记事本" }, image: false },
+    desktop::Clip::{ id: 4, text: "#2F55E8", source: if mac { "预览" } else { "照片" }, image: false },
+  ]
+}
+
+/// A Kite on the fixture system with the demo apps, as the pictures and tests start it.
+pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev]) {
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) {
+    match cmd {
+      Cmd::LoadSettings => emit(Ev::Settings(""))
+      Cmd::SaveSettings(_) => emit(Ev::Saved(true))
+      Cmd::LoadApps => emit(Ev::Apps(apps_text(demo_apps(mac=mac))))
+      Cmd::Icon(path) => {
+        let png = if mac { demo_icon(path) } else { "".to_bytes() }
+        if png.length() > 0 {
+          emit(Ev::Icon(path, codec::base64(png)))
+        }
+      }
+      Cmd::Launch(path) => emit(Ev::Launched(path, true))
+      Cmd::Wait(_, tag) => emit(Ev::Waited(tag))
+    }
+  })
+  let k = Kite::new(fixture_sys(calls, mac=mac), fn(c : Cmd) { worker.send(c) |> ignore })
+  worker.bind(fn(ev : Ev) { k.event(ev) })
+  // (what the app's worker says first, said here at once: the settings as on a first run, the made-up apps)
+  k.event(Ev::Settings(""))
+  k.event(Ev::Apps(apps_text(demo_apps(mac=mac))))
+  (k, worker)
+}
+
+/// The real icon of a system app the pictures show, where this machine has it (its picture read by the desktop
+/// package); none in tests.
+let demo_icons : signals::Ref[Bool] = signals::ref_new(false)
+
+fn demo_icon(path : String) -> Bytes {
+  if demo_icons.v { desktop::icon(path) } else { "".to_bytes() }
+}
+
+/// The pages the pictures show (shots/: one picture each, light and dark).
+pub fn demo_pages() -> Array[String] {
+  ["01-suggestions", "02-search", "03-link", "04-actions", "05-clips", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match"]
+}
+
+/// The panel's state for one picture, on the synthetic data (`real_icons`: the system's own icons of the apps shown,
+/// where this machine has them: the desktop package reads an icon of an app it has listed).
+pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = false) -> Kite {
+  let mac = !windows && !page.contains("windows-simulated")
+  if mac && real_icons && !demo_icons.v {
+    // (the desktop package reads icons of the apps it has listed)
+    demo_icons.v = desktop::applications().length() > 0
+  }
+  let color_scene = page == "17-clip-color" || page == "21-color-actions"
+  let clips = demo_clips(mac=mac)
+  if color_scene {
+    // Replace just the last sample. The five newer entries and their IDs
+    // stay in order, and the comparison film keeps the original blue.
+    clips.remove(clips.length() - 1) |> ignore
+    for i, hex in ["#d3c1ec", "#f89038", "#a83830"] {
+      clips.push(desktop::Clip::{ id: 4 - i, text: hex, source: "Comet", image: false })
+    }
+  }
+  let (k, _w) = demo_kite(Calls::new(clips), mac=mac)
+  k.shown.set(true)
+  match page {
+    "15-favorites" | "16-vsc" => {
+      // The same sample catalogue at rest and after typing. Leave demo_apps and
+      // its usage history alone so the original pictures stay comparable.
+      let start = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\"
+      let apps : Array[(String, String)] = []
+      let favorites : Array[String] = []
+      for name in ["Slack", "Cursor", "Spotify", "Claude", "Comet"] {
+        let path = start + name + ".lnk"
+        apps.push((name, path))
+        favorites.push("app:" + path)
+      }
+      let code = start + "Visual Studio Code.lnk"
+      let drive = start + "OneDrive.lnk"
+      apps.push(("Visual Studio Code", code))
+      apps.push(("OneDrive", drive))
+      k.event(Ev::Apps(apps_text(apps)))
+      k.save(Settings::{ ..k.settings.get(), favorites })
+      k.used("cmd:links")
+      k.used("app:" + drive)
+      k.used("app:" + code)
+      if page == "16-vsc" {
+        k.field.set("vsc")
+        k.set_query("vsc")
+      }
+    }
+    "01-suggestions" => {
+      let apps = demo_apps(mac=mac)
+      k.used("app:" + apps[0].1)
+      k.used("cmd:clips")
+      k.used("app:" + apps[if mac { 2 } else { 1 }].1)
+    }
+    "02-search" => {
+      k.field.set("bwl")
+      k.set_query("bwl")
+    }
+    "03-link" | "13-link-actions" => {
+      k.field.set("gh invar")
+      k.set_query("gh invar")
+      if page == "13-link-actions" { k.toggle_actions() }
+    }
+    "14-no-match" => {
+      k.field.set("星际导航")
+      k.set_query("星际导航")
+    }
+    "04-actions" => {
+      k.field.set("sa")
+      k.set_query("sa")
+      k.toggle_actions()
+    }
+    "05-clips" | "11-windows-simulated-actions" | "17-clip-color" | "18-clip-types" |
+    "19-action-filter" | "21-color-actions" => {
+      k.enable_clips()
+      k.open_page(Page::Clips)
+      k.select(if color_scene { 6 } else { 1 })
+      if page == "21-color-actions" { k.key(ui::key_of_char('k'), ui::mod_ctrl) |> ignore }
+      if page == "18-clip-types" { k.toggle_types() }
+      if page == "11-windows-simulated-actions" || page == "19-action-filter" {
+        k.toggle_actions()
+        if page == "19-action-filter" {
+          k.action_field.set("纯文本")
+          k.set_action_query("纯文本")
+        }
+      }
+    }
+    "20-links" => k.open_page(Page::Links)
+    "06-new-link" => {
+      k.edit_link(Link::{ id: "", name: "", trigger: "", url: "https://" })
+      k.name_f.set("掘金搜索")
+      k.trigger_f.set("jj")
+      k.url_f.set("https://juejin.cn/search?query={query}")
+    }
+    "07-settings" => {
+      k.open_page(Page::Settings)
+      k.start_recording("clip")
+    }
+    "08-clips-off" => k.open_page(Page::Clips)
+    "10-windows-simulated-keys" => {
+      // Only the Mac simulation stresses long bindings. Windows shows the defaults.
+      if !windows {
+        k.settings.set(Settings::{ ..k.settings.get(), launcher_key: "Ctrl+Alt+Shift+Cmd+Space", clip_key: "Ctrl+Alt+Shift+F12" })
+      }
+      k.open_page(Page::Settings)
+    }
+    "09-many-links" => {
+      k.settings.set(many_links(k.settings.get()))
+      k.open_page(Page::Settings)
+    }
+    _ => ()
+  }
+  k
+}
+
+
+fn many_links(settings : Settings) -> Settings {
+  let mut s = settings
+  for i in 1..<25 {
+    s = settings_with_link(s, Link::{
+      id: "",
+      name: "示例项目的跨平台开发手册与设计规范 第 \{i} 版",
+      trigger: "docs-very-long-search-keyword-\{i}",
+      url: "https://example.com/?q={query}",
+    })
+  }
+  s
+}

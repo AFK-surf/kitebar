@@ -1,0 +1,485 @@
+import "desktop"
+import "ui"
+import "view"
+
+test "panel model tracks the registered clipboard hotkey through initial load and clear" {
+  let calls = Calls::new([])
+  let k = Kite::new(fixture_sys(calls, mac=false), fn(_cmd : Cmd) { () })
+  debug_assert(!k.clip_registered.get(), "not registered before settings")
+  k.settings_came("")
+  debug_assert(k.clip_registered.get(), "default registered")
+  k.settings_came(settings_text(Settings::{ ..default_settings(), clip_key: "" }))
+  debug_assert(!k.clip_registered.get() && calls.log.contains("unhotkey clip"), "disabled shortcut cleared")
+}
+
+test "panel model retries the default clipboard hotkey and preserves a working binding on a failed recording" {
+  let calls = Calls::new([])
+  calls.taken.push(default_clip_key)
+  let (k, w) = demo_kite(calls, mac=false)
+  debug_assert(!k.clip_registered.get(), "occupied at startup")
+  k.start_recording("clip")
+  k.record_key(ui::key_of_char('k'), ui::mod_ctrl | ui::mod_alt) |> ignore
+  debug_assert(!k.clip_registered.get(), "no old registration to keep")
+  calls.taken.remove(1) |> ignore
+  k.reset_hotkeys()
+  debug_assert(k.clip_registered.get() && k.key_error.get() == "", "retry succeeded")
+  k.start_recording("clip")
+  k.record_key(ui::key_of_char('j'), ui::mod_ctrl | ui::mod_alt) |> ignore
+  k.start_recording("clip")
+  k.record_key(ui::key_of_char('k'), ui::mod_ctrl | ui::mod_alt) |> ignore
+  debug_assert(k.clip_registered.get() && k.settings.get().clip_key == "Ctrl+Alt+J", "working chord retained")
+  k.reset_hotkeys()
+  debug_assert(k.clip_registered.get() && k.settings.get().clip_key == default_clip_key, "defaults restored")
+  w.close()
+}
+
+test "panel model reports actual hotkey rollback results for both bindings" {
+  for fail in ["", "launcher", "clip", "both"] {
+    let calls = Calls::new([])
+    let (k, w) = demo_kite(calls)
+    let s = Settings::{ ..default_settings(), launcher_key: "Ctrl+Alt+M", clip_key: "Ctrl+Alt+J" }
+    k.settings_came(settings_text(s))
+    calls.taken.push(default_clip_key)
+    if fail == "launcher" || fail == "both" { calls.taken.push(s.launcher_key) }
+    if fail == "clip" || fail == "both" { calls.taken.push(s.clip_key) }
+    k.reset_hotkeys()
+    debug_assert(k.settings.get() == s && k.key_error.get().contains("占用"), "preferences unchanged on conflict")
+    debug_assert(k.key_error.get().contains("已保留") == (fail == ""), "only claim successful restoration")
+    debug_assert(k.clip_registered.get() == (fail == "" || fail == "launcher"), "independent clip rollback")
+    if fail == "clip" {
+      calls.taken.remove(calls.taken.length() - 1) |> ignore
+      k.start_recording("clip")
+      k.record_key(ui::key_of_char('j'), ui::mod_ctrl | ui::mod_alt) |> ignore
+      debug_assert(k.clip_registered.get(), "recording the same chord can now succeed")
+    }
+    w.close()
+  }
+}
+
+test "panel model never advertises a clipboard hotkey when reset restores a disabled binding" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  k.settings_came(settings_text(Settings::{ ..default_settings(), clip_key: "" }))
+  calls.taken.push(default_launcher_key)
+  k.reset_hotkeys()
+  debug_assert(!k.clip_registered.get() && k.settings.get().clip_key == "", "empty binding stays disabled")
+  k.start_recording("clip")
+  k.record_key(ui::key_of_char('j'), ui::mod_ctrl | ui::mod_alt) |> ignore
+  debug_assert(k.clip_registered.get(), "enabled by recording")
+  w.close()
+}
+
+test "panel model classifies full clipboard strings without splitting a Chinese character" {
+  let kind = fn(text : String) {
+    clip_kind(desktop::Clip::{ id: 1, text, source: "", image: false })
+  }
+  for text in ["会议安排", "中🙂文", "中文://示例", "HTTP://example.com words", "ftp://example.com"] {
+    debug_assert(kind(text) == "text", "ordinary text")
+  }
+  for text in ["HTTP://example.com", " HtTpS://example.com/中文 ", "http://a"] {
+    debug_assert(kind(text) == "link", "whole HTTP URL")
+  }
+}
+
+test "panel model shows sixty ordinary suggestions in addition to sixty five favorites" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let apps : Array[(String, String)] = []
+  let favorites : Array[String] = []
+  let uses : Array[Use] = []
+  for i in 0..<125 {
+    let path = "/Demo/\{i}.app"
+    let id = "app:" + path
+    apps.push(("Demo \{i}", path))
+    if i < 65 { favorites.push(id) }
+    uses.push(Use::{ id, count: 1, last: 125 - i })
+  }
+  apps.push(apps[65])
+  favorites.push(favorites[0])
+  k.apps.set(apps)
+  k.save(parse_settings(settings_text(Settings::{ ..default_settings(), favorites, uses })))
+  let rows = k.rows.get()
+  debug_assert(k.favorite_count() == 65 && rows.length() == 125, "favorites never use up the ordinary cap")
+  for i, row in rows {
+    debug_assert(row.id == "app:/Demo/\{i}.app", "each id once, in order")
+  }
+  k.set_query("Demo")
+  debug_assert(k.favorite_count() == 0 && k.rows.get().length() == 60 && cur(k) == favorites[0], "full index for text queries")
+  w.close()
+}
+
+test "panel model saves favorites by stable id and never promotes a search term" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  k.set_query("计算器")
+  let id = cur(k)
+  debug_assert(id.starts_with("app:"), "app found")
+  k.run_act("favorite")
+  debug_assert(k.favorite_count() == 0, "filtered results keep their ranking")
+  k.set_query("")
+  debug_assert(cur(k) == id && k.favorite_count() == 1, "favorite first")
+  k.set_query("gh private words")
+  k.run_act("favorite")
+  let text = settings_text(k.settings.get())
+  debug_assert(!text.contains("private words") && parse_settings(text).favorites == [id], "no transient rows")
+  k.set_query("")
+  k.run_act("favorite")
+  debug_assert(k.favorite_count() == 0, "unfavorite")
+  w.close()
+}
+
+test "panel model filters actions independently and returns to the main query" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  k.set_query("计算器")
+  k.key(ui::key_of_char('k'), ui::mod_ctrl) |> ignore
+  k.set_action_query("复制")
+  debug_assert(k.acts().length() == 1 && k.acts()[0].id == "copy", "only matching action")
+  k.key(ui::key_escape, 0) |> ignore
+  debug_assert(!k.actions_open.get() && k.query.get() == "计算器" && k.acts().length() > 1, "only menu closed")
+  w.close()
+}
+
+test "panel model changes clip type by keyboard without pasting" {
+  let calls = Calls::new(demo_clips())
+  let (k, w) = demo_kite(calls, mac=false)
+  k.enable_clips()
+  k.summon(Page::Clips)
+  k.key(ui::key_of_char('p'), ui::mod_ctrl) |> ignore
+  k.key(ui::key_code_up, 0) |> ignore
+  k.key(ui::key_code_enter, 0) |> ignore
+  debug_assert(k.clip_type.get() == "color" && !k.types_open.get(), "type committed")
+  for line in calls.log {
+    debug_assert(!line.starts_with("put "), "no paste on type selection")
+  }
+  k.set_clip_type("link")
+  debug_assert(cur(k) == "clip:9", "link first")
+  k.dismiss()
+  debug_assert(k.clip_type.get() == "all", "reset on close")
+  w.close()
+}
+
+test "panel model searches saved links only and never sends filter text to a website" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=false)
+  k.shown.set(true)
+  k.save(settings_with_link(k.settings.get(), Link::{ id: "", name: "手册", trigger: "manual", url: "https://example.com/docs/intro" }))
+  k.set_query("quicklinks")
+  debug_assert(cur(k) == "cmd:links", "dedicated command")
+  k.key(ui::key_code_enter, 0) |> ignore
+  debug_assert(k.page.get() == Page::Links && k.rows.get().length() == 5, "only saved links")
+  k.set_query("gh private")
+  debug_assert(k.rows.get().length() == 0, "no invocation rows")
+  k.key(ui::key_code_enter, 0) |> ignore
+  k.set_query("gh")
+  debug_assert(cur(k) == "link:l3", "trigger")
+  k.key(ui::key_code_enter, 0) |> ignore
+  debug_assert(k.page.get() == Page::Search && k.query.get() == "gh " && k.field.text() == "gh ", "ready to type")
+  for line in calls.log { debug_assert(!line.starts_with("open "), "no website opened") }
+  k.open_page(Page::Links)
+  k.set_link_type("search")
+  debug_assert(k.rows.get().length() == 4, "only templates")
+  k.set_query("手册")
+  debug_assert(k.rows.get().length() == 0, "site excluded")
+  k.set_link_type("site")
+  debug_assert(cur(k) == "link:l5", "name")
+  k.set_query("/docs/intro")
+  debug_assert(cur(k) == "link:l5", "URL path")
+  k.key(ui::key_escape, 0) |> ignore
+  debug_assert(k.page.get() == Page::Links && k.query.get() == "", "clears filter")
+  k.key(ui::key_escape, 0) |> ignore
+  debug_assert(k.page.get() == Page::Search && k.link_type.get() == "all", "back")
+  k.open_page(Page::Links)
+  k.set_query("manual")
+  k.key(ui::key_code_enter, 0) |> ignore
+  debug_assert(calls.log.contains("open https://example.com/docs/intro"), "unchanged URL")
+  w.close()
+}
+
+test "panel model keeps delete last when adding and removing a saved link favorite" {
+  for mac in [false, true] {
+    let (k, w) = demo_kite(Calls::new([]), mac=mac)
+    k.open_page(Page::Links)
+    k.set_query("gh")
+    for title in ["添加到收藏", "取消收藏"] {
+      k.toggle_actions()
+      let acts = k.acts()
+      let ids : Array[String] = []
+      for a in acts { ids.push(a.id) }
+      debug_assert(ids == ["default", "edit", "copy", "favorite", "delete"], "safe actions first")
+      let enter = if mac { "↵" } else { "Enter" }
+      debug_assert(acts[0].keys == enter && acts[3].title == title && !acts[3].danger && acts[4].danger, "default key and danger")
+      k.key(ui::key_code_up, 0) |> ignore
+      k.key(ui::key_code_up, 0) |> ignore
+      k.key(ui::key_code_enter, 0) |> ignore
+      debug_assert(cur(k) == "link:l3" && !k.actions_open.get(), "toggle did not delete the link")
+    }
+    debug_assert(k.settings.get().favorites.length() == 0, "both operations completed")
+    k.open_page(Page::Search)
+    k.set_query("gh private words")
+    for a in k.acts() { debug_assert(a.id != "favorite", "no transient favorite") }
+    w.close()
+  }
+}
+
+test "panel model persists only stable favorites and removes deleted links" {
+  let old = parse_settings("{\"version\":1}")
+  debug_assert(old.favorites.length() == 0, "backward compatible")
+  let s = parse_settings("{\"favorites\":[\"cmd:links\",\"link:l3\",\"cmd:links\",\"clip:9\",\"file:/tmp\",\"go:l1\",\"app:missing\"]}")
+  let calls = Calls::new(demo_clips())
+  let (k, w) = demo_kite(calls)
+  k.save(s)
+  debug_assert(k.favorite_count() == 2 && cur(k) == "cmd:links" && k.rows.get()[1].id == "link:l3", "saved order, valid rows only")
+  let mut n = 0
+  for r in k.rows.get() {
+    if r.id == "link:l3" || r.id == "cmd:links" { n += 1 }
+  }
+  debug_assert(n == 2, "each favorite occurs once")
+  k.run_act("favorite")
+  debug_assert(cur(k) == "cmd:links" && k.favorite_count() == 1, "unfavorite keeps selection")
+  k.open_page(Page::Links)
+  k.set_query("gh")
+  k.run_act("delete")
+  debug_assert(cur(k) == "" && parse_settings(settings_text(k.settings.get())).favorites == ["app:missing"], "deleted link is forgotten")
+  k.enable_clips()
+  k.summon(Page::Clips)
+  k.run_act("favorite")
+  debug_assert(k.shown.get() && k.settings.get().favorites == ["app:missing"], "no paste or persistence")
+  w.close()
+}
+
+test "panel model clipboard delete chords edit nonempty search fields before touching history" (world : World) {
+  let mut mismatches = ""
+  for mac in [false, true] {
+    let platform = if mac { "macOS" } else { "Windows" }
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let remove = if mac { ui::key_code_backspace } else { ui::key_code_delete }
+    for mode in ["search", "backspace", "action", "type"] {
+      if mac && mode == "backspace" { continue }
+      let calls = Calls::new(demo_clips(mac=mac))
+      let (k, w) = demo_kite(calls, mac=mac)
+      k.enable_clips()
+      k.open_page(Page::Clips)
+      let t = panel_tester(k)
+      if mode == "action" || mode == "type" {
+        t.key(ui::key_of_char(if mode == "action" { 'k' } else { 'p' }), mods=primary)
+        t.frame(ms=16.0)
+      }
+      let editor = if mode == "action" { k.action_field } else if mode == "type" { k.type_field } else { k.field }
+      t.type_text(if mode == "action" { "删" } else if mode == "type" { "文" } else { "example" })
+      debug_assert(editor.focused() && editor.text() != "", "editing a nonempty field")
+      let code = if mode == "backspace" { ui::key_code_backspace } else { remove }
+      if code == ui::key_code_delete { t.key(ui::key_code_home) }
+      t.key(code, mods=primary)
+      t.frame(ms=16.0)
+      let left = calls.clips.v.length()
+      io_println(world, "\{platform} \{mode} editor=[\{editor.text()}] clips=\{left}")
+      if editor.text() != "" || !editor.focused() || left != 6 || !k.shown.get() {
+        mismatches = mismatches + " " + platform + "/" + mode
+      }
+      w.close()
+      t.dispose()
+    }
+  }
+  debug_assert(mismatches == "", "editing must not delete a clip:" + mismatches)
+}
+
+test "panel model hides unavailable delete shortcuts but allows explicit deletion" {
+  for mac in [false, true] {
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let remove = if mac { ui::key_code_backspace } else { ui::key_code_delete }
+    let calls = Calls::new(demo_clips(mac=mac))
+    let (k, w) = demo_kite(calls, mac=mac)
+    k.enable_clips()
+    k.open_page(Page::Clips)
+    let t = panel_tester(k)
+    t.type_text("example")
+    t.key(ui::key_of_char('k'), mods=primary)
+    t.frame(ms=16.0)
+    let cap = if mac { "⌫" } else { "Del" }
+    debug_assert(t.find(cap).is_none(), "main query hides delete shortcut")
+    t.key(remove, mods=primary)
+    debug_assert(k.actions_open.get() && calls.clips.v.length() == 6, "filtered history protected")
+    t.click(view::Role::Button, label="删除条目")
+    t.frame(ms=16.0)
+    debug_assert(calls.log.contains("delete 9") && calls.clips.v.length() == 5, "explicit click")
+    t.key(ui::key_escape)
+    t.key(ui::key_of_char('k'), mods=primary)
+    t.frame(ms=16.0)
+    debug_assert(t.find(cap).is_some(), "empty fields show delete shortcut")
+    t.type_text("删除")
+    t.frame(ms=16.0)
+    debug_assert(k.acts().length() == 1 && k.acts()[0].keys == "" && t.find(cap).is_none(), "action filter hides delete shortcut")
+    t.key(ui::key_code_enter)
+    debug_assert(calls.log.contains("delete 8") && calls.clips.v.length() == 4, "explicit Enter")
+    t.key(remove, mods=primary)
+    debug_assert(calls.log.contains("delete 7") && calls.clips.v.length() == 3, "empty main field allows one deletion")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "panel model clipboard menu shortcuts cannot fall through to another action" (world : World) {
+  let mut mismatches = ""
+  for mac in [false, true] {
+    let platform = if mac { "macOS" } else { "Windows" }
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let remove = if mac { ui::key_code_backspace } else { ui::key_code_delete }
+    let enter = ui::key_code_enter
+    let shift = ui::mod_shift_key
+    for scenario in [
+      ("copy", "", enter, primary, "put 8 plain=false paste=false"),
+      ("plain", "", enter, shift, "put 8 plain=true paste=true"),
+      ("delete", "", remove, primary, "delete 8"),
+      ("clear-only", "清空", enter, primary, ""),
+      ("hidden-delete", "清空", remove, primary, ""),
+      ("hidden-plain", "清空", enter, shift, ""),
+      ("wrong-mods", "清空", enter, primary | shift, ""),
+      ("image", "", enter, shift, ""),
+      ("filtered-enter", "复制", enter, 0, "put 8 plain=false paste=false"),
+    ] {
+      let (name, filter, code, mods, expected) = scenario
+      let clips = demo_clips(mac=mac)
+      if name == "image" {
+        clips[1] = desktop::Clip::{ id: 8, text: "", source: "", image: true }
+      }
+      let calls = Calls::new(clips)
+      let (k, w) = demo_kite(calls, mac=mac)
+      k.enable_clips()
+      k.open_page(Page::Clips)
+      let t = panel_tester(k)
+      t.key(ui::key_code_down)
+      t.key(ui::key_of_char('k'), mods=primary)
+      t.frame(ms=16.0)
+      if filter != "" { t.type_text(filter) }
+      debug_assert(cur(k) == "clip:8" && k.action_field.focused(), "second clip selected")
+      if filter == "清空" {
+        debug_assert(k.acts().length() == 1 && k.acts()[0].id == "clear", "only destructive action left")
+      }
+      t.hold_mods(mods)
+      t.key(code, mods=mods)
+      t.hold_mods(0)
+      t.frame(ms=16.0)
+      let mut actual = ""
+      for line in calls.log {
+        if line.starts_with("put ") || line.starts_with("delete ") || line == "clear" {
+          actual = actual + line
+        }
+      }
+      io_println(world, "\{platform} \{name} calls=[\{actual}] open=\{k.actions_open.get()}")
+      if actual != expected || k.actions_open.get() != (expected == "") || k.pending.v.is_some() {
+        mismatches = mismatches + " " + platform + "/" + name + "[" + actual + "]"
+      }
+      w.close()
+      t.dispose()
+    }
+  }
+  debug_assert(mismatches == "", "unexpected clipboard dispatch:" + mismatches)
+}
+
+test "panel model ignores modified confirmation in the type picker and keeps menu editing local" {
+  for mac in [false, true] {
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let remove = if mac { ui::key_code_backspace } else { ui::key_code_delete }
+    let calls = Calls::new(demo_clips(mac=mac))
+    let (k, w) = demo_kite(calls, mac=mac)
+    k.enable_clips()
+    k.open_page(Page::Clips)
+    let t = panel_tester(k)
+    t.key(ui::key_of_char('p'), mods=primary)
+    t.frame(ms=16.0)
+    t.key(ui::key_code_down)
+    for mods in [primary, ui::mod_shift_key, primary | ui::mod_shift_key] {
+      t.key(ui::key_code_enter, mods=mods)
+      debug_assert(k.types_open.get() && k.clip_type.get() == "all", "modified Enter cannot select a type")
+    }
+    t.key(remove, mods=primary)
+    t.key(ui::key_escape)
+    t.key(ui::key_of_char('k'), mods=primary)
+    t.frame(ms=16.0)
+    t.type_text("复制x")
+    t.key(ui::key_code_backspace)
+    debug_assert(k.action_query.get() == "复制" && k.query.get() == "", "Backspace edits only the action filter")
+    t.key(ui::key_escape)
+    t.key(ui::key_code_enter, mods=primary | ui::mod_shift_key)
+    t.key(if mac { ui::key_code_delete } else { ui::key_code_backspace }, mods=primary)
+    t.frame(ms=16.0)
+    debug_assert(k.shown.get() && k.field.focused() && cur(k) == "clip:9", "unmatched shortcuts keep focus and selection")
+    for line in calls.log {
+      debug_assert(!line.starts_with("put ") && !line.starts_with("delete ") && line != "clear", "no clipboard changes")
+    }
+    w.close()
+    t.dispose()
+  }
+}
+
+test "panel model protects IME and focus when switching menus on both platforms" {
+  for mac in [false, true] {
+    let calls = Calls::new(demo_clips(mac=mac))
+    let (k, w) = demo_kite(calls, mac=mac)
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let t = panel_tester(k)
+    k.summon(Page::Clips)
+    t.frame(ms=16.0)
+    t.key(ui::key_code_enter)
+    debug_assert(!k.watching.get(), "requires consent")
+    t.tab()
+    t.frame(ms=16.0)
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(k.watching.get() && k.field.focused(), "first Tab then Enter")
+    t.type_text("会议")
+    t.key(ui::key_of_char('k'), mods=primary)
+    t.frame(ms=16.0)
+    debug_assert(k.action_field.focused(), "action editor")
+    t.compose("fu")
+    t.key(ui::key_code_down)
+    debug_assert(k.action_field.composing() && k.action_sel.get() == 0, "candidate navigation stays in the IME")
+    t.key(ui::key_escape)
+    debug_assert(k.actions_open.get() && k.action_field.focused(), "composition Escape keeps actions open")
+    t.compose("复制")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(k.actions_open.get() && !k.action_field.composing() && k.action_query.get() == "复制", "Enter commits the candidate only")
+    debug_assert(k.acts().length() == 1 && k.query.get() == "会议", "main text untouched")
+    t.key(ui::key_of_char('p'), mods=primary)
+    t.frame(ms=16.0)
+    debug_assert(k.type_field.focused() && !k.actions_open.get() && k.action_field.text() == "", "new editor only")
+    t.compose("wen")
+    t.key(ui::key_code_down)
+    debug_assert(k.type_field.composing() && k.type_sel.get() == 0, "candidate navigation leaves the type alone")
+    t.key(ui::key_escape)
+    debug_assert(k.types_open.get() && k.type_field.focused(), "composition Escape keeps types open")
+    t.compose("文本")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(k.types_open.get() && !k.type_field.composing() && k.type_query.get() == "文本" && k.clip_type.get() == "all", "commit without selecting")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(k.clip_type.get() == "text" && cur(k) == "clip:8" && k.field.focused(), "confirmed and refocused")
+    t.key(ui::key_of_char('p'), mods=primary)
+    t.frame(ms=16.0)
+    t.type_text("无此项")
+    t.key(ui::key_code_enter)
+    debug_assert(k.types_open.get(), "empty filter cannot paste")
+    k.summon(Page::Search)
+    t.frame(ms=16.0)
+    debug_assert(!k.types_open.get() && k.type_field.text() == "" && k.clip_type.get() == "all", "no filter on recall")
+    t.type_text("计算器")
+    t.key(ui::key_of_char('k'), mods=primary)
+    t.frame(ms=16.0)
+    t.compose("收藏")
+    t.key(ui::key_code_enter)
+    debug_assert(k.actions_open.get() && k.settings.get().favorites.length() == 0, "commit without favoriting")
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+    debug_assert(!k.actions_open.get() && k.query.get() == "计算器" && k.field.focused(), "Escape after commit closes actions")
+    t.key(ui::key_of_char('k'), mods=primary)
+    t.frame(ms=16.0)
+    t.compose("收藏")
+    t.key(ui::key_code_enter)
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(k.settings.get().favorites == [cur(k)] && k.field.focused(), "runs only the matching action")
+    for line in calls.log { debug_assert(!line.starts_with("put "), "no unintended paste") }
+    w.close()
+    t.dispose()
+  }
+}

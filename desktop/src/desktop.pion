@@ -1,0 +1,132 @@
+pub struct App {
+  pub title : String
+  pub path : String
+}
+
+pub struct Clip {
+  pub id : Int
+  pub text : String
+  pub source : String
+  pub image : Bool
+}
+
+// Immutable native snapshots own their UTF-8 fields. Copy into Pion before
+// releasing them, even if the monitor evicts the entry during this call.
+extern "C" fn native_apps() -> Ptr = "kb_apps"
+extern "C" fn native_clips() -> Ptr = "kb_clips"
+extern "C" fn count(rows : Ptr) -> Int = "kb_count"
+extern "C" fn first(rows : Ptr, i : Int) -> Ptr = "kb_first"
+extern "C" fn second(rows : Ptr, i : Int) -> Ptr = "kb_second"
+extern "C" fn clip_id(rows : Ptr, i : Int) -> Int = "kb_id"
+extern "C" fn has_image(rows : Ptr, i : Int) -> Int = "kb_image"
+extern "C" fn release(rows : Ptr) -> Unit = "kb_release"
+extern "C" fn native_launch(data : Ptr, n : Int) -> Int = "kb_launch"
+extern "C" fn native_icon(data : Ptr, n : Int) -> Ptr = "kb_icon"
+extern "C" fn native_load() -> Ptr = "kb_load"
+extern "C" fn native_save(data : Ptr, n : Int) -> Int = "kb_save"
+extern "C" fn native_preview(id : Int) -> Ptr = "kb_preview"
+extern "C" fn size(p : Ptr) -> Int = "kb_size"
+extern "C" fn data(p : Ptr) -> Ptr = "kb_data"
+extern "C" fn free_blob(p : Ptr) -> Unit = "kb_free"
+extern "C" fn native_capture() -> Unit = "kb_capture"
+extern "C" fn native_monitor(enabled : Int) -> Int = "kb_monitor"
+extern "C" fn native_delete(id : Int) -> Unit = "kb_delete"
+extern "C" fn native_clear() -> Unit = "kb_clear"
+extern "C" fn native_retry_paste() -> Int = "kb_retry_paste"
+extern "C" fn native_copy(data : Ptr, n : Int) -> Int = "kb_copy_text"
+extern "C" fn native_put(id : Int, plain : Int, paste : Int) -> Int = "kb_put"
+
+fn take(p : Ptr) -> Bytes {
+  let n = size(p)
+  let out = if n > 0 { bytes_from_ptr(data(p), n) } else { "".to_bytes() }
+  free_blob(p)
+  out
+}
+
+/// Worker only. A path is an opaque identifier from the current catalogue.
+pub fn applications() -> Array[App] {
+  let rows = native_apps()
+  let result : Array[App] = []
+  for i in 0..<count(rows) {
+    result.push(App::{ title: cstr_to_str(first(rows, i)), path: cstr_to_str(second(rows, i)) })
+  }
+  release(rows)
+  result
+}
+
+pub fn launch(path : String) -> Bool {
+  let b = path.to_bytes()
+  native_launch(bytes_data_ptr(b), b.length()) != 0
+}
+
+pub fn icon(path : String) -> Bytes {
+  let b = path.to_bytes()
+  take(native_icon(bytes_data_ptr(b), b.length()))
+}
+
+pub fn load_settings() -> String {
+  take(native_load()).to_string()
+}
+
+pub fn save_settings(text : String) -> Bool {
+  let b = text.to_bytes()
+  native_save(bytes_data_ptr(b), b.length()) != 0
+}
+
+/// Main thread. Call immediately before bringing the panel forward.
+pub fn capture_target() -> Unit {
+  native_capture()
+}
+
+fn flag(on : Bool) -> Int {
+  if on { 1 } else { 0 }
+}
+
+/// Enabling starts at the current sequence. Pausing retains existing entries.
+pub fn monitor(enabled : Bool) -> Bool {
+  native_monitor(flag(enabled)) != 0
+}
+
+pub fn clips() -> Array[Clip] {
+  let rows = native_clips()
+  let result : Array[Clip] = []
+  for i in 0..<count(rows) {
+    result.push(Clip::{
+      id: clip_id(rows, i),
+      text: cstr_to_str(first(rows, i)),
+      source: cstr_to_str(second(rows, i)),
+      image: has_image(rows, i) != 0,
+    })
+  }
+  release(rows)
+  result
+}
+
+pub fn preview(id : Int) -> Bytes {
+  take(native_preview(id))
+}
+
+pub fn delete_clip(id : Int) -> Unit {
+  native_delete(id)
+}
+
+pub fn clear_clips() -> Unit {
+  native_clear()
+}
+
+/// After hiding the panel. 0 = failed, 1 = copied, 2 = paste initiated,
+/// 3 = copied and waiting for the original destination to regain focus.
+pub fn put_clip(id : Int, plain : Bool, paste : Bool) -> Int {
+  native_put(id, flag(plain), flag(paste))
+}
+
+/// Main thread. Retry only after result 3. Never writes the clipboard.
+pub fn retry_paste() -> Int {
+  native_retry_paste()
+}
+
+/// Copy app-generated text without recording it as another app’s clip.
+pub fn copy_text(text : String) -> Bool {
+  let b = text.to_bytes()
+  native_copy(bytes_data_ptr(b), b.length()) != 0
+}

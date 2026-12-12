@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Kitebar · Command</title>
+  <defs>
+    <linearGradient id="base" x1="0.23" y1="0.04" x2="0.58" y2="0.97"><stop offset="0" stop-color="#232328"/><stop offset="1" stop-color="#0E0E10"/></linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#59595C"/><stop offset="1" stop-color="#2A2A2E"/></linearGradient>
+  </defs>
+  <path d="M512 100 C680 100 764 100 829 150 C860 174 885 204 901 250 C924 316 924 391 924 512 C924 680 924 764 874 829 C850 860 820 885 774 901 C708 924 633 924 512 924 C344 924 260 924 195 874 C164 850 139 820 123 774 C100 708 100 633 100 512 C100 344 100 260 150 195 C174 164 204 139 250 123 C316 100 391 100 512 100 Z" fill="url(#base)" stroke="url(#edge)" stroke-width="4"/>
+  <path d="M258 324C258 290 278 270 312 270H396Q436 270 436 310V360Q436 378 448 366L520 292Q542 270 571 270H779C801 270 809 288 794 303L627 484C611 500 611 524 627 540L794 721C809 736 801 754 779 754H571Q542 754 520 732L448 658Q436 646 436 664V714Q436 754 396 754H312C278 754 258 734 258 700Z M458 512L407 468C379 444 415 399 445 424L523 488C539 501 539 523 523 536L445 600C415 625 379 580 407 556Z" fill="#FFFFFF" fill-rule="evenodd"/>
+</svg>

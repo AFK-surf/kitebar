@@ -1,0 +1,52 @@
+// One non-interactive panel. Its view owns the fade and dismissal, so even
+// repeated copies of the same type restart the lifetime without a worker job.
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+pub let toast_w : Double = 248.0
+pub let toast_h : Double = 48.0
+let toast_spec : String = "{\"panel\":true,\"noActivate\":true,\"ignoresMouseEvents\":true,\"borderless\":true,\"clear\":true,\"level\":\"floating\",\"visible\":false,\"w\":248,\"h\":48,\"title\":\"Kitebar\",\"what\":\"kitebar-toast\"}"
+let toast_wid : signals::Ref[Int] = signals::ref_new(0)
+let toast_state : signals::Signal[(Int, String)] = signals::signal((0, ""))
+
+fn show_toast(text : String) -> Unit {
+  if toast_wid.v <= 0 {
+    toast_wid.v = ui::window_open_here(toast_spec)
+  }
+  let wid = toast_wid.v
+  if wid <= 0 { return }
+  toast_state.set((toast_state.get().0 + 1, text))
+  ui::window_move_to_cursor_screen(wid) |> ignore
+  let (x, y, w, h) = ui::screen_work_area(wid)
+  if w > 0.0 && h > 0.0 {
+    hostapi::window_set_frame(wid, x + (w - toast_w) / 2.0, y + h * 0.8 - toast_h, toast_w, toast_h)
+  }
+  hostapi::window_set_visible(wid, true)
+}
+
+fn toast_view(root : view::View, state : signals::Signal[(Int, String)], hide : () -> Unit) -> Unit {
+  root.pick(fn() { state.get() }, fn(box : view::View, current : (Int, String)) {
+    if current.1 == "" { return }
+    let opacity = signals::signal(1.0)
+    box.fill().row(true).gap(10.0).align_items(view::Along::Middle).lies_along(view::Lies::Middle)
+      .radius(12.0).clips(true).ground(fn() { pal().ground }).edge(fn() { (1.0, pal().edge) })
+      .alpha(fn() { opacity.get() })
+    brand_mark(box, 18.0)
+    box.box(fn(w : view::View) {
+      w.words(current.1, look=look(14.0, weight=500)).ink(fn() { pal().ink })
+    })
+    ui::after(box, 1440.0, fn() {
+      box.steps(60, 10, fn(i : Int, _at : Double) {
+        opacity.set((9 - i).to_double() / 10.0)
+        if i == 9 && state.get().0 == current.0 { hide() }
+      }) |> ignore
+    }) |> ignore
+  }, at_once=true)
+}
+
+pub fn demo_toast(root : view::View, mac : Bool, stopped~ : Bool = false) -> Unit {
+  let message = if stopped { paste_stopped } else { paste_hint(mac) }
+  toast_view(root, signals::signal((1, message)), fn() {})
+}

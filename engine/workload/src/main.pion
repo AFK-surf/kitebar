@@ -1,0 +1,54 @@
+import "engine"
+
+// A deterministic catalog: 4090 numbered apps (1023 Chinese) followed by six
+// targets. No host enumeration, disk data, UI, or process launch in this run.
+fn catalog() -> Array[engine::Item] {
+  let stems = ["云端笔记", "Audio Studio", "Invoice Editor", "Network Monitor",
+    "效率工具", "Mail Reader", "Photo Viewer", "Calendar"]
+  let all : Array[engine::Item] = []
+  for i in 0..<4090 {
+    let title = stems[i % stems.length()] + " " + i.to_string()
+    all.push(engine::item(i.to_string(), title, "/Apps/" + title, "app", [], 0, 0))
+  }
+  for name in ["Visual Studio Code", "微信", "企业微信", "网易云音乐", "Terminal", "Browser"] {
+    let keys : Array[String] = if name == "Browser" { ["web"] } else { [] }
+    all.push(engine::item(name, name, "/Apps/" + name, "app", keys, 0, 0))
+  }
+  all
+}
+
+pub fn main(world : World) -> Int {
+  let start = clock_monotonic_us()
+  let xs = catalog()
+  let build = clock_monotonic_us() - start
+  io_println(world, "items=\{xs.length()} build_us=\{build} limit=60 warmup=3 samples=101")
+  let queries = ["terminal", "ter", "vsc", "web", "微信", "wx", "weixin", "qywx", "企y微信",
+    "wangyiyy", "m", "zzzzzz"]
+  let expected = ["Terminal", "Terminal", "Visual Studio Code", "Browser", "微信", "微信",
+    "微信", "企业微信", "企业微信", "网易云音乐", "Mail Reader 5", ""]
+  let mut misses = 0
+  for i, query in queries {
+    let samples : Array[Int] = []
+    let mut first = ""
+    for j in 0..<104 {
+      let begin = clock_monotonic_us()
+      let hits = engine::search(xs, query, 60)
+      let elapsed = clock_monotonic_us() - begin
+      let actual = if hits.length() == 0 { "" } else { xs[hits[0]].title }
+      if j > 0 && actual != first {
+        panic("unstable result")
+      }
+      first = actual
+      if j >= 3 {
+        samples.push(elapsed.to_int())
+      }
+    }
+    samples.sort()
+    let ok = first == expected[i]
+    if !ok {
+      misses = misses + 1
+    }
+    io_println(world, "q=\{query} median_us=\{samples[50]} p95_us=\{samples[95]} first=[\{first}] expected=[\{expected[i]}] ok=\{ok}")
+  }
+  misses
+}

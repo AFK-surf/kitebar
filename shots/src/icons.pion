@@ -1,0 +1,40 @@
+import "kitebar"
+import "pixels"
+import "ui"
+import "view"
+
+// Optional, local fixtures for the Windows favorites catalogue only. Load
+// before mounting the tree so no render callback ever reads a file.
+fn demo_panel(world : World, k : kitebar::Kite, page : String, compare~ : Bool = false) -> Option[(view::View) -> Unit] {
+  let icons : Array[(String, Bytes)] = []
+  let dir = ui::env("KITEBAR_DEMO_ICONS")
+  if dir != "" && (page == "15-favorites" || page == "16-vsc") {
+    for app in k.apps.get() {
+      let (name, path) = app
+      let file = match name {
+        "Slack" => "slack"
+        "Cursor" => "cursor"
+        "Spotify" => "spotify"
+        "Claude" => "claude"
+        "Comet" => "comet"
+        "Visual Studio Code" => "vscode"
+        "OneDrive" => "onedrive"
+        _ => return None
+      }
+      let src = dir + "/" + file + ".png"
+      match fs_read_bytes(world, src) {
+        Ok(png) if pixels::decode_png(png).is_some() => icons.push(("app:" + path, png))
+        _ => {
+          io_println(world, "Missing or invalid demo icon: \{src}")
+          return None
+        }
+      }
+    }
+  }
+  // film resets the image cache at startup. Register the bytes inside the
+  // fresh Tester, before panel() can request any images from its worker.
+  Some(fn(root : view::View) {
+    for icon in icons { ui::add_image(icon.0, icon.1) }
+    if compare { staged(root, k) } else { kitebar::panel(root, k) }
+  })
+}

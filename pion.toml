@@ -1,0 +1,42 @@
+[package]
+name = "kitebar"
+version = "0.1.0"
+
+[workspace]
+members = ["engine", "desktop"]
+
+[dependencies]
+engine = { path = "./engine" }
+desktop = { path = "./desktop" }
+codec = { path = "../invar/packages/codec" }
+collections = { path = "../invar/packages/collections" }
+host = { path = "../invar/packages/host" }
+hostapi = { path = "../invar/packages/hostapi" }
+paint = { path = "../invar/packages/paint" }
+signals = { path = "../invar/packages/signals" }
+text = { path = "../invar/packages/text" }
+ui = { path = "../invar/packages/ui" }
+ui_svg = { path = "../invar/packages/ui_svg" }
+utf16 = { path = "../invar/packages/utf16" }
+view = { path = "../invar/packages/view" }
+
+[dev-dependencies]
+svg = { path = "../invar/packages/svg" }
+
+[link.macos]
+frameworks = [
+  "Foundation",
+  "Cocoa",
+  "Metal",
+  "QuartzCore",
+  "CoreText",
+  "CoreGraphics",
+  "ImageIO",
+  "AVFoundation",
+  "CoreMedia",
+  "CoreVideo",
+  "WebKit",
+]
+
+[link.windows]
+rc_sources = ["packaging/windows/Kitebar.rc"]

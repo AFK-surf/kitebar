@@ -1,0 +1,60 @@
+import "kitebar"
+
+test "shot scenes use the Windows catalogue and production search" {
+  let home = kitebar::demo_state("15-favorites", windows=true)
+  let rows = home.rows.get()
+  debug_assert(home.favorite_count() == 5 && rows.length() >= 8, "five favorites and three suggestions")
+  for i, name in ["Slack", "Cursor", "Spotify", "Claude", "Comet", "Visual Studio Code", "OneDrive"] {
+    debug_assert(rows[i].title == name && rows[i].kind == "app", "unexpected application at row \{i}")
+  }
+  debug_assert(rows[7].id == "cmd:links", "the search suggestion is a working command")
+  let search = kitebar::demo_state("16-vsc", windows=true)
+  debug_assert(search.field.text() == "vsc" && search.favorite_count() == 0, "search hides favorites")
+  debug_assert(search.rows.get().length() > 0, "vsc returns a result")
+  debug_assert(search.rows.get()[0].id == rows[5].id, "vsc matches Visual Studio Code")
+  let usual = kitebar::demo_state("01-suggestions", windows=true)
+  debug_assert(usual.favorite_count() == 0 && usual.apps.get() == kitebar::demo_apps(mac=false), "original data unchanged")
+}
+
+test "shot scenes select real clips, type picker and filtered actions" {
+  let text = kitebar::demo_state("05-clips", windows=true)
+  debug_assert(text.rows.get()[text.selected.get()].id == "clip:8", "second most recent entry")
+  let types = kitebar::demo_state("18-clip-types", windows=true)
+  debug_assert(types.types_open.get() && !types.actions_open.get(), "picker is open")
+  let menu = kitebar::demo_state("19-action-filter", windows=true)
+  debug_assert(menu.actions_open.get() && menu.action_field.text() == "纯文本", "visible action query")
+  debug_assert(menu.acts().length() == 1 && menu.acts()[0].id == "plain", "filtered action")
+}
+
+test "shot scenes keep Windows key settings, actions and link views distinct" {
+  let settings = kitebar::demo_state("10-windows-simulated-keys", windows=true)
+  debug_assert(settings.page.get() == kitebar::Page::Settings && !settings.sys.mac, "Windows settings")
+  debug_assert(settings.settings.get().launcher_key == kitebar::default_launcher_key, "default Windows shortcut")
+  let actions = kitebar::demo_state("11-windows-simulated-actions", windows=true)
+  debug_assert(actions.actions_open.get() && actions.acts().length() > 1, "unfiltered actions")
+  debug_assert(actions.rows.get()[actions.selected.get()].id == "clip:8", "same text as the preview")
+  let links = kitebar::demo_state("20-links", windows=true)
+  debug_assert(links.page.get() == kitebar::Page::Links && links.rows.get().length() > 0, "saved links")
+  let form = kitebar::demo_state("06-new-link", windows=true)
+  debug_assert(form.page.get() == kitebar::Page::LinkForm && form.trigger_f.text() == "jj", "quick link form")
+}
+
+test "shot scenes keep the same seventh color selected under Ctrl K" {
+  let usual = kitebar::demo_state("05-clips", windows=true).rows.get()
+  debug_assert(usual.length() == 6 && usual[5].title == "#2F55E8", "film data unchanged")
+  let preview = kitebar::demo_state("17-clip-color", windows=true)
+  let menu = kitebar::demo_state("21-color-actions", windows=true)
+  let rows = preview.rows.get()
+  debug_assert(rows.length() == 8 && menu.rows.get() == rows, "same eight clips in both color scenes")
+  for i in 0..<5 {
+    debug_assert(rows[i] == usual[i], "original non-color clip \{i}")
+  }
+  debug_assert(preview.selected.get() == 6 && menu.selected.get() == 6, "orange in row seven")
+  debug_assert(!preview.actions_open.get() && menu.actions_open.get() && menu.acts() == preview.acts(), "full action menu")
+  for i, hex in ["#d3c1ec", "#f89038", "#a83830"] {
+    preview.select(5 + i)
+    let row = rows[5 + i]
+    debug_assert(row.id == "clip:\{4 - i}" && row.title == hex && row.subtitle == "Comet", "distinct color clip")
+    debug_assert(preview.current() == Some(row) && row.tag == "颜色", "each swatch is selectable")
+  }
+}

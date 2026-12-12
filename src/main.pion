@@ -1,0 +1,245 @@
+// The render thread owns the panel. Native work and timers each have a
+// worker so a slow app scan cannot use up a paste retry's deadline.
+
+import "codec"
+import "desktop"
+import "host"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+pub fn main(world : World) -> Int {
+  host::install()
+  scope(world, fn(s : Scope) -> Unit {
+    let worker = start_worker(world, s)
+    let timer = start_worker(world, s)
+    run_app(worker, timer)
+    timer.close()
+    worker.close()
+  })
+  0
+}
+
+/// The panel's window as the host opens it: a borderless floating panel that takes the keys without bringing Kitebar
+/// in front, so the app the person was in stays the one a paste goes to.
+fn panel_spec(acrylic : Bool) -> String {
+  let clear = !acrylic
+  "{\"panel\":true,\"noActivate\":true,\"borderless\":true,\"clear\":\{clear},\"level\":\"floating\",\"visible\":false,\"w\":750,\"h\":475,\"title\":\"Kitebar\",\"what\":\"kitebar-panel\"}"
+}
+
+fn panel_acrylic_supported() -> Bool {
+  hostapi::platform() == 3 && hostapi::window_backdrop_supported()
+}
+
+// A clipboard check in the first window can build the panel's tree before
+// the host switches windows. Run once on that tree's own first frame.
+// The tree cancels its callback if the panel closes before then.
+fn panel_material(root : view::View, wid : Int, what : String) -> () -> Bool {
+  if wid <= 0 || what != panel_spec(true) { return fn() { false } }
+  let applied = signals::signal(false)
+  ui::after(root, 0.0, fn() {
+    if ui::current_window_id() == wid && hostapi::window_current() == wid && panel_acrylic_supported() {
+      applied.set(hostapi::set_window_backdrop(hostapi::WindowBackdrop::Acrylic))
+    }
+  }) |> ignore
+  fn() { applied.get() }
+}
+
+let panel_wid : signals::Ref[Int] = signals::ref_new(0)
+
+pub fn app_theme() -> ui::Theme {
+  let base = if ui::system_dark_now() { ui::Theme::dark() } else { ui::Theme::light() }
+  ui::Theme::{ ..base, bg: 0L }
+}
+
+fn tray_menu(mac : Bool) -> String {
+  let items = "[{\"title\":\"打开 Kitebar\",\"action\":\"open\"},{\"title\":\"剪贴板历史\",\"action\":\"clips\"},{\"title\":\"设置…\",\"action\":\"settings\"},{\"separator\":true},{\"title\":\"退出 Kitebar\",\"role\":\"quit\"}]"
+  if mac {
+    "[{\"role\":\"tray\",\"macos\":true,\"symbol\":\"k.square.fill\",\"title\":\"\",\"tooltip\":\"Kitebar\",\"items\":\{items}}]"
+  } else {
+    "[{\"role\":\"tray\",\"left\":\"event\",\"title\":\"Kitebar\",\"tooltip\":\"Kitebar\",\"items\":\{items}}]"
+  }
+}
+
+fn native_sys() -> Sys {
+  let mac = hostapi::platform() == 0
+  Sys::{
+    capture_target: fn() { desktop::capture_target() },
+    monitor: fn(on) { desktop::monitor(on) },
+    clips: fn() { desktop::clips() },
+    preview: fn(id) { desktop::preview(id) },
+    delete_clip: fn(id) { desktop::delete_clip(id) },
+    clear_clips: fn() { desktop::clear_clips() },
+    put_clip: fn(id, plain, paste) { desktop::put_clip(id, plain, paste) },
+    show_panel: fn() { show_panel() },
+    hide_panel: fn() {
+      if panel_wid.v > 0 {
+        hostapi::window_set_visible(panel_wid.v, false)
+      }
+    },
+    open_url: fn(url) { hostapi::open_url(url) },
+    reveal: fn(path) { hostapi::reveal_file(path) },
+    copy_text: fn(text) { desktop::copy_text(text) },
+    retry_paste: fn() { desktop::retry_paste() },
+    hotkey_set: fn(id, accel) { hostapi::hotkey_set(id, accel) },
+    hotkey_clear: fn(id) { hostapi::hotkey_clear(id) },
+    notify: fn(text) { show_toast(text) },
+    quit: fn() { hostapi::exit(0) },
+    log: fn(text) { hostapi::log(text) },
+    home: if mac { ui::env("HOME") } else { ui::env("USERPROFILE") },
+    mac,
+  }
+}
+
+// Keep the top edge reachable even when the work area is shorter than the panel.
+fn panel_top(y : Double, height : Double) -> Double {
+  if height <= panel_h { return y }
+  let space = height - panel_h
+  y + (if height * 0.2 < space { height * 0.2 } else { space })
+}
+
+/// The panel put on the screen the pointer is on, a fifth of the way down, and given the keys: whether it took them
+/// (Windows may refuse the foreground: then brought in front as an app's window is, once).
+fn show_panel() -> Bool {
+  if panel_wid.v <= 0 {
+    panel_wid.v = ui::window_open_here(panel_spec(panel_acrylic_supported()))
+  }
+  let wid = panel_wid.v
+  if wid <= 0 {
+    hostapi::log("kitebar: the panel window could not be opened")
+    return false
+  }
+  ui::window_move_to_cursor_screen(wid) |> ignore
+  let (x, y, w, h) = ui::screen_work_area(wid)
+  if w > 0.0 && h > 0.0 {
+    hostapi::window_set_frame(wid, x + (w - panel_w) / 2.0, panel_top(y, h), panel_w, panel_h)
+  }
+  hostapi::window_set_visible(wid, true)
+  ui::window_focus_no_activate(wid) || ui::window_front_here(wid)
+}
+
+fn hotkey_id(json : String) -> String {
+  match codec::parse_json(json) {
+    Ok(codec::Json::Object(o)) =>
+      match o.get("id") {
+        Some(codec::Json::String(s)) => s
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+fn tray_opens(json : String) -> Bool {
+  match hostapi::system_tray_activate(json) {
+    Some(event) => event.kind == "primary" || event.kind == "keyboard"
+    None => false
+  }
+}
+
+fn install_window_tree(k : Kite) -> Unit {
+  ui::set_window_tree(fn(wid : Int, what : String) {
+    fn(root : view::View) {
+      ui::set_tree_theme(app_theme)
+      if what.contains("kitebar-panel") {
+        panel(root, k, acrylic=panel_material(root, wid, what))
+      } else if what.contains("kitebar-toast") {
+        toast_view(root, toast_state, fn() {
+          if toast_wid.v == wid { hostapi::window_set_visible(wid, false) }
+        })
+      }
+    }
+  })
+}
+
+fn run_app(worker : ui::Worker[Cmd, Ev], timer : ui::Worker[Cmd, Ev]) -> Unit {
+  let k = bind_workers(native_sys(), worker, timer)
+  ui::on_message("mbui.hotkey", fn(json : String, _b : Option[Bytes]) {
+    match hotkey_id(json) {
+      "launcher" => k.summon(Page::Search)
+      "clip" => k.summon(Page::Clips)
+      _ => ()
+    }
+  })
+  ui::on_message(hostapi::system_channel, fn(json : String, _b : Option[Bytes]) {
+    match hostapi::system_window_blur(json) {
+      Some(wid) if wid == panel_wid.v && wid > 0 => k.dismiss()
+      _ => ()
+    }
+    if !k.sys.mac && tray_opens(json) {
+      k.summon(Page::Search, toggle=false)
+    }
+    for said in hostapi::system_said(json) {
+      match said {
+        hostapi::SystemSaid::Menu(action) =>
+          match action {
+            "open" => k.summon(Page::Search, toggle=false)
+            "clips" => k.summon(Page::Clips, toggle=false)
+            "settings" => k.summon(Page::Settings, toggle=false)
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+  })
+  install_window_tree(k)
+  ui::when_window_closed(fn(wid : Int) {
+    if wid == toast_wid.v { toast_wid.v = 0 }
+    if wid == panel_wid.v {
+      panel_wid.v = 0
+      k.dismiss()
+    }
+  })
+  hostapi::set_dock_visible(false)
+  hostapi::menu_setup(tray_menu(k.sys.mac))
+  worker.send(Cmd::LoadSettings) |> ignore
+  worker.send(Cmd::LoadApps) |> ignore
+  // Launch once after the first host window exists. show_panel also creates
+  // the panel again on demand after the OS closes it.
+  let started = signals::ref_new(false)
+  ui::on_before_frame(fn() {
+    if !started.v {
+      start_panel(k)
+      started.v = true
+    }
+  }) |> ignore
+  if k.sys.mac {
+    // A held first window suppresses the offscreen frame needed to open
+    // the panel. Hide it instead and schedule a wake on the main queue.
+    hostapi::window_hide()
+    ui::wake_now()
+  } else {
+    hostapi::window_hold()
+  }
+  hostapi::window_setup(200.0, 120.0, 200.0, 120.0, inset=true)
+  ui::run("Kitebar", fn(root : view::View) { first_window(root, k, started) }, theme=app_theme)
+}
+
+// Win32 shows the held window cloaked to give it a first frame. Hide it
+// *inside* that frame, after the host cached its size for worker wakes but
+// before capturing the external foreground window for the panel.
+fn start_panel(k : Kite) -> Unit {
+  if !k.sys.mac {
+    hostapi::window_hide()
+  }
+  let smoke = ui::env("KITEBAR_SMOKE") == "1"
+  if smoke {
+    (k.sys.log)("kitebar smoke: first frame host=\{hostapi::window_state_id(0)}")
+  }
+  k.summon(Page::Search, toggle=false)
+  if smoke && panel_wid.v > 0 { k.smoke_start() }
+}
+
+/// The first window stays out of sight: the app is its tray icon and its panel. Brought back by the system all the same (a
+/// second launch handed to this one on Windows, the app opened again from the Finder on the Mac), it is put away again
+/// and the panel shown in its place.
+fn first_window(root : view::View, k : Kite, started : signals::Ref[Bool]) -> Unit {
+  root.ground(0L) |> ignore
+  root.reacts(fn() { ui::this_window_focused() }, fn(focused : Bool) {
+    // Ignore launch focus and stale notifications queued before SW_HIDE.
+    if focused && started.v && (k.sys.mac || (hostapi::window_state_id(0) & 2) != 0) {
+      hostapi::window_hide()
+      k.summon(Page::Search, toggle=false)
+    }
+  }, at_start=false)
+}

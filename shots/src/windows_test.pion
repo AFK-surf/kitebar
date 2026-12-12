@@ -1,0 +1,36 @@
+import "host"
+import "ui"
+
+test "Enter readback rejects blank and low keycaps in both themes" (world : World) {
+  // Use an inset region and a padded stride, as in the full panel.
+  for bg in [40, 230] {
+    let rgba = FixedArray::make(60 * 60 * 4, bg.to_byte())
+    let check = fn(label : String) -> Bool { enter_ink(world, label, rgba, 60, 6, 8) }
+    debug_assert(!check("blank"), "an empty keycap has no contrasting pixels")
+    // The same 24x16 bent stroke, centered and then shifted down by 4px.
+    for shift in [0, 4] {
+      for y in 0..<42 {
+        for x in 0..<42 {
+          let row = y - shift
+          let ink = x >= 9 && x <= 32 && row >= 13 && row <= 28 && (row == 28 || x == 32)
+          let i = ((8 + y) * 60 + 6 + x) * 4
+          for c in 0..<3 {
+            rgba[i + c] = (if ink { 255 - bg } else { bg }).to_byte()
+          }
+        }
+      }
+      debug_assert(check("shift \{shift}") == (shift == 0), "check the glyph position as well as its size")
+    }
+  }
+}
+
+test "render Windows panel pictures when requested" (world : World) {
+  if host::native_host().platform() == 3 && env_get(world, "KITEBAR_SHOTS").is_some() {
+    host::install()
+    let dir = ui::env("KITEBAR_SHOTS")
+    if dir != "" {
+      let status = windows_pictures(world, dir)
+      debug_assert(status == 0, "Windows panel rendering failed")
+    }
+  }
+}

@@ -1,0 +1,270 @@
+// Kitebar's settings: what is kept between runs (hotkeys, web quick links, use history, the clipboard switch), as the
+// UTF-8 JSON text `desktop::load_settings` / `save_settings` keep. Never any clipboard content.
+
+import "codec"
+import "collections"
+
+/// A web quick link: its name, the word typed before the search (`trigger`), and its URL template (`{query}` where the
+/// words typed after the trigger go).
+#derive(Eq)
+pub struct Link {
+  id : String
+  name : String
+  trigger : String
+  url : String
+}
+
+/// How often and how lately an item was used (`last`: the app's own counter, larger is later).
+#derive(Eq)
+pub struct Use {
+  id : String
+  count : Int
+  last : Int
+}
+
+#derive(Eq)
+pub struct Settings {
+  launcher_key : String
+  clip_key : String
+  links : Array[Link]
+  favorites : Array[String]
+  uses : Array[Use]
+  clip_on : Bool
+  seq : Int
+  next_link : Int
+}
+
+pub let default_launcher_key : String = "Ctrl+Alt+Space"
+
+pub let default_clip_key : String = "Ctrl+Alt+V"
+
+/// Kept uses at most (the least recent go first).
+let uses_cap : Int = 400
+
+pub fn default_links() -> Array[Link] {
+  [
+    Link::{ id: "l1", name: "Google 搜索", trigger: "g", url: "https://www.google.com/search?q={query}" },
+    Link::{ id: "l2", name: "百度搜索", trigger: "bd", url: "https://www.baidu.com/s?wd={query}" },
+    Link::{ id: "l3", name: "GitHub 搜索", trigger: "gh", url: "https://github.com/search?q={query}" },
+    Link::{ id: "l4", name: "维基百科", trigger: "wiki", url: "https://zh.wikipedia.org/w/index.php?search={query}" },
+  ]
+}
+
+pub fn default_settings() -> Settings {
+  Settings::{
+    launcher_key: default_launcher_key,
+    clip_key: default_clip_key,
+    links: default_links(),
+    favorites: [],
+    uses: [],
+    clip_on: false,
+    seq: 0,
+    next_link: 5,
+  }
+}
+
+fn jstr(o : collections::OrderedMap[String, codec::Json], k : String, d : String) -> String {
+  match o.get(k) {
+    Some(codec::Json::String(s)) => s
+    _ => d
+  }
+}
+
+fn jint(o : collections::OrderedMap[String, codec::Json], k : String, d : Int) -> Int {
+  match o.get(k) {
+    Some(codec::Json::Number(n, _)) => n.to_int()
+    _ => d
+  }
+}
+
+fn jbool(o : collections::OrderedMap[String, codec::Json], k : String, d : Bool) -> Bool {
+  match o.get(k) {
+    Some(codec::Json::True) => true
+    Some(codec::Json::False) => false
+    _ => d
+  }
+}
+
+/// Settings read from their kept text: what cannot be read is as it is by default (a first run: "").
+pub fn parse_settings(text : String) -> Settings {
+  let d = default_settings()
+  if text.trim() == "" {
+    return d
+  }
+  let o = match codec::parse_json(text) {
+    Ok(codec::Json::Object(o)) => o
+    _ => return d
+  }
+  let links : Array[Link] = []
+  match o.get("links") {
+    Some(codec::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          codec::Json::Object(l) => {
+            let url = jstr(l, "url", "")
+            let name = jstr(l, "name", "")
+            if url != "" && name != "" {
+              links.push(Link::{ id: jstr(l, "id", "l\{links.length() + 1}"), name, trigger: jstr(l, "trigger", ""), url })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => {
+      for l in d.links {
+        links.push(l)
+      }
+    }
+  }
+  let uses : Array[Use] = []
+  match o.get("uses") {
+    Some(codec::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          codec::Json::Object(u) => {
+            let id = jstr(u, "id", "")
+            if id != "" {
+              uses.push(Use::{ id, count: jint(u, "count", 0), last: jint(u, "last", 0) })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let favorites : Array[String] = []
+  match o.get("favorites") {
+    Some(codec::Json::Array(xs)) => {
+      let seen : Map[String, Bool] = Map::new()
+      for x in xs {
+        match x {
+          codec::Json::String(id) if stable_id(id) && !seen.contains(id) => {
+            seen.set(id, true)
+            favorites.push(id)
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Settings::{
+    favorites,
+    launcher_key: jstr(o, "launcher_key", d.launcher_key),
+    clip_key: jstr(o, "clip_key", d.clip_key),
+    links,
+    uses,
+    clip_on: jbool(o, "clip_on", false),
+    seq: jint(o, "seq", 0),
+    next_link: jint(o, "next_link", links.length() + 1),
+  }
+}
+
+fn num(n : Int) -> codec::Json {
+  codec::Json::number(n.to_double())
+}
+
+/// The settings as they are kept.
+pub fn settings_text(s : Settings) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::ordered_map_new()
+  m.set("version", num(1))
+  m.set("launcher_key", codec::Json::string(s.launcher_key))
+  m.set("clip_key", codec::Json::string(s.clip_key))
+  m.set("clip_on", codec::Json::boolean(s.clip_on))
+  m.set("seq", num(s.seq))
+  m.set("next_link", num(s.next_link))
+  let links : Array[codec::Json] = []
+  for l in s.links {
+    let lm : collections::OrderedMap[String, codec::Json] = collections::ordered_map_new()
+    lm.set("id", codec::Json::string(l.id))
+    lm.set("name", codec::Json::string(l.name))
+    lm.set("trigger", codec::Json::string(l.trigger))
+    lm.set("url", codec::Json::string(l.url))
+    links.push(codec::Json::object(lm))
+  }
+  m.set("links", codec::Json::array(links))
+  let favorites : Array[codec::Json] = []
+  for id in s.favorites {
+    if stable_id(id) { favorites.push(codec::Json::string(id)) }
+  }
+  m.set("favorites", codec::Json::array(favorites))
+  let uses : Array[codec::Json] = []
+  for u in s.uses {
+    let um : collections::OrderedMap[String, codec::Json] = collections::ordered_map_new()
+    um.set("id", codec::Json::string(u.id))
+    um.set("count", num(u.count))
+    um.set("last", num(u.last))
+    uses.push(codec::Json::object(um))
+  }
+  m.set("uses", codec::Json::array(uses))
+  codec::Json::object(m).stringify()
+}
+
+/// The settings after `id` was used once more, now.
+pub fn settings_used(s : Settings, id : String) -> Settings {
+  let seq = s.seq + 1
+  let uses : Array[Use] = []
+  let mut found = false
+  for u in s.uses {
+    if u.id == id {
+      uses.push(Use::{ id, count: u.count + 1, last: seq })
+      found = true
+    } else {
+      uses.push(u)
+    }
+  }
+  if !found {
+    uses.push(Use::{ id, count: 1, last: seq })
+  }
+  // (the least recent let go past the cap: bounded on disk and in each search)
+  while uses.length() > uses_cap {
+    let mut oldest = 0
+    for i in 1..<uses.length() {
+      if uses[i].last < uses[oldest].last {
+        oldest = i
+      }
+    }
+    uses.remove(oldest) |> ignore
+  }
+  Settings::{ ..s, uses, seq }
+}
+
+/// The settings with `link` put in: a new one (its `id` "") given an id of its own, one already there replaced.
+pub fn settings_with_link(s : Settings, link : Link) -> Settings {
+  let links : Array[Link] = []
+  if link.id == "" {
+    for l in s.links {
+      links.push(l)
+    }
+    links.push(Link::{ ..link, id: "l\{s.next_link}" })
+    return Settings::{ ..s, links, next_link: s.next_link + 1 }
+  }
+  for l in s.links {
+    links.push(if l.id == link.id { link } else { l })
+  }
+  Settings::{ ..s, links }
+}
+
+pub fn settings_without_link(s : Settings, id : String) -> Settings {
+  let links : Array[Link] = []
+  for l in s.links {
+    if l.id != id {
+      links.push(l)
+    }
+  }
+  let uses : Array[Use] = []
+  for u in s.uses {
+    if u.id != "link:" + id {
+      uses.push(u)
+    }
+  }
+  Settings::{ ..s, links, uses, favorites: remove_word(s.favorites, "link:" + id) }
+}
+
+// Only catalog entries have persistent identities. A typed path, a clip and a link invocation do not.
+fn stable_id(id : String) -> Bool {
+  (id.starts_with("app:") && id.length() > 4) || (id.starts_with("link:") && id.length() > 5) ||
+    ["cmd:clips", "cmd:new-link", "cmd:links", "cmd:settings", "cmd:reload", "cmd:quit"].contains(id)
+}
