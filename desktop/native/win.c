@@ -1,0 +1,684 @@
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shlguid.h>
+#include <shlwapi.h>
+#include <wincodec.h>
+#include <stdio.h>
+#include <wchar.h>
+#include "desktop.h"
+
+static wchar_t *wide(const char *s, int n) {
+  if (!s || n <= 0) return NULL;
+  int m = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, NULL, 0);
+  if (!m) return NULL;
+  wchar_t *out = calloc((size_t)m + 1, sizeof(wchar_t));
+  if (out) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, out, m);
+  return out;
+}
+static char *utf8(const wchar_t *s) {
+  if (!s) return NULL;
+  int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, NULL, 0, NULL, NULL);
+  if (!n) return NULL;
+  char *out = malloc(n);
+  if (out) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, out, n, NULL, NULL);
+  return out;
+}
+static void add_app(Rows *r, const wchar_t *title, const wchar_t *path) {
+  if (!title || !*title || !path || !*path) return;
+  char *name = utf8(title), *target = utf8(path);
+  if (name && target) {
+    for (int i = 0; i < kb_count(r); ++i) {
+      if (!strcmp(kb_second(r, i), target)) goto done;
+    }
+    add_row(r, name, target, 0, 0);
+  }
+done:
+  free(name);
+  free(target);
+}
+
+static wchar_t *join(const wchar_t *base, const wchar_t *file) {
+  size_t n = wcslen(base), m = wcslen(file);
+  if (n + m + 2 > 32767) return NULL;
+  wchar_t *path = malloc((n + m + 2) * sizeof(wchar_t));
+  if (!path) return NULL;
+  memcpy(path, base, n * sizeof(wchar_t));
+  path[n] = L'\\';
+  memcpy(path + n + 1, file, (m + 1) * sizeof(wchar_t));
+  return path;
+}
+
+static void shortcuts(Rows *r, const wchar_t *dir, int depth) {
+  if (depth > 12 || kb_count(r) >= KB_MAX_APPS) return;
+  WIN32_FIND_DATAW fd;
+  wchar_t *mask = join(dir, L"*");
+  if (!mask) return;
+  HANDLE search = FindFirstFileW(mask, &fd);
+  free(mask);
+  if (search == INVALID_HANDLE_VALUE) return;
+  do {
+    if (fd.cFileName[0] == L'.' || (fd.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN)))
+      continue;
+    wchar_t *path = join(dir, fd.cFileName);
+    if (!path) continue;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      shortcuts(r, path, depth + 1);
+    } else if (!_wcsicmp(PathFindExtensionW(path), L".lnk")) {
+      SHFILEINFOW info = {0};
+      wchar_t *name = SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_DISPLAYNAME) ?
+                      info.szDisplayName : fd.cFileName;
+      wchar_t *ext = PathFindExtensionW(name);
+      if (!_wcsicmp(ext, L".lnk")) *ext = 0;
+      add_app(r, name, path);
+    }
+    free(path);
+  } while (kb_count(r) < KB_MAX_APPS && FindNextFileW(search, &fd));
+  FindClose(search);
+}
+
+// The AppsFolder namespace also contains classic Start menu items. Only
+// packaged IDs ("package-family!app-id") complement the two shortcut trees.
+static void store_apps(Rows *r) {
+  IShellItem *root = NULL;
+  HRESULT hr = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, NULL,
+                                    &IID_IShellItem, (void **)&root);
+  if (FAILED(hr) || !root) return;
+  IEnumShellItems *list = NULL;
+  hr = IShellItem_BindToHandler(root, NULL, &BHID_EnumItems, &IID_IEnumShellItems, (void **)&list);
+  if (SUCCEEDED(hr) && list) {
+    IShellItem *item = NULL;
+    while (kb_count(r) < KB_MAX_APPS && IEnumShellItems_Next(list, 1, &item, NULL) == S_OK) {
+      PWSTR id = NULL, name = NULL;
+      if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_PARENTRELATIVEPARSING, &id)) &&
+          wcschr(id, L'!') && !wcspbrk(id, L"\\/:") &&
+          SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_NORMALDISPLAY, &name))) {
+        wchar_t *path = join(L"shell:AppsFolder", id);
+        add_app(r, name, path);
+        free(path);
+      }
+      CoTaskMemFree(id);
+      CoTaskMemFree(name);
+      IShellItem_Release(item);
+    }
+    IEnumShellItems_Release(list);
+  }
+  IShellItem_Release(root);
+}
+
+Rows *kb_apps(void) {
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  Rows *rows = new_rows();
+  const KNOWNFOLDERID *roots[] = {&FOLDERID_Programs, &FOLDERID_CommonPrograms};
+  for (int i = 0; i < 2; ++i) {
+    PWSTR dir = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath(roots[i], 0, NULL, &dir))) shortcuts(rows, dir, 0);
+    CoTaskMemFree(dir);
+  }
+  store_apps(rows);
+  if (SUCCEEDED(hr)) CoUninitialize();
+  return publish(rows);
+}
+
+int kb_launch(const char *s, int n) {
+  if (!known(s, n)) return 0;
+  wchar_t *path = wide(s, n);
+  if (!path) return 0;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  PIDLIST_ABSOLUTE pidl = NULL;
+  int ok = 0;
+  if (SUCCEEDED(SHParseDisplayName(path, NULL, &pidl, 0, NULL))) {
+    SHELLEXECUTEINFOW op = {0};
+    op.cbSize = sizeof(op);
+    op.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    op.lpIDList = pidl;
+    op.nShow = SW_SHOWNORMAL;
+    ok = ShellExecuteExW(&op);
+    CoTaskMemFree(pidl);
+  }
+  if (SUCCEEDED(hr)) CoUninitialize();
+  free(path);
+  return ok;
+}
+
+static IWICImagingFactory *factory(void) {
+  IWICImagingFactory *wic = NULL;
+  CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                   &IID_IWICImagingFactory, (void **)&wic);
+  return wic;
+}
+
+// Scale on the worker before PNG encoding. The output stream is in memory.
+static Blob *encode(IWICImagingFactory *wic, IWICBitmapSource *source, UINT limit) {
+  IWICBitmapScaler *scaled = NULL;
+  IWICBitmapEncoder *encoder = NULL;
+  IWICBitmapFrameEncode *frame = NULL;
+  IStream *stream = NULL;
+  Blob *out = NULL;
+  UINT w, h;
+  if (FAILED(IWICBitmapSource_GetSize(source, &w, &h)) || !w || !h || w > KB_MAX_PIXELS / h)
+    return NULL;
+  UINT side = w > h ? w : h;
+  if (side > limit) {
+    w = (UINT)(((uint64_t)w * limit + side - 1) / side);
+    h = (UINT)(((uint64_t)h * limit + side - 1) / side);
+    if (FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &scaled)) ||
+        FAILED(IWICBitmapScaler_Initialize(scaled, source, w, h, WICBitmapInterpolationModeFant))) goto done;
+    source = (IWICBitmapSource *)scaled;
+  }
+  if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)) ||
+      FAILED(IWICImagingFactory_CreateEncoder(wic, &GUID_ContainerFormatPng, NULL, &encoder)) ||
+      FAILED(IWICBitmapEncoder_Initialize(encoder, stream, WICBitmapEncoderNoCache)) ||
+      FAILED(IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL)) ||
+      FAILED(IWICBitmapFrameEncode_Initialize(frame, NULL)) ||
+      FAILED(IWICBitmapFrameEncode_SetSize(frame, w, h)) ||
+      FAILED(IWICBitmapFrameEncode_WriteSource(frame, source, NULL)) ||
+      FAILED(IWICBitmapFrameEncode_Commit(frame)) || FAILED(IWICBitmapEncoder_Commit(encoder))) goto done;
+  HGLOBAL mem;
+  STATSTG info;
+  if (SUCCEEDED(IStream_Stat(stream, &info, STATFLAG_NONAME)) && info.cbSize.QuadPart <= KB_MAX_PREVIEW &&
+      SUCCEEDED(GetHGlobalFromStream(stream, &mem))) {
+    void *bytes = GlobalLock(mem);
+    out = blob(bytes, info.cbSize.LowPart);
+    if (bytes) GlobalUnlock(mem);
+  }
+done:
+  if (frame) IWICBitmapFrameEncode_Release(frame);
+  if (encoder) IWICBitmapEncoder_Release(encoder);
+  if (stream) IStream_Release(stream);
+  if (scaled) IWICBitmapScaler_Release(scaled);
+  return out;
+}
+
+Blob *kb_icon(const char *s, int n) {
+  if (!known(s, n)) return NULL;
+  wchar_t *path = wide(s, n);
+  if (!path) return NULL;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  IShellItemImageFactory *item = NULL;
+  IWICImagingFactory *wic = factory();
+  IWICBitmap *source = NULL;
+  HBITMAP bitmap = NULL;
+  Blob *result = NULL;
+  SIZE size = {96, 96};
+  if (wic && SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItemImageFactory, (void **)&item)) &&
+      SUCCEEDED(IShellItemImageFactory_GetImage(item, size, SIIGBF_ICONONLY, &bitmap)) &&
+      SUCCEEDED(IWICImagingFactory_CreateBitmapFromHBITMAP(wic, bitmap, NULL, WICBitmapUseAlpha, &source)))
+    result = encode(wic, (IWICBitmapSource *)source, 96);
+  if (source) IWICBitmap_Release(source);
+  if (bitmap) DeleteObject(bitmap);
+  if (item) IShellItemImageFactory_Release(item);
+  if (wic) IWICImagingFactory_Release(wic);
+  if (SUCCEEDED(hr)) CoUninitialize();
+  free(path);
+  return result;
+}
+
+static wchar_t *settings_dir(void) {
+  PWSTR base = NULL;
+  HRESULT hr = SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base);
+  wchar_t *dir = SUCCEEDED(hr) ? join(base, L"Kitebar") : NULL;
+  CoTaskMemFree(base);
+  return dir;
+}
+static int private_dir(const wchar_t *dir) {
+  DWORD a = GetFileAttributesW(dir);
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+static Blob *read_settings(const wchar_t *dir) {
+  if (!dir || !private_dir(dir)) return NULL;
+  wchar_t *path = join(dir, L"settings.json");
+  if (!path) return NULL;
+  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  free(path);
+  if (f == INVALID_HANDLE_VALUE) return NULL;
+  Blob *b = NULL;
+  LARGE_INTEGER size;
+  if (GetFileType(f) == FILE_TYPE_DISK && GetFileSizeEx(f, &size) &&
+      size.QuadPart > 0 && size.QuadPart <= KB_MAX_SETTINGS) {
+    DWORD n = size.LowPart, got = 0;
+    char *bytes = malloc(n);
+    if (bytes && ReadFile(f, bytes, n, &got, NULL) && got == n &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, n, NULL, 0)) b = blob(bytes, n);
+    free(bytes);
+  }
+  CloseHandle(f);
+  return b;
+}
+static int write_settings(const wchar_t *dir, const char *s, int n) {
+  if (!dir || n <= 0 || n > KB_MAX_SETTINGS ||
+      !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, NULL, 0)) return 0;
+  if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+  if (!private_dir(dir)) return 0;
+  GUID guid;
+  wchar_t name[40];
+  if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(&guid, name, 40)) return 0;
+  wchar_t *path = join(dir, L"settings.json"), *tmp = join(dir, name);
+  int ok = 0;
+  if (tmp && path) {
+    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+      DWORD done = 0;
+      ok = WriteFile(f, s, n, &done, NULL) && done == (DWORD)n && FlushFileBuffers(f);
+      if (!CloseHandle(f)) ok = 0;
+      if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+      if (!ok) DeleteFileW(tmp);
+    }
+  }
+  free(path);
+  free(tmp);
+  return ok;
+}
+Blob *kb_load(void) {
+  wchar_t *dir = settings_dir();
+  Blob *b = read_settings(dir);
+  free(dir);
+  return b;
+}
+int kb_save(const char *s, int n) {
+  wchar_t *dir = settings_dir();
+  int ok = write_settings(dir, s, n);
+  free(dir);
+  return ok;
+}
+
+// WIC expects a BMP file header for a packed CF_DIB. Keep the original
+// clipboard bytes unchanged, constructing the header only for the preview.
+static IStream *dib_stream(Blob *dib) {
+  if (dib->size < (int)sizeof(BITMAPINFOHEADER)) return NULL;
+  BITMAPINFOHEADER info;
+  memcpy(&info, dib->bytes, sizeof(info));
+  if (info.biSize < sizeof(info) || info.biSize > (DWORD)dib->size || info.biPlanes != 1 ||
+      !info.biBitCount || info.biBitCount > 32 || info.biWidth <= 0 || info.biHeight == 0 ||
+      (int64_t)info.biWidth * llabs((int64_t)info.biHeight) > KB_MAX_PIXELS ||
+      (info.biCompression != BI_RGB && info.biCompression != BI_BITFIELDS)) return NULL;
+  DWORD colors = info.biClrUsed;
+  if (!colors && info.biBitCount <= 8) colors = 1u << info.biBitCount;
+  if (colors > 65536) return NULL;
+  DWORD offset = info.biSize + colors * sizeof(RGBQUAD);
+  if (info.biSize == sizeof(info) && info.biCompression == BI_BITFIELDS) offset += 12;
+  if (offset >= (DWORD)dib->size) return NULL;
+  BITMAPFILEHEADER header = {0};
+  header.bfType = 0x4d42;
+  header.bfSize = sizeof(header) + dib->size;
+  header.bfOffBits = sizeof(header) + offset;
+  IStream *stream = SHCreateMemStream(NULL, 0);
+  LARGE_INTEGER zero = {0};
+  if (stream && (FAILED(IStream_Write(stream, &header, sizeof(header), NULL)) ||
+                 FAILED(IStream_Write(stream, dib->bytes, dib->size, NULL)) ||
+                 FAILED(IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL)))) {
+    IStream_Release(stream);
+    return NULL;
+  }
+  return stream;
+}
+static Blob *thumbnail(Blob *image, int dib) {
+  IStream *stream = dib ? dib_stream(image) : SHCreateMemStream(image->bytes, image->size);
+  if (!stream) return NULL;
+  IWICImagingFactory *wic = factory();
+  IWICBitmapDecoder *decoder = NULL;
+  IWICBitmapFrameDecode *frame = NULL;
+  Blob *out = NULL;
+  if (wic && SUCCEEDED(IWICImagingFactory_CreateDecoderFromStream(wic, stream, NULL,
+                           WICDecodeMetadataCacheOnDemand, &decoder)) &&
+      SUCCEEDED(IWICBitmapDecoder_GetFrame(decoder, 0, &frame)))
+    out = encode(wic, (IWICBitmapSource *)frame, 256);
+  if (frame) IWICBitmapFrameDecode_Release(frame);
+  if (decoder) IWICBitmapDecoder_Release(decoder);
+  if (wic) IWICImagingFactory_Release(wic);
+  IStream_Release(stream);
+  return out;
+}
+
+static UINT formats[KB_FMT_FORMATS], own, exclude, history_flag, cloud_flag;
+static int init_formats(void) {
+  formats[KB_FMT_TEXT] = CF_UNICODETEXT;
+  formats[KB_FMT_RTF] = RegisterClipboardFormatW(L"Rich Text Format");
+  formats[KB_FMT_HTML] = RegisterClipboardFormatW(L"HTML Format");
+  formats[KB_FMT_URL] = RegisterClipboardFormatW(L"UniformResourceLocatorW");
+  formats[KB_FMT_PNG] = RegisterClipboardFormatW(L"PNG");
+  formats[KB_FMT_BITMAP] = CF_DIB;
+  own = RegisterClipboardFormatW(L"surf.afk.kitebar.restored");
+  exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+  history_flag = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+  cloud_flag = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+  return own && exclude && history_flag && cloud_flag && formats[KB_FMT_PNG] &&
+         formats[KB_FMT_RTF] && formats[KB_FMT_HTML];
+}
+static int allowed_flag(UINT flag) {
+  if (!IsClipboardFormatAvailable(flag)) return 1;
+  HANDLE h = GetClipboardData(flag);
+  if (!h || GlobalSize(h) < sizeof(DWORD)) return 0;
+  const DWORD *value = GlobalLock(h);
+  int ok = value && *value == 1;
+  if (value) GlobalUnlock(h);
+  return ok;
+}
+static int allowed_content(void) {
+  return !IsClipboardFormatAvailable(own) && !IsClipboardFormatAvailable(exclude) &&
+         !IsClipboardFormatAvailable(CF_HDROP) && allowed_flag(history_flag) && allowed_flag(cloud_flag);
+}
+static int copy_part(Clip *c, int format, const void *bytes, size_t n) {
+  if (!bytes || !n || n > KB_MAX_ENTRY - c->cost) return 0;
+  if (format == KB_FMT_TEXT || format == KB_FMT_URL) {
+    const wchar_t *s = bytes;
+    size_t bound = n / sizeof(wchar_t);
+    size_t len = wcsnlen(s, bound);
+    if (!len || len == bound || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, (int)len,
+                                                      NULL, 0, NULL, NULL)) return 0;
+    n = (len + 1) * sizeof(wchar_t); // don't retain padding after the terminator
+    if (format == KB_FMT_URL) {
+      if (!c->parts[KB_FMT_TEXT] && !copy_part(c, KB_FMT_TEXT, bytes, n)) return 0;
+      return add_part(c, KB_FMT_URL, bytes, n);
+    }
+    size_t m = len > KB_MAX_TEXT ? KB_MAX_TEXT : len;
+    if (s[m - 1] >= 0xd800 && s[m - 1] <= 0xdbff) --m;
+    char preview[KB_MAX_TEXT * 3 + 1] = {0};
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, (int)m, preview, sizeof(preview)-1, NULL, NULL);
+    prefix(c->text, preview, KB_MAX_TEXT);
+  }
+  return add_part(c, format, bytes, n);
+}
+
+static void observe(void) {
+  uint64_t g = ticket();
+  if (!g) return;
+  DWORD seq = GetClipboardSequenceNumber();
+  lock_state();
+  int fresh = generation == g && seq && seq != seen;
+  unlock_state();
+  if (!fresh || !OpenClipboard(NULL)) return;
+  if (seq != GetClipboardSequenceNumber() || !begin_read(g, seq) || !allowed_content()) {
+    CloseClipboard();
+    return;
+  }
+  DWORD pid = 0;
+  HWND owner = GetClipboardOwner();
+  if (owner) GetWindowThreadProcessId(owner, &pid);
+  Clip *c = pid == GetCurrentProcessId() ? NULL : new_clip(NULL);
+  for (int i = 0; c && i < KB_FMT_FORMATS; ++i) {
+    if (!formats[i] || !IsClipboardFormatAvailable(formats[i]) || seq != GetClipboardSequenceNumber()) continue;
+    HANDLE h = GetClipboardData(formats[i]);
+    SIZE_T size = h ? GlobalSize(h) : 0;
+    if (!size || size > KB_MAX_ENTRY - c->cost) continue;
+    void *bytes = GlobalLock(h);
+    if (bytes) {
+      copy_part(c, i, bytes, size);
+      GlobalUnlock(h);
+    }
+  }
+  CloseClipboard();
+  if (!c) return;
+  HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+  if (process) {
+    wchar_t path[MAX_PATH];
+    DWORD size = MAX_PATH;
+    if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+      char *name = utf8(PathFindFileNameW(path));
+      prefix(c->source, name, sizeof(c->source) - 1);
+      free(name);
+    }
+    CloseHandle(process);
+  }
+  for (int i = KB_FMT_PNG; i <= KB_FMT_BITMAP; ++i) {
+    Blob *part = c->parts[i];
+    if (!part) continue;
+    Blob *thumb = thumbnail(part, i == KB_FMT_BITMAP);
+    if (!thumb) {
+      c->cost -= sizeof(Blob) + part->size;
+      free(part);
+      c->parts[i] = NULL;
+    } else if (!c->thumb) c->thumb = thumb;
+    else free(thumb);
+  }
+  finish_read(g, seq, GetClipboardSequenceNumber(), c);
+}
+
+// Only the message-only window and subscription live on the UI thread.
+// Coalesce bursts onto a single worker without losing a racing last update.
+static HWND listener;
+static int subscribed;
+static volatile LONG pending, busy;
+static DWORD WINAPI read_worker(void *arg) {
+  (void)arg;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  for (;;) {
+    InterlockedExchange(&pending, 0);
+    observe();
+    InterlockedExchange(&busy, 0);
+    if (!InterlockedCompareExchange(&pending, 0, 0) || InterlockedExchange(&busy, 1)) break;
+  }
+  if (SUCCEEDED(hr)) CoUninitialize();
+  return 0;
+}
+static LRESULT CALLBACK listen_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == WM_CLIPBOARDUPDATE && subscribed) {
+    InterlockedExchange(&pending, 1);
+    if (!InterlockedExchange(&busy, 1) && !QueueUserWorkItem(read_worker, NULL, WT_EXECUTEDEFAULT))
+      InterlockedExchange(&busy, 0);
+    return 0;
+  }
+  return DefWindowProcW(w, msg, wp, lp);
+}
+static int ensure_listener(void) {
+  if (listener) return 1;
+  if (!init_formats()) return 0;
+  WNDCLASSW cls = {0};
+  cls.hInstance = GetModuleHandleW(NULL);
+  cls.lpfnWndProc = listen_proc;
+  cls.lpszClassName = L"KitebarClipboard";
+  if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
+  listener = CreateWindowExW(0, cls.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                           NULL, cls.hInstance, NULL);
+  return listener != NULL;
+}
+int kb_monitor(int on) {
+  if (!!on == subscribed) return 1;
+  if (!on) {
+    subscribed = 0;
+    reset_monitor(0, 0);
+    RemoveClipboardFormatListener(listener);
+    return 1;
+  }
+  if (!ensure_listener() || !AddClipboardFormatListener(listener)) return 0;
+  DWORD initial = GetClipboardSequenceNumber();
+  if (!initial) {
+    RemoveClipboardFormatListener(listener);
+    return 0;
+  }
+  reset_monitor(1, initial);
+  subscribed = 1;
+  return 1;
+}
+
+typedef struct { HWND window, field; DWORD pid, tid; } Target;
+static Target target;
+static Target foreground(void) {
+  Target t = {0};
+  HWND w = GetForegroundWindow();
+  if (!w) return t;
+  t.tid = GetWindowThreadProcessId(w, &t.pid);
+  GUITHREADINFO info = {0};
+  info.cbSize = sizeof(info);
+  if (t.tid && t.pid != GetCurrentProcessId() && GetGUIThreadInfo(t.tid, &info) &&
+      info.hwndActive == w && info.hwndFocus && (info.hwndFocus == w || IsChild(w, info.hwndFocus))) {
+    t.window = w;
+    t.field = info.hwndFocus;
+  }
+  return t;
+}
+static Target original;
+static HWINEVENTHOOK focus_hook, front_hook;
+static UINT_PTR expiry_timer;
+
+static void cancel_paste(void) {
+  attempt = (PasteAttempt){0};
+  target = original = (Target){0};
+  if (expiry_timer) KillTimer(listener, expiry_timer);
+  if (focus_hook) UnhookWinEvent(focus_hook);
+  if (front_hook) UnhookWinEvent(front_hook);
+  expiry_timer = 0;
+  focus_hook = front_hook = NULL;
+}
+void kb_capture(void) {
+  cancel_paste();
+  target = foreground();
+}
+static int same_target(Target a, Target b) {
+  return a.window && a.field && a.window == b.window && a.field == b.field && a.tid == b.tid && a.pid == b.pid;
+}
+static int clear_modifiers(void) {
+  return !((GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_CONTROL) |
+            GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000);
+}
+static enum FocusState focus_state(Target t, HWND w) {
+  DWORD pid = 0;
+  if (!t.window || !t.field || !IsWindow(t.field) || !IsWindowVisible(t.window) || IsIconic(t.window) ||
+      GetWindowThreadProcessId(t.window, &pid) != t.tid || pid != t.pid) return KB_OTHER;
+  if (!w) return KB_RETURNING;
+  if (w != t.window) {
+    if (GetWindowThreadProcessId(w, &pid) && pid == GetCurrentProcessId()) return KB_RETURNING;
+    return KB_OTHER;
+  }
+  GUITHREADINFO info = {0};
+  info.cbSize = sizeof(info);
+  if (!GetGUIThreadInfo(t.tid, &info)) return KB_OTHER;
+  if ((info.hwndActive && info.hwndActive != t.window) || (info.hwndFocus && info.hwndFocus != t.field))
+    return KB_OTHER;
+  if (!info.hwndActive || !info.hwndFocus) return KB_ARRIVING;
+  return KB_READY;
+}
+
+// Between worker ticks a user may move away and back. Observe transitions
+// only for the lifetime of the write. Never send input from either callback.
+static void CALLBACK changed_focus(HWINEVENTHOOK hook, DWORD event, HWND w, LONG object, LONG child,
+                                   DWORD thread, DWORD time) {
+  (void)object; (void)child; (void)thread; (void)time;
+  if (!attempt.written || !w) return;
+  if (hook == focus_hook && event == EVENT_OBJECT_FOCUS && w != original.field) {
+    cancel_paste();
+  } else if (hook == front_hook && event == EVENT_SYSTEM_FOREGROUND) {
+    DWORD pid = 0;
+    if (w == original.window) attempt.reached = 1;
+    else if (attempt.reached || !GetWindowThreadProcessId(w, &pid) || pid != GetCurrentProcessId())
+      cancel_paste();
+  }
+}
+static void CALLBACK expire_attempt(HWND w, UINT msg, UINT_PTR id, DWORD now) {
+  (void)w; (void)msg; (void)now;
+  if (id == expiry_timer && GetTickCount64() >= attempt.expires_ms) cancel_paste();
+}
+static int observe_transition(void) {
+  if (front_hook) return 1;
+  front_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, changed_focus,
+                               0, 0, WINEVENT_OUTOFCONTEXT);
+  focus_hook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, NULL, changed_focus,
+                               original.pid, original.tid, WINEVENT_OUTOFCONTEXT);
+  expiry_timer = SetTimer(listener, 1, 175, expire_attempt);
+  return front_hook && focus_hook && expiry_timer;
+}
+static int try_paste(int initial) {
+  if (!attempt.written) return 1;
+  DWORD written = (DWORD)attempt.written;
+  HWND front = GetForegroundWindow();
+  enum FocusState focus = focus_state(original, front);
+  int result = paste_step(&attempt, GetTickCount64(), GetClipboardSequenceNumber(),
+                          GetClipboardOwner() == listener, 1, clear_modifiers(), focus);
+  if (result == 3) {
+    if (!observe_transition()) { cancel_paste(); return 1; }
+    if (initial && focus == KB_RETURNING && front && GetForegroundWindow() == front) {
+      // Ask at most once. A subsequent tick may only observe the result.
+      if (!SetForegroundWindow(original.window)) { cancel_paste(); return 1; }
+    }
+    if (attempt.written && GetTickCount64() < attempt.expires_ms) return 3;
+    cancel_paste();
+    return 1;
+  }
+  Target before = original;
+  uint64_t expires = attempt.expires_ms;
+  cancel_paste();
+  if (result != 2) return 1;
+  INPUT keys[4] = {0};
+  for (int i = 0; i < 4; ++i) {
+    keys[i].type = INPUT_KEYBOARD;
+    keys[i].ki.wVk = (i == 0 || i == 3) ? VK_CONTROL : 'V';
+    keys[i].ki.dwFlags = i >= 2 ? KEYEVENTF_KEYUP : 0;
+  }
+  if (!same_target(before, foreground()) || !clear_modifiers() || GetForegroundWindow() != before.window ||
+      GetClipboardOwner() != listener || written != GetClipboardSequenceNumber() ||
+      GetTickCount64() >= expires) return 1;
+  return SendInput(4, keys, sizeof(INPUT)) == 4 ? 2 : 1;
+}
+int kb_retry_paste(void) { return try_paste(0); }
+
+static HGLOBAL transferable(const void *bytes, size_t n) {
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, n);
+  if (!mem) return NULL;
+  void *dst = GlobalLock(mem);
+  if (!dst) { GlobalFree(mem); return NULL; }
+  memcpy(dst, bytes, n);
+  GlobalUnlock(mem);
+  return mem;
+}
+static int restore(Clip *c, int plain, int paste, Target before) {
+  if (!c || (plain && !c->parts[KB_FMT_TEXT]) || !ensure_listener()) return 0;
+  HGLOBAL copies[KB_FMT_FORMATS] = {0};
+  HGLOBAL marker = transferable("1", 2);
+  int ok = 0;
+  if (!marker) return 0;
+  for (int i = 0; i < KB_FMT_FORMATS; ++i) {
+    Blob *part = c->parts[i];
+    if (!part || (plain && i != KB_FMT_TEXT)) continue;
+    copies[i] = transferable(part->bytes, part->size);
+    if (!copies[i]) goto done;
+  }
+  if (!OpenClipboard(listener)) goto done;
+  if (EmptyClipboard() && SetClipboardData(own, marker)) {
+    marker = NULL;
+    ok = 1;
+    for (int i = 0; i < KB_FMT_FORMATS; ++i) {
+      if (!copies[i]) continue;
+      if (SetClipboardData(formats[i], copies[i])) copies[i] = NULL;
+      else ok = 0;
+    }
+  }
+  if (!CloseClipboard()) ok = 0;
+done:
+  if (marker) GlobalFree(marker);
+  for (int i = 0; i < KB_FMT_FORMATS; ++i) if (copies[i]) GlobalFree(copies[i]);
+  if (!ok) return 0;
+  DWORD written = GetClipboardSequenceNumber();
+  if (GetClipboardOwner() != listener) return 1;
+  reset_monitor(subscribed, written);
+  if (!paste || !before.window || !written) return 1;
+  original = before;
+  attempt = begin_paste(written, GetTickCount64());
+  return try_paste(1);
+}
+int kb_put(int id, int plain, int paste) {
+  Target before = target;
+  cancel_paste();
+  Clip *c = acquire_clip(id);
+  int result = restore(c, plain, paste, before);
+  release_clip(c);
+  return result;
+}
+
+int kb_copy_text(const char *s, int n) {
+  cancel_paste();
+  if (!s || n <= 0 || n > KB_MAX_ENTRY || memchr(s, 0, n)) return 0;
+  wchar_t *text = wide(s, n);
+  if (!text) return 0;
+  Clip *c = new_clip(NULL);
+  int result = add_part(c, KB_FMT_TEXT, text, (wcslen(text) + 1) * sizeof(wchar_t)) &&
+               restore(c, 1, 0, (Target){0});
+  free(text);
+  drop(c);
+  return result;
+}

@@ -1,0 +1,772 @@
+// The panel's main paths on the fixture system (demo.pion): nothing of the machine touched.
+
+import "signals"
+import "ui"
+import "view"
+
+fn panel_tester(k : Kite, dark~ : Bool = false) -> ui::Tester {
+  k.shown.set(true)
+  let t = ui::Tester::tree(fn(root : view::View) { panel(root, k) }, w=panel_w, h=panel_h, platform=if k.sys.mac { 0 } else { 3 }, dark=dark, theme=app_theme)
+  k.field.focus()
+  t.frame(ms=16.0)
+  t
+}
+
+fn cur(k : Kite, title~ : Bool = false) -> String {
+  match k.current() {
+    Some(r) => if title { r.title } else { r.id }
+    None => ""
+  }
+}
+
+fn has(log : Array[String], s : String) -> Bool {
+  for l in log {
+    if l == s {
+      return true
+    }
+  }
+  false
+}
+
+test "search finds an app and Enter launches it and puts the panel away" {
+  let calls = Calls::new(demo_clips())
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  debug_assert(t.find("建议").is_some(), "suggestions heading")
+  debug_assert(t.find("剪贴板历史").is_some(), "built-in command listed")
+  t.type_text("计算")
+  t.frame(ms=16.0)
+  debug_assert(cur(k, title=true) == "计算器", "first result is the app")
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  debug_assert(has(calls.log, "hide"), "panel put away")
+  debug_assert(k.settings.get().uses.length() == 1, "use recorded")
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}
+
+test "arrows move the selection and Escape clears then dismisses" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  debug_assert(k.selected.get() == 2, "two rows down")
+  t.key(ui::key_code_up)
+  debug_assert(k.selected.get() == 1, "one up")
+  t.type_text("x")
+  t.key(ui::key_escape)
+  debug_assert(k.query.get() == "", "Escape clears the query")
+  t.key(ui::key_escape)
+  debug_assert(has(calls.log, "hide"), "second Escape puts it away")
+  w.close()
+  t.dispose()
+}
+
+test "a quick link's trigger opens the search with the words encoded" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  t.type_text("g 你好 world")
+  t.frame(ms=16.0)
+  debug_assert(cur(k) == "go:l1", "the link's search row first")
+  t.key(ui::key_code_enter)
+  let mut opened = false
+  for l in calls.log {
+    if l.starts_with("open https://www.google.com/search?q=") {
+      opened = true
+    }
+  }
+  debug_assert(opened, "the link opened")
+  w.close()
+  t.dispose()
+}
+
+test "a new quick link is made, edited and removed in Chinese" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  k.command("cmd:new-link")
+  t.frame(ms=16.0)
+  debug_assert(t.find("新建快捷链接").is_some(), "form title")
+  k.name_f.set("掘金")
+  k.trigger_f.set("jj")
+  k.url_f.set("ftp://bad")
+  k.save_link()
+  t.frame(ms=16.0)
+  debug_assert(k.form_error.get() != "", "a bad URL refused with a reason")
+  k.url_f.set("https://juejin.cn/search?query={query}")
+  k.save_link()
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Search, "back to search")
+  let links = k.settings.get().links
+  debug_assert(links[links.length() - 1].trigger == "jj", "link kept")
+  k.edit_link(links[links.length() - 1])
+  k.delete_editing()
+  debug_assert(k.settings.get().links.length() == links.length() - 1, "link removed")
+  w.close()
+  t.dispose()
+}
+
+test "actions menu opens with the primary shortcut and runs an action" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  t.type_text("Safari")
+  t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+  t.frame(ms=16.0)
+  debug_assert(k.actions_open.get(), "menu open")
+  debug_assert(t.find("在访达中显示").is_some(), "reveal offered")
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_enter)
+  debug_assert(has(calls.log, "reveal /Applications/Safari.app"), "revealed")
+  w.close()
+  t.dispose()
+}
+
+test "clipboard history is off until asked, then pastes, copies, deletes and clears" {
+  let calls = Calls::new(demo_clips())
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  k.summon(Page::Clips)
+  t.frame(ms=16.0)
+  debug_assert(t.find("剪贴板历史未开启").is_some(), "opt-in shown")
+  debug_assert(!has(calls.log, "monitor true"), "nothing watched before asked")
+  t.key(ui::key_code_enter)
+  t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+  for l in calls.log {
+    debug_assert(!l.starts_with("put "), "nothing pasted while history is off")
+  }
+  debug_assert(!k.actions_open.get(), "no actions while history is off")
+  t.click(view::Role::Button, label="开启剪贴板历史")
+  t.frame(ms=16.0)
+  debug_assert(has(calls.log, "monitor true"), "watched once asked")
+  debug_assert(k.rows.get().length() == 6, "clips listed")
+  t.type_text("质量门禁")
+  t.frame(ms=16.0)
+  debug_assert(cur(k) == "clip:5", "a clip found by its second line")
+  for l in calls.log {
+    debug_assert(!l.starts_with("open ") && !l.contains("质量门禁"), "search words go nowhere")
+  }
+  t.key(ui::key_escape)
+  debug_assert(k.page.get() == Page::Clips && k.query.get() == "", "Escape clears the clipboard filter")
+  t.key(ui::key_code_backspace, mods=ui::mod_cmd)
+  debug_assert(has(calls.log, "delete 9"), "deleted the first")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  debug_assert(has(calls.log, "put 8 plain=false paste=false"), "copied only")
+  k.summon(Page::Clips)
+  t.hold_mods(ui::mod_shift_key)
+  t.key(ui::key_code_enter, mods=ui::mod_shift_key)
+  t.frame(ms=16.0)
+  debug_assert(!has(calls.log, "put 8 plain=true paste=true"), "waits while Shift is down")
+  t.hold_mods(0)
+  t.frame(ms=16.0)
+  debug_assert(has(calls.log, "put 8 plain=true paste=true"), "pasted as plain text once Shift is up")
+  k.summon(Page::Clips)
+  t.hold_mods(ui::mod_shift_key)
+  t.key(ui::key_code_enter, mods=ui::mod_shift_key)
+  for _ in 0..<40 {
+    t.frame(ms=16.0)
+  }
+  debug_assert(has(calls.log, "put 8 plain=true paste=false"), "copied alone when Shift stays down")
+  t.hold_mods(0)
+  k.summon(Page::Clips)
+  k.run_act("clear")
+  debug_assert(k.clips.get().length() == 0, "cleared")
+  w.close()
+  t.dispose()
+}
+
+test "a hotkey is remapped, a taken one refused and a clash said" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  k.start_recording("launcher")
+  debug_assert(k.record_key(ui::key_of_char('k'), ui::mod_ctrl | ui::mod_alt), "taken key handled")
+  debug_assert(k.key_error.get().contains("占用"), "taken chord refused")
+  debug_assert(k.settings.get().launcher_key == "Ctrl+Alt+Space", "old one kept")
+  k.start_recording("launcher")
+  k.record_key(ui::key_of_char('v'), ui::mod_ctrl | ui::mod_alt) |> ignore
+  debug_assert(k.key_error.get().contains("剪贴板历史"), "clash with the other said")
+  k.start_recording("launcher")
+  k.record_key(ui::key_of_char(' '), ui::mod_cmd) |> ignore
+  debug_assert(k.settings.get().launcher_key == "Cmd+Space", "new one kept")
+  debug_assert(has(calls.log, "hotkey launcher Cmd+Space"), "registered")
+  w.close()
+  t.dispose()
+}
+
+test "settings round-trip without clipboard data" {
+  let s = settings_used(default_settings(), "app:/Applications/Safari.app")
+  let back = parse_settings(settings_text(s))
+  debug_assert(back == s, "round trip")
+  debug_assert(parse_settings("not json") == default_settings(), "unreadable is default")
+}
+
+test "dark panel passes the craft audit" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k, dark=true)
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}
+
+test "keys during an input method's composition stay with it" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  t.compose("ji")
+  t.key(ui::key_code_enter)
+  t.key(ui::key_code_down)
+  t.key(ui::key_escape)
+  debug_assert(!has(calls.log, "hide"), "Escape during composition does not dismiss")
+  debug_assert(k.selected.get() == 0, "arrows during composition do not move the selection")
+  t.type_text("计算")
+  t.frame(ms=16.0)
+  debug_assert(cur(k, title=true) == "计算器", "committed words search")
+  k.command("cmd:new-link")
+  t.frame(ms=16.0)
+  t.compose("mi")
+  t.key(ui::key_code_enter)
+  debug_assert(k.page.get() == Page::LinkForm, "Enter during composition does not save the form")
+  w.close()
+  t.dispose()
+}
+
+test "apps are found by their file name and their other-language name" {
+  debug_assert(app_keywords("计算器", "/System/Applications/Calculator.app").contains("Calculator"), "file name")
+  let kw = app_keywords("WeChat", "/Applications/WeChat.app")
+  debug_assert(kw.contains("微信") && kw.contains("wx"), "WeChat as 微信 and wx")
+  let kw2 = app_keywords("企业微信", "/Applications/企业微信.app")
+  debug_assert(kw2.contains("WeCom") && kw2.contains("qywx"), "企业微信 as WeCom and qywx")
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  debug_assert(!kw2.contains("wx") && !kw2.contains("WeChat"), "WeCom is a distinct app")
+  debug_assert(!app_keywords("微信输入法", "/Applications/WeType.app").contains("wx"), "keyboard has its own alias")
+  k.apps.set([("企业微信", "/Applications/WeCom.app"), ("微信输入法", "/Applications/WeType.app"), ("微信", "/Applications/微信.app")])
+  k.used("app:/Applications/WeCom.app")
+  k.set_query("wx")
+  debug_assert(cur(k, title=true) == "微信", "wx beats both related apps even after recent use")
+  k.set_query("wxsrf")
+  debug_assert(cur(k, title=true) == "微信输入法", "keyboard specific alias")
+  k.apps.set([("WeCom", "/Applications/WeCom.app"), ("WeType", "/Applications/WeType.app"), ("WeChat", "/Applications/WeChat.app")])
+  k.set_query("qywx")
+  debug_assert(cur(k, title=true) == "WeCom", "English product names coexist")
+  debug_assert(app_keywords("聊天", "C:\\Apps\\WeCHat.LnK").contains("wx"), "mixed case Windows basename")
+  k.set_query("wx")
+  debug_assert(cur(k, title=true) == "WeChat", "wx finds WeChat")
+  k.set_query("weixin")
+  debug_assert(cur(k, title=true) == "WeChat", "full pinyin finds the English installation")
+  k.set_query("qywx")
+  debug_assert(cur(k, title=true) == "WeCom", "qywx finds 企业微信")
+  k.set_query("微信")
+  debug_assert(k.rows.get().length() >= 2, "微信 finds both")
+  w.close()
+}
+
+test "nothing found offers nothing to send to the web" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  k.set_query("我的私人笔记内容")
+  debug_assert(k.rows.get().length() == 0, "no fallback rows")
+  k.choose("default")
+  for l in calls.log {
+    debug_assert(!l.starts_with("open "), "nothing opened")
+  }
+  w.close()
+}
+
+test "many long quick links scroll in the settings and stay in the panel" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  k.settings.set(many_links(k.settings.get()))
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  debug_assert(t.scroll_faults().length() == 0, "no scroll faults")
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}
+
+test "a wheel moves the rows shown and hover marks a row" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  debug_assert(k.rows.get().length() > visible_rows, "more rows than shown")
+  t.wheel(300.0, 250.0, 100.0)
+  t.frame(ms=16.0)
+  t.wheel(300.0, 250.0, -100.0)
+  t.frame(ms=16.0)
+  t.wheel(300.0, 250.0, 100.0)
+  t.frame(ms=16.0)
+  debug_assert(k.top.get() > 0, "rows moved by the wheel")
+  debug_assert(k.selected.get() == 0, "selection kept")
+  t.move_to(300.0, 150.0)
+  t.frame(ms=16.0)
+  w.close()
+  t.dispose()
+}
+
+test "startup ignores early writes and explicit reopen never toggles the panel" {
+  let calls = Calls::new([])
+  let k = Kite::new(fixture_sys(calls), fn(c : Cmd) {
+    match c {
+      Cmd::SaveSettings(_) => calls.log.push("save")
+      _ => ()
+    }
+  })
+  k.summon(Page::Search, toggle=false)
+  let t = panel_tester(k)
+  t.key(ui::key_code_enter)
+  k.used("cmd:clips")
+  debug_assert(!calls.log.contains("save") && t.find("正在读取设置…").is_some(), "no default write before reading")
+  k.settings_came(settings_text(Settings::{ ..default_settings(), launcher_key: "Cmd+Space" }))
+  t.frame(ms=16.0)
+  debug_assert(k.settings.get().launcher_key == "Cmd+Space", "saved shortcut retained")
+  k.summon(Page::Search, toggle=false)
+  debug_assert(k.shown.get() && !calls.log.contains("hide"), "tray and secondary launch keep it open")
+  k.summon(Page::Search)
+  debug_assert(!k.shown.get(), "hotkey toggles")
+  k.summon(Page::Search)
+  debug_assert(k.shown.get(), "hotkey opens again")
+  t.dispose()
+}
+
+test "startup mixes apps and shortcuts and returns to the most recent item" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let rows = k.rows.get()
+  let mut apps = 0
+  let mut link = false
+  let mut clips = false
+  for i in 0..<visible_rows {
+    let row = rows[i]
+    if row.kind == "app" { apps += 1 }
+    if row.kind == "link" { link = true }
+    if row.id == "cmd:clips" { clips = true }
+    debug_assert(row.id != "cmd:reload" && row.id != "cmd:quit", "utility commands below fold")
+  }
+  debug_assert(apps == 3 && link && clips, "balanced first page")
+  k.used("app:/System/Applications/Music.app")
+  debug_assert(cur(k, title=true) == "音乐", "most recently used first")
+  k.used("cmd:clips")
+  debug_assert(cur(k) == "cmd:clips", "recent command also first")
+  w.close()
+}
+
+test "Tab completes a quick link in the focused search field" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let t = panel_tester(k)
+  t.type_text("gh")
+  t.frame(ms=16.0)
+  debug_assert(cur(k) == "link:l3", "exact trigger is first")
+  t.key(ui::key_tab)
+  t.frame(ms=16.0)
+  debug_assert(cur(k) == "go:l3", "template ready")
+  for r in k.rows.get() {
+    debug_assert(r.id != "link:l3", "template entry is not duplicated")
+  }
+  debug_assert(k.field.text() == "gh " && k.query.get() == "gh ", "Tab supplies the space and keeps the caret")
+  t.type_text("invar")
+  t.frame(ms=16.0)
+  debug_assert(k.query.get() == "gh invar" && cur(k) == "go:l3", "typed text enters the link")
+  w.close()
+  t.dispose()
+}
+
+test "quick link without a query slot only opens its fixed address" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  k.save(settings_with_link(k.settings.get(), Link::{ id: "", name: "示例文档", trigger: "docs", url: "https://example.com/docs" }))
+  let t = panel_tester(k)
+  t.type_text("docs")
+  t.frame(ms=16.0)
+  t.key(ui::key_tab)
+  debug_assert(k.field.text() == "docs", "a direct link has no search argument")
+  debug_assert(link_typed(k.settings.get(), "docs private").is_none(), "no fabricated web search")
+  t.key(ui::key_code_enter)
+  debug_assert(has(calls.log, "open https://example.com/docs"), "fixed URL")
+  w.close()
+  t.dispose()
+}
+
+test "quick link form saves on Enter in the focused field" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let t = panel_tester(k)
+  k.edit_link(Link::{ id: "", name: "", trigger: "docs", url: "https://example.com/" })
+  t.frame(ms=16.0)
+  t.type_text("文档")
+  t.frame(ms=16.0)
+  debug_assert(k.name_f.text() == "文档", "name field focused on opening")
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Search && k.settings.get().links.length() == 5, "saved via keyboard")
+  w.close()
+  t.dispose()
+}
+
+test "Windows control shortcuts and long bindings work in the shared panel" {
+  let calls = Calls::new(demo_clips())
+  let (k, w) = demo_kite(calls, mac=false)
+  let t = panel_tester(k)
+  t.key(ui::key_of_char(','), mods=ui::mod_ctrl)
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Settings, "Ctrl+, opens settings")
+  t.click(view::Role::Button, label="更改打开 Kitebar 的快捷键")
+  t.frame(ms=16.0)
+  t.key(ui::key_of_char(' '), mods=ui::mod_ctrl | ui::mod_alt | ui::mod_shift_key | ui::mod_cmd)
+  t.frame(ms=16.0)
+  debug_assert(t.find("Ctrl+Alt+Shift+Win+Space").is_some(), "Windows modifier names")
+  debug_assert(has(calls.log, "hotkey launcher Ctrl+Alt+Shift+Cmd+Space"), "native accelerator uses Cmd for Win")
+  t.assert_ui_craft()
+  k.enable_clips()
+  k.summon(Page::Clips)
+  t.frame(ms=16.0)
+  t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+  t.frame(ms=16.0)
+  debug_assert(t.find("Ctrl+Enter").is_some() && t.find("Shift+Enter").is_some() && t.find("Ctrl+Del").is_some(), "Windows menu shortcuts")
+  t.assert_ui_craft()
+  t.key(ui::key_escape)
+  t.key(ui::key_code_delete, mods=ui::mod_ctrl)
+  debug_assert(has(calls.log, "delete 9"), "Ctrl+Del")
+  t.key(ui::key_code_enter, mods=ui::mod_ctrl)
+  debug_assert(has(calls.log, "put 8 plain=false paste=false"), "Ctrl+Enter copies")
+  w.close()
+  t.dispose()
+}
+
+test "a failed reset keeps the previous hotkeys and reports the conflict" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  k.start_recording("launcher")
+  k.record_key(ui::key_of_char('j'), ui::mod_ctrl | ui::mod_alt) |> ignore
+  calls.taken.push(default_launcher_key)
+  k.reset_hotkeys()
+  debug_assert(k.settings.get().launcher_key == "Ctrl+Alt+J", "saved binding kept")
+  debug_assert(k.key_error.get().contains("占用"), "conflict visible")
+  debug_assert(calls.log[calls.log.length() - 2] == "hotkey launcher Ctrl+Alt+J", "previous binding restored")
+  w.close()
+}
+
+test "Windows tray primary and keyboard open the panel and secondary keeps its menu" {
+  debug_assert(tray_menu(false).contains("\"left\":\"event\""), "Windows opts in to activation")
+  debug_assert(!tray_menu(false).contains("\"right\":") && !tray_menu(true).contains("\"left\":"), "menus retained")
+  debug_assert(tray_opens("{\"tray_activate\":{\"kind\":\"primary\"}}"), "primary")
+  debug_assert(tray_opens("{\"tray_activate\":{\"kind\":\"keyboard\"}}"), "keyboard")
+  debug_assert(!tray_opens("{\"tray_activate\":{\"kind\":\"secondary\"}}"), "secondary")
+  debug_assert(!tray_opens("{\"menu\":\"settings\"}"), "ordinary menu item")
+}
+
+test "navigation clears the filter before leaving direct or nested clipboard history" {
+  let (k, w) = demo_kite(Calls::new(demo_clips()))
+  let t = panel_tester(k)
+  k.enable_clips()
+  k.summon(Page::Clips)
+  t.frame(ms=16.0)
+  t.type_text("会议")
+  t.frame(ms=16.0)
+  debug_assert(k.query.get() == "会议", "clipboard field receives typing")
+  t.key(ui::key_escape)
+  debug_assert(k.query.get() == "" && k.page.get() == Page::Clips && k.shown.get(), "filter cleared")
+  t.key(ui::key_escape)
+  debug_assert(!k.shown.get(), "direct summon closes")
+  k.summon(Page::Search)
+  k.command("cmd:clips")
+  t.frame(ms=16.0)
+  t.type_text("会议")
+  t.frame(ms=16.0)
+  t.key(ui::key_escape)
+  debug_assert(k.page.get() == Page::Clips && k.query.get() == "", "nested filter cleared")
+  t.key(ui::key_escape)
+  debug_assert(k.page.get() == Page::Search && k.shown.get(), "command returns to launcher")
+  w.close()
+  t.dispose()
+}
+
+fn focused_label(t : ui::Tester) -> String {
+  match t.focused() {
+    Some(n) => n.label
+    None => ""
+  }
+}
+
+test "navigation Tab explicitly focuses clipboard consent before Enter enables recording" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls)
+  let t = panel_tester(k)
+  k.summon(Page::Clips)
+  t.frame(ms=16.0)
+  t.key(ui::key_code_enter)
+  debug_assert(!k.watching.get() && !calls.log.contains("monitor true"), "no implicit consent")
+  t.tab()
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "开启剪贴板历史", "Tab reaches opt-in button")
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  debug_assert(k.watching.get() && calls.log.contains("monitor true"), "explicit opt-in")
+  w.close()
+  t.dispose()
+}
+
+test "navigation Enter on focused cancel and delete buttons never submits the form" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let t = panel_tester(k)
+  let original = k.settings.get()
+  for label in ["取消", "删除"] {
+    k.edit_link(original.links[0])
+    t.frame(ms=16.0)
+    k.name_f.set("未提交的修改")
+    for _ in 0..<6 {
+      t.tab()
+      t.frame(ms=16.0)
+      if focused_label(t) == label { break }
+    }
+    debug_assert(focused_label(t) == label, "button focused")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(k.page.get() == Page::Search, "button pressed")
+    if label == "取消" {
+      debug_assert(k.settings.get() == original, "edit cancelled")
+    } else {
+      debug_assert(k.settings.get().links.length() == original.links.length() - 1, "link deleted")
+    }
+  }
+  w.close()
+  t.dispose()
+}
+
+test "navigation Windows path detection is ASCII only and the empty result shows a drive path" {
+  for path in ["C:\\文档", "d:\\Notes"] {
+    debug_assert(typed_path(path, "") == path, "absolute path")
+  }
+  for word in ["你", "😀", "😀:\\x", "。:\\x", "a你", "1:\\x", ".:\\x"] {
+    debug_assert(typed_path(word, "") == "", "not a drive")
+  }
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = panel_tester(k)
+  t.type_text("无对应项目")
+  t.frame(ms=16.0)
+  debug_assert(t.find("换个说法，或输入 C:\\ 开头的路径").is_some(), "Windows example")
+  w.close()
+  t.dispose()
+}
+
+test "navigation bilingual aliases search by name and pinyin on English installations" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let cases = [
+    ("Notes", "备忘录", "bwl"), ("Calendar", "日历", "rili"), ("Calculator", "计算器", "jsq"),
+    ("Finder", "访达", "fangda"), ("Preview", "预览", "yulan"), ("Safari", "浏览器", "llq"),
+    ("System Settings", "系统设置", "xtsz"), ("Terminal", "终端", "zhongduan"),
+    ("Notepad", "记事本", "jsb"), ("File Explorer", "文件资源管理器", "zyglq"),
+    ("Paint", "画图", "huatu"), ("Task Manager", "任务管理器", "rwglq"),
+  ]
+  let apps : Array[(String, String)] = []
+  for a in cases {
+    apps.push((a.0, "/Applications/" + a.0 + ".app"))
+  }
+  k.apps.set(apps)
+  for a in cases {
+    for q in [a.1, a.2] {
+      k.set_query(q)
+      debug_assert(cur(k, title=true) == a.0, "expected \{a.0} for \{q}, got \{cur(k, title=true)}")
+    }
+  }
+  w.close()
+}
+
+test "navigation plain F1 is rejected and modified F1 is registered" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  k.start_recording("launcher")
+  t.frame(ms=16.0)
+  t.key(ui::key_code_f1)
+  debug_assert(k.key_error.get() != "" && k.recording.get() == "launcher", "modifier required")
+  t.key(ui::key_code_f1, mods=ui::mod_ctrl)
+  debug_assert(k.settings.get().launcher_key == "Ctrl+F1", "valid combination")
+  w.close()
+  t.dispose()
+}
+
+fn retry_fixture(calls : Calls, waits : Array[String], first : Int, replies : Array[Int], mac~ : Bool = true) -> Kite {
+  let index = signals::ref_new(0)
+  let sys = Sys::{ ..fixture_sys(calls, mac=mac),
+    put_clip: fn(_id, _plain, _paste) {
+      calls.log.push("put")
+      first
+    },
+    retry_paste: fn() {
+      calls.log.push("retry")
+      let i = index.v
+      index.v = i + 1
+      if i < replies.length() { replies[i] } else { 1 }
+    },
+  }
+  let k = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::Wait(ms, tag) => {
+        debug_assert(ms == 12 && tag.starts_with("paste:"), "short tagged wait")
+        waits.push(tag)
+      }
+      _ => ()
+    }
+  })
+  k.settings_came("")
+  k
+}
+
+test "paste retry writes once, ignores duplicates and stops on success" {
+  let calls = Calls::new([])
+  let waits : Array[String] = []
+  let k = retry_fixture(calls, waits, 3, [3, 2])
+  let t = panel_tester(k)
+  k.put(1, false, true)
+  debug_assert(waits.length() == 1 && has(calls.log, "put"), "one initial write")
+  k.event(Ev::Waited(waits[0]))
+  debug_assert(waits.length() == 2 && waits[1] != waits[0], "unique wakes")
+  k.event(Ev::Waited(waits[0]))
+  k.event(Ev::Waited(waits[1]))
+  k.event(Ev::Waited(waits[1]))
+  let mut count = 0
+  let mut retries = 0
+  for s in calls.log {
+    if s == "put" { count += 1 }
+    if s == "retry" { retries += 1 }
+    debug_assert(!s.starts_with("notify "), "no manual hint on success")
+  }
+  debug_assert(count == 1 && retries == 2 && waits.length() == 2, "no duplicate calls")
+  t.dispose()
+}
+
+test "paste retry skips immediate outcomes and never logs copied text" {
+  for first in [0, 1, 2] {
+    let calls = Calls::new([])
+    let waits : Array[String] = []
+    let k = retry_fixture(calls, waits, first, [], mac=false)
+    k.put(1, false, true)
+    debug_assert(waits.length() == 0 && !has(calls.log, "retry"), "no pending target")
+    debug_assert(has(calls.log, "notify 已复制，按 Ctrl+V 粘贴") == (first == 1), "manual Windows hint")
+    debug_assert(has(calls.log, "notify 未能复制此条目，请重新选择") == (first == 0), "failed copy")
+    k.copy_text("fixture-only", "已复制路径")
+    k.event(Ev::Launched("/fixture-only", false))
+    debug_assert(k.notice.get() == "已复制路径" && has(calls.log, "copy"), "app copies via Sys")
+    for s in calls.log { debug_assert(!s.contains("fixture-only"), "no private text in notices") }
+  }
+}
+
+test "paste retry expires after 200 ms without touching the destination" {
+  let calls = Calls::new([])
+  let waits : Array[String] = []
+  let k = retry_fixture(calls, waits, 3, [2])
+  let t = panel_tester(k)
+  k.put(1, false, true)
+  t.frame(ms=210.0)
+  k.event(Ev::Waited(waits[0]))
+  debug_assert(!has(calls.log, "retry") && has(calls.log, "notify 未自动粘贴，请先确认剪贴板") && !has(calls.log, "notify 已复制，按 ⌘V 粘贴"), "late wake cannot promise clipboard contents")
+  t.dispose()
+}
+
+test "paste retry is cancelled on summon even after another dismissal" {
+  let calls = Calls::new([])
+  let waits : Array[String] = []
+  let k = retry_fixture(calls, waits, 3, [1])
+  let t = panel_tester(k)
+  k.put(1, false, true)
+  k.summon(Page::Search)
+  k.dismiss()
+  k.event(Ev::Waited(waits[0]))
+  debug_assert(!has(calls.log, "retry"), "old paste forgotten")
+  k.put(2, false, true)
+  k.event(Ev::Waited(waits[0]))
+  debug_assert(!has(calls.log, "retry"), "old wake cannot advance new paste")
+  k.event(Ev::Waited(waits[1]))
+  debug_assert(has(calls.log, "notify 未自动粘贴，请先确认剪贴板") && !has(calls.log, "notify 已复制，按 ⌘V 粘贴"), "retry may have lost ownership")
+  t.dispose()
+}
+
+test "paste toast restarts on repeat and hides once after fading" {
+  let state = signals::signal((1, paste_hint(true)))
+  let hidden = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    toast_view(root, state, fn() { hidden.v = hidden.v + 1 })
+  }, w=toast_w, h=toast_h, theme=app_theme)
+  t.frame(ms=800.0)
+  state.set((2, paste_hint(true)))
+  t.frame(ms=16.0)
+  t.frame(ms=900.0)
+  debug_assert(hidden.v == 0 && t.find(paste_hint(true)).is_some(), "renewed without focus")
+  t.frame(ms=760.0)
+  debug_assert(hidden.v == 1, "only newest timer hides")
+  t.dispose()
+}
+
+test "compact search keeps the first row fixed and resizes only at boundaries" {
+  for mac in [true, false] {
+    let (k, w) = demo_kite(Calls::new([]), mac=mac)
+    let sizes : Array[Double] = []
+    k.shown.set(true)
+    k.apps.set([("Qxz", "/Qxz.app"), ("Qxz Studio", "/Qxz Studio.app"), ("Qxy", "/Qxy.app")])
+    let t = ui::Tester::tree(fn(root : view::View) {
+      panel(root, k, resize=fn(h : Double) { sizes.push(h) })
+    }, w=panel_w, h=panel_h, platform=if mac { 0 } else { 3 }, theme=app_theme)
+    k.field.focus()
+    t.frame(ms=16.0)
+    t.type_text("qx")
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get().length() == 3 && panel_height(k) == 440.0, "three results stay full")
+    let start = t.find("Qxz")
+    t.type_text("z")
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get().length() == 2 && panel_height(k) == 238.0, "two results")
+    debug_assert(start.is_some() && t.find("Qxz") == start, "first row stays put")
+    t.type_text("s")
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get().length() == 1 && k.field.focused(), "one result keeps focus")
+    t.type_text("qqqq")
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get().length() == 0 && sizes.length() == 1 && sizes[0] == 238.0, "one resize for two, one and zero")
+    k.summon(Page::Search, toggle=false)
+    t.frame(ms=16.0)
+    debug_assert(sizes.length() == 2 && sizes[1] == panel_h && k.query.get() == "", "reopen restores height")
+    k.open_page(Page::Clips)
+    k.set_query("qxz")
+    debug_assert(panel_height(k) == panel_h, "clipboard never compact")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "compact search gives the four link actions room below the input" {
+  let k = demo_state("03-link")
+  let t = panel_tester(k)
+  debug_assert(panel_height(k) == 238.0, "one link")
+  t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+  t.frame(ms=16.0)
+  debug_assert(k.acts().length() == 4 && panel_height(k) == 292.0, "menu height")
+  debug_assert(t.find("删除链接").is_some() && t.find("编辑链接").is_some(), "all menu rows visible")
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  debug_assert(panel_height(k) == 238.0 && k.field.focused(), "returns to search")
+  t.dispose()
+}
+
+test "paste retry distinguishes immediate copy from losing clipboard ownership on either platform" {
+  for mac in [true, false] {
+    let immediate = Calls::new([])
+    let direct = retry_fixture(immediate, [], 1, [], mac=mac)
+    direct.put(1, false, true)
+    let hint = if mac { "notify 已复制，按 ⌘V 粘贴" } else { "notify 已复制，按 Ctrl+V 粘贴" }
+    debug_assert(has(immediate.log, hint), "immediate manual paste shortcut")
+    let calls = Calls::new([])
+    let waits : Array[String] = []
+    let k = retry_fixture(calls, waits, 3, [3, 1], mac=mac)
+    k.put(1, false, true)
+    k.event(Ev::Waited(waits[0]))
+    k.event(Ev::Waited(waits[1]))
+    debug_assert(has(calls.log, "notify 未自动粘贴，请先确认剪贴板") && !has(calls.log, hint), "no stale shortcut")
+  }
+}

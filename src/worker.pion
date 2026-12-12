@@ -1,0 +1,81 @@
+// What runs off the render thread (`ui::Worker`): the system's apps listed, their icons read, an app launched, the
+// settings read and written. Cmd and Ev hold only immutable values (strings, bytes), so they pass between threads.
+
+import "codec"
+import "desktop"
+
+pub enum Cmd {
+  LoadSettings
+  SaveSettings(String)
+  LoadApps
+  Icon(String)
+  Launch(String)
+  /// Said back as `Waited(tag)` after `ms` (the smoke run's steps: a wake from outside, which reaches the app while
+  /// no window of it is on the screen).
+  Wait(Int, String)
+}
+
+pub enum Ev {
+  /// The kept settings' text ("" none yet).
+  Settings(String)
+  /// The apps, one `title \t path` a line.
+  Apps(String)
+  /// An app's icon, its PNG in base64 (bytes are not handed between threads).
+  Icon(String, String)
+  Launched(String, Bool)
+  Saved(Bool)
+  Waited(String)
+}
+
+/// Apps as one text (immutable across threads): `title \t path` a line, neither holding a tab or a line break.
+pub fn apps_text(apps : Array[(String, String)]) -> String {
+  let sb = StringBuilder::new()
+  for a in apps {
+    let (title, path) = a
+    if title.contains("\t") || title.contains("\n") || path.contains("\t") || path.contains("\n") {
+      continue
+    }
+    sb.write_string(title)
+    sb.write_string("\t")
+    sb.write_string(path)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+pub fn apps_of_text(text : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for line in text.split("\n") {
+    let parts = line.split("\t")
+    if parts.length() == 2 && parts[0] != "" && parts[1] != "" {
+      out.push((parts[0], parts[1]))
+    }
+  }
+  out
+}
+
+/// The worker of the real app: the desktop package's calls, each on this thread.
+pub fn handle_native(world : World, cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+  match cmd {
+    Cmd::LoadSettings => emit(Ev::Settings(desktop::load_settings()))
+    Cmd::SaveSettings(text) => emit(Ev::Saved(desktop::save_settings(text)))
+    Cmd::LoadApps => {
+      let apps : Array[(String, String)] = []
+      for a in desktop::applications() {
+        apps.push((a.title, a.path))
+      }
+      emit(Ev::Apps(apps_text(apps)))
+    }
+    Cmd::Icon(path) => {
+      let png = desktop::icon(path)
+      if png.length() > 0 {
+        emit(Ev::Icon(path, codec::base64(png)))
+      }
+    }
+    Cmd::Launch(path) => emit(Ev::Launched(path, desktop::launch(path)))
+    Cmd::Wait(ms, tag) => {
+      sleep_ms(world, ms)
+      emit(Ev::Waited(tag))
+    }
+  }
+}

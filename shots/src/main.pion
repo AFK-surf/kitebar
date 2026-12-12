@@ -1,0 +1,78 @@
+// The panel's pictures: `KITEBAR_SHOTS=<dir> pionc run shots` writes each page light and dark at 3x into <dir>.
+
+import "film"
+import "host"
+import "hostapi"
+import "kitebar"
+import "ui"
+import "view"
+
+pub fn main(_world : World) -> Int {
+  host::install()
+  let dir = if ui::env("KITEBAR_SHOTS") != "" { ui::env("KITEBAR_SHOTS") } else { "shots-out" }
+  let real_icons = hostapi::platform() == 0
+  let mut ok = true
+  let mode = ui::env("KITEBAR_FILM")
+  let pages = if mode == "only" { [] } else { kitebar::demo_pages() }
+  for page in pages {
+    for dark in [false, true] {
+      let k = kitebar::demo_state(page, real_icons=real_icons)
+      let path = dir + "/" + page + (if dark { "-dark" } else { "-light" }) + ".png"
+      let made = film::picture(
+        fn(root : view::View) { kitebar::panel(root, k) },
+        path=path,
+        w=kitebar::panel_w,
+        h=kitebar::panel_h,
+        // Same panel, Windows controls and key dispatch simulated by the offscreen Tester.
+        platform=if page.contains("windows-simulated") { 3 } else { 0 },
+        scale=3.0,
+        dark=dark,
+        at=400.0,
+        transparent=true,
+        theme=kitebar::app_theme,
+      )
+      hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
+      ok = ok && made
+    }
+  }
+  if mode != "only" {
+    for name in ["12-toast", "12-toast-windows-simulated", "12-toast-stopped"] {
+      let mac = !name.contains("windows-simulated")
+      for dark in [false, true] {
+        let path = dir + "/" + name + (if dark { "-dark" } else { "-light" }) + ".png"
+        let made = film::picture(
+          fn(root : view::View) { kitebar::demo_toast(root, mac, stopped=name == "12-toast-stopped") },
+          path=path, w=kitebar::toast_w, h=kitebar::toast_h, platform=if mac { 0 } else { 3 },
+          scale=3.0, dark=dark, at=300.0, transparent=true, theme=kitebar::app_theme,
+        )
+        hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
+        ok = ok && made
+      }
+    }
+  }
+  if mode == "1" || mode == "only" {
+    let k = kitebar::demo_state("01-suggestions", real_icons=real_icons)
+    let path = dir + "/Kitebar.mp4"
+    let script = [
+      "wait 650", "tapxy 118 28", "type b", "wait 140", "type w", "wait 140", "type l",
+      "until =备忘录", "wait 550", "key cmd+k", "until =在访达中显示", "wait 440",
+      "key down", "wait 480", "key escape", "wait 200", "key escape", "wait 460",
+      "tap =剪贴板历史", "until =开启剪贴板历史", "wait 640", "tap =开启剪贴板历史",
+      "until =最近复制", "wait 480", "key down", "wait 420", "key cmd+k",
+      "until =粘贴为纯文本", "wait 700", "key escape", "wait 280", "key escape", "wait 400",
+      "type gh", "wait 300", "key tab", "wait 240", "type invar", "until =invar", "wait 780",
+    ].join("\n")
+    let made = film::film(
+      fn(root : view::View) {
+        // H.264 has no alpha. Keep the panel top-aligned over a quiet backdrop.
+        root.ground(0x424956FFL) |> ignore
+        kitebar::panel(root, k)
+      },
+      script=script, out=path, w=kitebar::panel_w, h=kitebar::panel_h,
+      scale=3.0, fps=60, dark=true, theme=kitebar::app_theme,
+    )
+    hostapi::log((if made { "wrote " } else { "FAILED " }) + path)
+    ok = ok && made
+  }
+  if ok { 0 } else { 1 }
+}

@@ -1,0 +1,207 @@
+import "utf16"
+import "headless"
+
+pub struct Item {
+  pub id : String
+  pub title : String
+  pub subtitle : String
+  pub kind : String
+  pub count : Int
+  pub last : Int
+  priv label : String
+  priv detail : String
+  priv aliases : ImmArray[String]
+  priv spellings : ImmArray[ImmArray[String]]
+}
+
+// Truncate at a UTF-8 boundary before folding, decoding or allocating copies.
+fn bounded(s : String, cap : Int) -> String {
+  if s.length() <= cap {
+    return s
+  }
+  let mut end = cap
+  while end > 0 && (s.code_unit_at(end) & 0xC0) == 0x80 {
+    end = end - 1
+  }
+  s.slice(0, end)
+}
+
+pub fn item(id : String, title : String, subtitle : String, kind : String, keywords : Array[String], count : Int, last : Int) -> Item {
+  let name = bounded(title, 512)
+  let info = bounded(subtitle, 1024)
+  let label = utf16::to_lower(name.trim())
+  let aliases : Array[String] = []
+  // Match each name independently. A query cannot span two aliases or
+  // continue from the display name into an alias. Clip text stays literal.
+  let spellings : Array[ImmArray[String]] = []
+  if kind != "clip" {
+    let title_tokens = phonetics(bounded(label, 128))
+    if title_tokens.length() > 0 {
+      spellings.push(title_tokens)
+    }
+  }
+  let mut budget = if kind == "clip" { 4096 } else { 2048 }
+  for k in keywords {
+    if budget <= 0 || aliases.length() >= 32 {
+      break
+    }
+    let raw = bounded(k, budget)
+    let key = utf16::to_lower(raw.trim())
+    budget = budget - raw.length() - 1
+    aliases.push(key)
+    if kind == "app" && key != label {
+      let tokens = phonetics(bounded(key, 128))
+      if tokens.length() > 0 {
+        spellings.push(tokens)
+      }
+    }
+  }
+  Item::{
+    id, title: name, subtitle: info, kind, count, last, label,
+    detail: utf16::to_lower(info), aliases: aliases.to_imm(),
+    spellings: spellings.to_imm(),
+  }
+}
+
+// Invar command_score builds a memo table and recurses by query length.
+// Only admit short, non-contiguous candidates. No recursive scoring of clips.
+fn fuzzy(label : String, q : String) -> Double {
+  if label.length() > 64 || q.length() > 24 || q.length() > label.length() || q.length() < 2 {
+    return 0.0
+  }
+  let mut j = 0
+  for i in 0..<label.length() {
+    let b = label.code_unit_at(i)
+    if b == q.code_unit_at(j) || (b == 45 && q.code_unit_at(j) == 32) {
+      j = j + 1
+      if j == q.length() {
+        return headless::command_score(label, q)
+      }
+    }
+  }
+  0.0
+}
+
+fn score(it : Item, q : String, compact : String) -> Double {
+  if it.label == q {
+    return 10.0
+  }
+  let clip = it.kind == "clip"
+  let mut best = 0.0
+  if it.label.starts_with(q) {
+    best = 8.0
+  } else if it.label.index_of(q) >= 0 {
+    best = 6.0
+  }
+  for key in it.aliases {
+    if !clip && key == q {
+      return 9.0
+    }
+    if !clip && best < 7.5 && key.starts_with(q) {
+      best = 7.5
+    } else if best < 4.0 && key.index_of(q) >= 0 {
+      best = 4.0
+    }
+  }
+  if best < 7.0 {
+    for tokens in it.spellings {
+      let py = phonetic_score(tokens, compact)
+      if py == 7.0 {
+        return py
+      }
+      if py > best {
+        best = py
+      }
+    }
+  }
+  if best > 0.0 {
+    return best
+  }
+  if it.detail.index_of(q) >= 0 {
+    return 2.0
+  }
+  if !clip {
+    best = fuzzy(it.label, q)
+    for key in it.aliases {
+      let f = fuzzy(key, q)
+      if f > best {
+        best = f
+      }
+    }
+  }
+  best
+}
+
+// A doubling of use buys one additional action of recency, at most four.
+// Text relevance stays primary. A blank query always opens in recency order.
+fn history(it : Item) -> Int64 {
+  let mut n = it.count
+  let mut bonus = 0
+  while n >= 2 && bonus < 4 {
+    n = n / 2
+    bonus = bonus + 1
+  }
+  it.last.to_int64() + bonus.to_int64()
+}
+
+fn better(a : Item, x : Double, b : Item, y : Double, recent : Bool) -> Bool {
+  if x != y {
+    return x > y
+  }
+  if !recent {
+    let first = history(a)
+    let second = history(b)
+    if first != second {
+      return first > second
+    }
+  }
+  if a.last != b.last {
+    return a.last > b.last
+  }
+  a.count > b.count
+}
+
+// Keep just the visible top results, inserting after equal keys so input order
+// breaks ties. Empty queries skip all text work and use only usage history.
+pub fn search(items : Array[Item], query : String, limit : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  if limit <= 0 || query.length() > 8192 {
+    return out
+  }
+  let q = utf16::to_lower(query.trim())
+  let compact = q.replace(" ", "").replace("-", "")
+  let scores : Array[Double] = []
+  for i, it in items {
+    let rank = if q == "" { 1.0 } else { score(it, q, compact) }
+    if rank <= 0.0 {
+      continue
+    }
+    let n = out.length()
+    if n == limit && !better(it, rank, items[out[n - 1]], scores[n - 1], q == "") {
+      continue
+    }
+    let mut lo = 0
+    let mut hi = n
+    while lo < hi {
+      let mid = (lo + hi) / 2
+      if better(it, rank, items[out[mid]], scores[mid], q == "") {
+        hi = mid
+      } else {
+        lo = mid + 1
+      }
+    }
+    if n < limit {
+      out.push(i)
+      scores.push(rank)
+    }
+    let mut pos = out.length() - 1
+    while pos > lo {
+      out[pos] = out[pos - 1]
+      scores[pos] = scores[pos - 1]
+      pos = pos - 1
+    }
+    out[lo] = i
+    scores[lo] = rank
+  }
+  out
+}

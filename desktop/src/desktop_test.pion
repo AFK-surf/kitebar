@@ -1,0 +1,15 @@
+test "unregistered targets cannot be opened or loaded as icons" {
+  debug_assert(!launch("https://example.com"), "unexpected launch")
+  debug_assert(icon("unknown").length() == 0, "unexpected icon")
+}
+
+test "an empty history does not touch the system clipboard" {
+  debug_assert(monitor(false), "monitor starts stopped")
+  debug_assert(clips().length() == 0, "history starts empty")
+  delete_clip(-1)
+  clear_clips()
+  debug_assert(preview(1).length() == 0, "unexpected image")
+  debug_assert(put_clip(1, false, true) == 0, "unexpected restore")
+  debug_assert(retry_paste() == 1, "unexpected pending paste")
+  debug_assert(!copy_text(""), "empty text must not clear clipboard")
+}

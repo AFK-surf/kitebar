@@ -1,0 +1,201 @@
+"""Build and package the native app with the same pinned compiler on both hosts."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "out"
+HOST = ROOT.parent / "invar" / "packages" / "host"
+PIN = "413204a153e1511a0d34b83ef392b3a3889d9fbf"
+RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-4"
+RUNTIME_SHA256 = "e79a5346dc62dc1487f84ca03766a3362d8dee3212c3b2073388ea8ca55884bd"
+ARCHIVES = {
+    "darwin": ("darwin-arm64.tar.gz", "cbc940672266044da34f98d3a57e51038d9afed19806bb7959fb0e19840450af"),
+    "win32": ("windows-x86_64.zip", "827db6df14fb1b73113f058de37ab925c4c98529f2c54c7b6faf56315b2f95a4"),
+}
+WIN_LIBS = ["user32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "uuid.lib",
+            "windowscodecs.lib", "shlwapi.lib"]
+
+
+def run(*args, **options):
+    print("+", *args, flush=True)
+    subprocess.run(args, check=True, **options)
+
+
+def verified_file(name, url, digest):
+    path = OUT / name
+    if not path.exists():
+        with tempfile.TemporaryDirectory(dir=OUT) as temp:
+            download = Path(temp) / name
+            run("curl", "-fsSL", "--retry", "2", "-o", download, url)
+            download.replace(path)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        path.unlink()
+        raise SystemExit(f"Incorrect checksum for {name}")
+    return path
+
+
+def compiler(folder, system):
+    suffix, digest = ARCHIVES[system]
+    name = f"pion-{PIN}-{suffix}"
+    archive = verified_file(name, f"{RELEASE}/{name}", digest)
+    shutil.unpack_archive(archive, folder)
+    home, = Path(folder).iterdir()
+    return home
+
+
+def mac_runtime(home):
+    # The shipped archives target macOS 15.8. Use the matching sources and
+    # upstream builder in a sibling scratch directory, leaving Pion intact.
+    builder = verified_file(f"pion-{PIN}-build-runtime.sh",
+                            f"https://raw.githubusercontent.com/AFK-surf/pion/{PIN}/scripts/build-runtime.sh",
+                            RUNTIME_SHA256)
+    work = home.parent / "mac-runtime"
+    script = work / "scripts/build-runtime.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(builder, script)
+    (work / "runtime").symlink_to(home / "share/pion/runtime", target_is_directory=True)
+    lib = work / "lib"
+    # Pion's size gate needs check-example-size.sh from its source tree.
+    run("sh", script, "--out-dir", lib, "--simd", "--no-size-gate")
+    os.environ.update(PION_RT_LIB=str(lib / "libpionrt.a"),
+                      PION_RT_SIMD_LIB=str(lib / "libpionrt_simd.a"))
+
+
+def configure(home, windows):
+    for key in ("PION_RT_LIB", "PION_RT_SIMD_LIB", "PION_RT_EXTRA_CFLAGS", "PION_SRC", "PION_QBE"):
+        os.environ.pop(key, None)
+    if not windows:
+        os.environ["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
+        mac_runtime(home)
+        return home / "bin/pionc"
+
+    # Use the SDK from the x64 VS developer environment. Leave PION_RT_LIB
+    # unset so pionc builds the MSVC runtime object from share/pion/runtime.
+    llvm = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LLVM/bin"
+    os.environ.update(CC=str(llvm / "clang.exe"), CXX=str(llvm / "clang++.exe"),
+                      PION_WIN_ABI="msvc", CPATH=str(home / "share/pion/runtime"),
+                      PATH=str(llvm) + os.pathsep + os.environ["PATH"])
+    if not (llvm / "clang.exe").is_file() or not os.environ.get("INCLUDE"):
+        raise SystemExit("Use the VS 2022 x64 developer prompt with LLVM installed.")
+    # Windows' system bash.exe may be a WSL launcher. Use Git for Windows.
+    git_bash = Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
+    run(git_bash, (HOST / "tools/fetch-webview2.sh").as_posix())
+    return home / "bin/pionc.exe"
+
+
+def licenses(home, destination):
+    shutil.copytree("packaging/notices", destination)
+    shutil.copy2("engine/LICENSE.unicode", destination)
+    for name, src in [("invar", ROOT.parent / "invar"), ("pion", home)]:
+        dst = destination / name
+        dst.mkdir()
+        for file in ["LICENSE", "THIRD_PARTY_NOTICES.md"]:
+            shutil.copy2(src / file, dst)
+        if (src / "LICENSES").exists():
+            shutil.copytree(src / "LICENSES", dst / "LICENSES")
+
+
+def tests(pionc, windows):
+    run(pionc, "test", "engine")
+    run(pionc, "test", "desktop")
+    run(pionc, "test", ".", env=dict(os.environ, MBUI_NO_SINGLE_INSTANCE="1"))
+    if windows:
+        cc = ["clang", "-D_CRT_SECURE_NO_WARNINGS"]
+        run(*cc, "-fsyntax-only", "desktop/native/win.c")
+        run(*cc, "desktop/tests/win_test.c", "-o", "out/win_test.exe", *WIN_LIBS)
+        run(OUT / "win_test.exe")
+    else:
+        run("clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "desktop/tests/mac_test.m",
+            "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ImageIO",
+            "-o", "out/mac_test")
+        run(OUT / "mac_test")
+
+
+def verify_windows(exe):
+    data = exe.read_bytes()
+    pe = struct.unpack_from("<I", data, 60)[0]
+    if data[pe:pe + 6] != b"PE\0\0\x64\x86" or struct.unpack_from("<H", data, pe + 24 + 68)[0] != 2:
+        raise SystemExit("Expected an x64 GUI executable")
+    if b"MBUI_APP_ID=surf.afk.kitebar" not in data or "MBUI_ENV".encode("utf-16le") not in data:
+        raise SystemExit("Missing application identity resource")
+    imports = subprocess.check_output(["dumpbin", "/nologo", "/dependents", exe], text=True, errors="replace")
+    libraries = [line.strip().lower() for line in imports.splitlines() if line.strip().lower().endswith(".dll")]
+    if not libraries:
+        raise SystemExit("No DLL imports reported by dumpbin")
+    for dll in libraries:
+        print("Import", dll)
+        # SDK runners can have redistributables absent from a fresh Windows.
+        if dll.startswith(("vcruntime", "msvcp1", "concrt", "libgcc", "libstdc++", "libwinpthread", "webview2loader")):
+            raise SystemExit(f"Unexpected runtime DLL dependency: {dll}")
+        if not dll.startswith(("api-ms-", "ext-ms-")) and not (Path(os.environ["SystemRoot"]) / "System32" / dll).is_file():
+            raise SystemExit(f"Non-system DLL dependency: {dll}")
+
+
+def smoke(exe, windows):
+    # A clean hosted runner only. The observer sees window bounds and the
+    # child PID, never keystrokes, accessibility data, or clipboard contents.
+    observer = OUT / ("observe.exe" if windows else "observe")
+    libs = ["user32.lib", "dwmapi.lib"] if windows else ["-framework", "CoreGraphics", "-framework", "CoreFoundation"]
+    run("clang", "scripts/observe.c", "-o", observer, *libs)
+    child = subprocess.Popen([exe], env=dict(os.environ, KITEBAR_SMOKE="1"))
+    try:
+        run(observer, str(child.pid), timeout=18)
+        if child.wait(timeout=6) != 0:
+            raise SystemExit("Launcher exited unsuccessfully")
+    finally:
+        if child.pid > 0 and child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--ci", action="store_true", help="test and smoke on a clean hosted CI runner")
+    ci = args.parse_args().ci
+    windows = sys.platform == "win32"
+    if (sys.platform, platform.machine().lower()) not in {("darwin", "arm64"), ("win32", "amd64")}:
+        raise SystemExit("Supported build hosts: macOS Apple Silicon and Windows x64")
+    if ci and os.environ.get("GITHUB_ACTIONS") != "true":
+        raise SystemExit("--ci is for GitHub Actions only")
+    os.chdir(ROOT)
+    OUT.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=OUT) as folder:
+        home = compiler(folder, sys.platform)
+        pionc = configure(home, windows)
+        if ci:
+            tests(pionc, windows)
+        bundle = OUT / ("windows" if windows else "Kitebar.app")
+        if bundle.exists():
+            shutil.rmtree(bundle)
+        exe = bundle / ("Kitebar.exe" if windows else "Contents/MacOS/Kitebar")
+        exe.parent.mkdir(parents=True)
+        run(pionc, "build", "--release", ".", "-o", exe)
+        if windows:
+            verify_windows(exe)
+            licenses(home, bundle / "Licenses")
+            shutil.make_archive(str(OUT / "Kitebar-Windows-x64"), "zip", bundle)
+        else:
+            licenses(home, bundle / "Contents/Resources/Licenses")
+            run("bash", "scripts/package-mac.sh")
+        if ci:
+            check = Path(folder) / "unpacked"
+            if windows:
+                shutil.unpack_archive(OUT / "Kitebar-Windows-x64.zip", check)
+                app = check / "Kitebar.exe"
+            else:
+                run("ditto", "-x", "-k", OUT / "Kitebar-macOS-arm64.zip", check)
+                run("codesign", "--verify", "--strict", check / "Kitebar.app")
+                app = check / "Kitebar.app/Contents/MacOS/Kitebar"
+            smoke(app, windows)
+
+
+if __name__ == "__main__":
+    main()

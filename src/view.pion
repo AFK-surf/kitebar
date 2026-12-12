@@ -1,0 +1,842 @@
+// The panel: one view, the same in the app's window and in the offscreen pictures. A large search field over the
+// results (each its real icon, its title, a few words of what it is and a small word of its kind), the selected row
+// on a quiet bar, the key hints at the foot, the action menu over its right corner; the clipboard's history, a quick
+// link's form and the settings shown in the same frame.
+
+import "icons"
+import "paint"
+import "signals"
+import "ui"
+import "utf16"
+import "view"
+
+pub let panel_w : Double = 680.0
+
+pub let panel_h : Double = 440.0
+
+/// The panel's colours, light or dark as the system is.
+struct Pal {
+  ground : Int64
+  edge : Int64
+  ink : Int64
+  muted : Int64
+  faint : Int64
+  line : Int64
+  bar : Int64
+  tile : Int64
+  cap : Int64
+  cap_edge : Int64
+  accent : Int64
+  danger : Int64
+  menu : Int64
+  menu_edge : Int64
+  field : Int64
+  field_edge : Int64
+}
+
+let light_pal : Pal = Pal::{
+  ground: 0xFBFBFCFFL,
+  edge: 0x00000024L,
+  ink: 0x1D1D20FFL,
+  muted: 0x60606AFFL,
+  faint: 0x666670FFL,
+  line: 0x0000000FL,
+  bar: 0x1E1E2412L,
+  tile: 0x1E1E240BL,
+  cap: 0x1E1E240DL,
+  cap_edge: 0x1E1E2414L,
+  accent: 0x2F55E8FFL,
+  danger: 0xD93A3AFFL,
+  menu: 0xFFFFFFFFL,
+  menu_edge: 0x0000001FL,
+  field: 0xFFFFFFFFL,
+  field_edge: 0x0000001CL,
+}
+
+let dark_pal : Pal = Pal::{
+  ground: 0x1D1E21FFL,
+  edge: 0xFFFFFF1FL,
+  ink: 0xF1F1F4FFL,
+  muted: 0xB7B7BFFFL,
+  faint: 0xACACB6FFL,
+  line: 0xFFFFFF12L,
+  bar: 0xFFFFFF14L,
+  tile: 0xFFFFFF0FL,
+  cap: 0xFFFFFF10L,
+  cap_edge: 0xFFFFFF17L,
+  accent: 0x829CFFFFL,
+  danger: 0xFF6B6BFFL,
+  menu: 0x28292DFFL,
+  menu_edge: 0xFFFFFF1FL,
+  field: 0x26272BFFL,
+  field_edge: 0xFFFFFF1AL,
+}
+
+fn pal() -> Pal {
+  if ui::tree_theme().dark { dark_pal } else { light_pal }
+}
+
+fn look(size : Double, weight~ : Int = 400) -> view::WordsLook {
+  view::WordsLook::of(size, weight=weight).one_line()
+}
+
+/// Kitebar's mark: the paper kite of its icon, drawn small in its blues.
+fn brand_mark(parent : view::View, size : Double) -> Unit {
+  let k = size / 520.0
+  let pt = fn(xs : Array[Double]) -> Array[Double] {
+    let out : Array[Double] = []
+    for i in 0..<xs.length() {
+      out.push((xs[i] - (if i % 2 == 0 { 255.0 } else { 240.0 })) * k)
+    }
+    out
+  }
+  parent.box(fn(m : view::View) {
+    m.width(size).height(size).rigid()
+    m.shapes(fn() {
+      let dark = ui::tree_theme().dark
+      [
+        paint::shape_of([(pt([269.0, 453.0, 737.0, 253.0, 771.0, 256.0, 550.0, 470.0, 441.0, 637.0]), true)], fill=if dark { 0xE6EEFFFFL } else { 0x2F55E8FFL }),
+        paint::shape_of([(pt([771.0, 256.0, 638.0, 725.0, 609.0, 745.0, 441.0, 637.0, 513.0, 467.0]), true)], fill=0x3FCFE4FFL),
+        paint::shape_of([(pt([269.0, 453.0, 546.0, 465.0, 441.0, 637.0]), true)], fill=0x3997F9FFL),
+      ]
+    })
+  })
+}
+
+/// A key's cap, as small as the words beside it.
+fn keycap(parent : view::View, text : String) -> Unit {
+  parent.box(fn(c : view::View) {
+    c.padding((5.0, 1.0, 5.0, 1.0))
+      .min_width(18.0)
+      .lies_along(view::Lies::Middle)
+      .radius(4.0)
+      .ground(fn() { pal().cap })
+      .edge(fn() { (1.0, pal().cap_edge) })
+    c.box(fn(w : view::View) {
+      w.max_width(90.0).words(text, look=look(11.0, weight=500)).ellipsis_past(true).ink(fn() { pal().muted })
+    })
+  })
+}
+
+/// A key's hint at the foot: its words and its caps.
+fn hint(parent : view::View, words : () -> String, caps : () -> Array[String]) -> Unit {
+  parent.box(fn(h : view::View) {
+    h.row(true).gap(5.0).align_items(view::Along::Middle)
+    h.box(fn(w : view::View) {
+      w.words(words, look=look(12.0)).ink(fn() { pal().muted })
+    })
+    h.each(caps, fn(c : String) { c }, fn(v : view::View, c : signals::Signal[String]) {
+      keycap(v, c.get())
+    }, at_once=true)
+  })
+}
+
+fn button(parent : view::View, label : String, on : () -> Unit, primary~ : Bool = false, danger~ : Bool = false) -> Unit {
+  parent.box(fn(b : view::View) {
+    b.padding((12.0, 5.0, 12.0, 5.0))
+      .radius(6.0)
+      .rigid()
+      .ground(fn() {
+        let p = pal()
+        if primary { p.accent } else if b.pointed() { p.bar } else { p.tile }
+      })
+      .says(Some(view::said(view::Role::Button, label=label)))
+      .focusable(true).focus_ring_theme()
+      .on_press(on)
+    b.box(fn(w : view::View) {
+      w.words(label, look=look(13.0, weight=500))
+        .ink(fn() {
+          let p = pal()
+          if primary { if ui::tree_theme().dark { 0x101630FFL } else { 0xFFFFFFFFL } } else if danger { p.danger } else { p.ink }
+        })
+    })
+  }) |> ignore
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Only change size at a result-count boundary or when opening the menu.
+/// The search field stays mounted through every resize.
+fn panel_height(k : Kite) -> Double {
+  if k.page.get() == Page::Search && k.query.get().trim() != "" && k.rows.get().length() <= 2 {
+    if k.actions_open.get() { 292.0 } else { 238.0 }
+  } else {
+    panel_h
+  }
+}
+
+/// A fixed canvas for film, the exact window bounds in production.
+pub fn panel(root : view::View, k : Kite, resize? : (Double) -> Unit) -> Unit {
+  match resize {
+    Some(apply) => root.reacts(fn() { panel_height(k) }, apply, at_start=false)
+    None => ()
+  }
+  root.box(fn(surface : view::View) {
+    surface.width(panel_w).height(fn() { Some(panel_height(k)) }).rigid()
+    panel_surface(surface, k)
+  }) |> ignore
+}
+
+fn panel_surface(root : view::View, k : Kite) -> Unit {
+  root
+    .radius(12.0)
+    .clips(true)
+    .ground(fn() { pal().ground })
+    .edge(fn() { (1.0, pal().edge) })
+    .on_key_first(fn(key : view::Key) { k.loaded.get() && k.key(key.code, key.mods) })
+  root.pick(fn() { k.loaded.get() }, fn(content : view::View, ready : Bool) {
+    content.fill()
+    if ready {
+      panel_content(content, k)
+    } else {
+      content.lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+      content.box(fn(w : view::View) {
+        w.words("正在读取设置…", look=look(14.0)).ink(fn() { pal().muted })
+      })
+    }
+  }, at_once=true)
+}
+
+fn panel_content(root : view::View, k : Kite) -> Unit {
+  top_bar(root, k)
+  root.box(fn(line : view::View) {
+    line.height(1.0).rigid().ground(fn() { pal().line })
+  })
+  root.box(fn(body : view::View) {
+    body.fill()
+    body.pick(fn() { k.page.get() }, fn(v : view::View, page : Page) {
+      v.fill()
+      match page {
+        Page::Search | Page::Clips => results(v, k)
+        Page::LinkForm => link_form(v, k)
+        Page::Settings => settings_page(v, k)
+      }
+    }, at_once=true)
+  })
+  root.box(fn(line : view::View) {
+    line.height(1.0).rigid().ground(fn() { pal().line })
+  })
+  foot(root, k)
+  root.show(fn() { k.actions_open.get() }, fn(m : view::View) {
+    action_menu(m, k)
+  }, at_once=true)
+}
+
+fn top_bar(root : view::View, k : Kite) -> Unit {
+  root.box(fn(bar : view::View) {
+    bar
+      .row(true)
+      .height(58.0)
+      .rigid()
+      .padding((20.0, 0.0, 16.0, 0.0))
+      .gap(12.0)
+      .align_items(view::Along::Middle)
+    bar.box(fn(lead : view::View) {
+      lead.width(20.0).height(20.0).rigid().lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+      lead.pick(fn() { k.page.get() == Page::Search || k.page.get() == Page::Clips }, fn(v : view::View, searching : Bool) {
+        if searching {
+          icons::icon_node(v, "search", size=19.0, ink=fn() { pal().muted }) |> ignore
+        } else {
+          v.box(fn(back : view::View) {
+            back
+              .says(Some(view::said(view::Role::Button, label="返回")))
+              .on_press(fn() { k.open_page(Page::Search) })
+            icons::icon_node(back, "chevron-left", size=19.0, ink=fn() { pal().muted }) |> ignore
+          })
+        }
+      }, at_once=true)
+    })
+    bar.box(fn(mid : view::View) {
+      mid.fill().align_items(view::Along::Start).lies_along(view::Lies::Middle)
+      // (the search field on the pages that search, given the keys as it is made again on coming back to them)
+      mid.pick(fn() { k.page.get() }, fn(fbox : view::View, page : Page) {
+        if page != Page::Search && page != Page::Clips {
+          return
+        }
+        let f = ui::field(
+          fbox,
+          k.field,
+          placeholder_by=fn() {
+            if k.page.get() == Page::Clips { "搜索剪贴板历史…" } else { "搜索应用、命令和快捷链接…" }
+          },
+          font_size=20.0,
+          leaves=if page == Page::Search { [ui::key_tab] } else { [] },
+          max_lines=1,
+          colors_by=fn() {
+            let p = pal()
+            (p.ink, p.faint, p.accent)
+          },
+          enter_sends=true,
+          edited=fn(s : String) { k.set_query(s) },
+          submitted=fn(_s : String) { () },
+          label="搜索",
+        )
+        f.reacts(fn() { k.shown.get() }, fn(shown : Bool) {
+          if shown {
+            k.field.focus()
+          }
+        })
+      }, at_once=true)
+      mid.show(fn() { k.page.get() == Page::LinkForm || k.page.get() == Page::Settings }, fn(t : view::View) {
+        t.words(
+          fn() {
+            if k.page.get() == Page::Settings {
+              "设置"
+            } else if k.editing.get() == "" {
+              "新建快捷链接"
+            } else {
+              "编辑快捷链接"
+            }
+          },
+          look=look(17.0, weight=500),
+        ).ink(fn() { pal().ink })
+      }, at_once=true)
+    })
+    bar.show(fn() { k.page.get() == Page::Clips }, fn(chip : view::View) {
+      chip
+        .row(true)
+        .gap(6.0)
+        .padding((8.0, 3.0, 9.0, 3.0))
+        .radius(6.0)
+        .align_items(view::Along::Middle)
+        .rigid()
+        .ground(fn() { pal().tile })
+      icons::icon_node(chip, "copy", size=13.0, ink=fn() { pal().muted }) |> ignore
+      chip.box(fn(w : view::View) {
+        w.words("剪贴板", look=look(12.0, weight=500)).ink(fn() { pal().muted })
+      })
+    }, at_once=true)
+  })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Results
+
+fn results(v : view::View, k : Kite) -> Unit {
+  v.padding((8.0, 6.0, 8.0, 6.0))
+  v.pick(
+    fn() {
+      if k.page.get() == Page::Clips && !k.settings.get().clip_on {
+        1
+      } else if k.rows.get().length() == 0 {
+        2
+      } else {
+        0
+      }
+    },
+    fn(b : view::View, which : Int) {
+      b.fill()
+      match which {
+        1 => clips_off(b, k)
+        2 => empty(b, k)
+        _ => list(b, k)
+      }
+    },
+    at_once=true,
+  )
+}
+
+fn list(v : view::View, k : Kite) -> Unit {
+  v.box(fn(head : view::View) {
+    head.row(true).height(26.0).rigid().padding((10.0, 0.0, 10.0, 0.0)).align_items(view::Along::Middle)
+    head.box(fn(w : view::View) {
+      w.fill().words(
+        fn() {
+          if k.page.get() == Page::Clips {
+            "最近复制"
+          } else if k.query.get().trim() == "" {
+            "建议"
+          } else {
+            "结果"
+          }
+        },
+        look=look(12.0, weight=500),
+      ).ink(fn() { pal().faint })
+    })
+    head.box(fn(w : view::View) {
+      w.words(
+        fn() {
+          if k.page.get() == Page::Clips {
+            if !k.watching.get() { "未在记录" } else { "\{k.clips.get().length()} 条，仅保存在内存中" }
+          } else {
+            ""
+          }
+        },
+        look=look(12.0),
+      ).ink(fn() { pal().faint })
+    })
+  })
+  v.box(fn(rows : view::View) {
+    // (a wheel or a trackpad moves the rows shown a row at a time, what is turned kept till it makes one)
+    let turned = signals::ref_new(0.0)
+    rows.fill().gap(2.0).clips(true)
+    rows.on_wheel(fn(w : view::Wheel) {
+      turned.v = turned.v + w.dy
+      let step = 46.0
+      while turned.v >= step {
+        turned.v = turned.v - step
+        k.scroll_by(1)
+      }
+      while turned.v <= -step {
+        turned.v = turned.v + step
+        k.scroll_by(-1)
+      }
+    }) |> ignore
+    rows.each(
+      fn() {
+        let all = k.rows.get()
+        let top = k.top.get()
+        let out : Array[(Int, Row)] = []
+        for i in top..<all.length() {
+          if i >= top + visible_rows {
+            break
+          }
+          out.push((i, all[i]))
+        }
+        out
+      },
+      fn(e : (Int, Row)) { e.1.id },
+      fn(rv : view::View, e : signals::Signal[(Int, Row)]) { row(rv, k, e) },
+      at_once=true,
+    )
+  })
+}
+
+fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
+  let r = fn() { e.get().1 }
+  let on = fn() { k.selected.get() == e.get().0 }
+  rv
+    .row(true)
+    .height(44.0)
+    .rigid()
+    .padding((10.0, 0.0, 12.0, 0.0))
+    .gap(12.0)
+    .radius(8.0)
+    .align_items(view::Along::Middle)
+    .ground(fn() { if on() { pal().bar } else if rv.pointed() { pal().tile } else { 0L } })
+    .says(fn() { Some(view::said(view::Role::Button, label=r().title, selected=on())) })
+    .on_press(fn() {
+      k.select(e.get().0)
+      k.choose("default")
+    })
+  rv.reacts(fn() { r().image }, fn(key : String) { k.want_picture(key) })
+  item_icon(rv, k, r)
+  rv.box(fn(words : view::View) {
+    words.row(true).fill().gap(8.0).lines_up_baseline(true)
+    words.box(fn(t : view::View) {
+      t.shrink(1.0).min_width(0.0)
+        .words(fn() { r().title }, look=look(14.0))
+        .ellipsis_past(true)
+        .ink(fn() { pal().ink })
+    })
+    words.box(fn(s : view::View) {
+      s.shrink(100.0).min_width(0.0)
+        .words(fn() { r().subtitle }, look=look(13.0))
+        .ellipsis_past(true)
+        .ink(fn() { pal().faint })
+    })
+  })
+  rv.show(fn() { r().hint != "" }, fn(h : view::View) {
+    keycap(h, signals::untracked(fn() { r().hint }))
+  }, at_once=true)
+  rv.box(fn(tag : view::View) {
+    tag.rigid().words(fn() { r().tag }, look=look(12.0)).ink(fn() { pal().faint })
+  })
+}
+
+/// A row's icon: the app's own picture where it is there, else its kind's symbol on a quiet tile.
+fn item_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
+  parent.box(fn(slot : view::View) {
+    slot.width(26.0).height(26.0).rigid()
+    slot.pick(
+      fn() {
+        let _ = k.icons.get()
+        let key = r().image
+        key != "" && ui::has_image(key)
+      },
+      fn(v : view::View, has : Bool) {
+        let kind = signals::untracked(fn() { r().kind })
+        if has {
+          v.box(fn(img : view::View) {
+            img.width(26.0).height(26.0).radius(if kind == "clip" { 5.0 } else { 0.0 })
+              .image(fn() { Some((r().image, "", 104)) })
+          })
+        } else {
+          v.box(fn(tile : view::View) {
+            tile.width(26.0).height(26.0).radius(7.0).lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+              .ground(fn() { pal().tile })
+            if kind == "app" {
+              tile.box(fn(w : view::View) {
+                w.words(fn() { initial(r().title) }, look=look(13.0, weight=600)).ink(fn() { pal().muted })
+              })
+            } else {
+              icons::icon_node(tile, signals::untracked(fn() { r().icon }), size=15.0, ink=fn() { pal().muted }) |> ignore
+            }
+          })
+        }
+      },
+      at_once=true,
+    )
+  })
+}
+
+fn initial(title : String) -> String {
+  if title == "" {
+    return "·"
+  }
+  let (_, next) = utf16::cursor_step(title, 0)
+  utf16::to_upper(title.slice(0, next))
+}
+
+fn empty(v : view::View, k : Kite) -> Unit {
+  v.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(6.0)
+  v.box(fn(w : view::View) {
+    w.words(
+      fn() { if k.page.get() == Page::Clips { if k.query.get() == "" { "还没有复制过的内容" } else { "没有匹配的条目" } } else { "没有匹配的结果" } },
+      look=look(14.0, weight=500),
+    ).ink(fn() { pal().muted })
+  })
+  v.box(fn(w : view::View) {
+    w.words(
+      fn() {
+        if k.page.get() == Page::Clips {
+          if !k.watching.get() { "记录已暂停，可在操作菜单中继续" } else { "开启后复制的文字、链接和图片会出现在这里" }
+        } else {
+          if k.sys.mac { "换个说法，或输入 / 开头的路径" } else { "换个说法，或输入 C:\\ 开头的路径" }
+        }
+      },
+      look=look(13.0),
+    ).ink(fn() { pal().faint })
+  })
+}
+
+fn clips_off(v : view::View, k : Kite) -> Unit {
+  v.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(10.0).padding((48.0, 0.0, 48.0, 8.0))
+  v.box(fn(t : view::View) {
+    t.width(40.0).height(40.0).radius(10.0).lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+      .ground(fn() { pal().tile })
+    icons::icon_node(t, "copy", size=20.0, ink=fn() { pal().muted }) |> ignore
+  })
+  v.box(fn(w : view::View) {
+    w.words("剪贴板历史未开启", look=look(15.0, weight=600)).ink(fn() { pal().ink })
+  })
+  v.box(fn(w : view::View) {
+    w.words(
+      "只记录开启后复制的内容。最多保留 100 条，退出 Kitebar 时清空。",
+      look=view::WordsLook::of(13.0, wrap=true, line=20.0),
+    ).words_centered(true).ink(fn() { pal().muted })
+  })
+  v.box(fn(gap : view::View) { gap.height(4.0) })
+  button(v, "开启剪贴板历史", fn() { k.enable_clips() }, primary=true)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Foot
+
+fn foot(root : view::View, k : Kite) -> Unit {
+  root.box(fn(f : view::View) {
+    f.row(true).height(40.0).rigid().padding((14.0, 0.0, 12.0, 0.0)).gap(14.0).align_items(view::Along::Middle)
+    f.box(fn(left : view::View) {
+      left.row(true).fill().gap(8.0).align_items(view::Along::Middle)
+      brand_mark(left, 16.0)
+      left.box(fn(w : view::View) {
+        w.shrink(1.0).min_width(0.0)
+          .words(fn() { if k.notice.get() != "" { k.notice.get() } else if k.key_error.get() != "" { k.key_error.get() } else { "Kitebar" } }, look=look(12.0, weight=500))
+          .ellipsis_past(true)
+          .ink(fn() { if k.notice.get() == "" && k.key_error.get() != "" { pal().danger } else if k.notice.get() != "" { pal().ink } else { pal().muted } })
+      })
+    })
+    f.show(fn() { primary_words(k) != "" }, fn(h : view::View) {
+      hint(h, fn() { primary_words(k) }, fn() { if k.sys.mac { ["↵"] } else { ["Enter"] } })
+    }, at_once=true)
+    f.show(fn() { primary_words(k) != "" && actions_hinted(k) }, fn(sep : view::View) {
+      sep.width(1.0).height(14.0).ground(fn() { pal().line })
+    }, at_once=true)
+    f.show(fn() { actions_hinted(k) }, fn(h : view::View) {
+      hint(h, fn() { "操作" }, fn() { if k.sys.mac { ["⌘", "K"] } else { ["Ctrl", "K"] } })
+    }, at_once=true)
+  })
+}
+
+/// Whether ⌘K is offered at the foot: on a page of results, something to do there.
+fn actions_hinted(k : Kite) -> Bool {
+  (k.page.get() == Page::Search || (k.page.get() == Page::Clips && k.settings.get().clip_on)) && k.acts().length() > 0
+}
+
+/// What Enter does now, said at the foot ("" nothing).
+fn primary_words(k : Kite) -> String {
+  match k.page.get() {
+    Page::LinkForm => "保存"
+    Page::Settings => ""
+    Page::Clips if !k.settings.get().clip_on => ""
+    _ =>
+      match k.current() {
+        None => ""
+        Some(r) =>
+          match r.kind {
+            "app" => "打开"
+            "command" => "运行"
+            "file" => if k.sys.mac { "在访达中显示" } else { "在资源管理器中显示" }
+            "clip" => "粘贴"
+            _ => if r.id.starts_with("go:") { "搜索" } else { "打开" }
+          }
+      }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The action menu
+
+fn action_menu(m : view::View, k : Kite) -> Unit {
+  m
+    .over(true, edges=(None, None, Some(10.0), Some(46.0)))
+    .width(264.0)
+    .padding((6.0, 6.0, 6.0, 6.0))
+    .gap(1.0)
+    .radius(10.0)
+    .ground(fn() { pal().menu })
+    .edge(fn() { (1.0, pal().menu_edge) })
+    .shadow((24.0, 8.0, 0x0000002EL))
+  m.box(fn(head : view::View) {
+    head.height(26.0).padding((8.0, 0.0, 8.0, 0.0)).lies_along(view::Lies::Middle)
+    head.words(fn() { match k.current() { Some(r) => r.title, None => "剪贴板历史" } }, look=look(12.0, weight=500))
+      .ellipsis_past(true)
+      .ink(fn() { pal().faint })
+  })
+  m.each(
+    fn() {
+      let out : Array[(Int, Act)] = []
+      let acts = k.acts()
+      for i in 0..<acts.length() {
+        out.push((i, acts[i]))
+      }
+      out
+    },
+    fn(e : (Int, Act)) { e.1.id },
+    fn(a : view::View, e : signals::Signal[(Int, Act)]) {
+      let on = fn() { k.action_sel.get() == e.get().0 }
+      let act = fn() { e.get().1 }
+      a
+        .row(true)
+        .height(34.0)
+        .padding((8.0, 0.0, 8.0, 0.0))
+        .gap(10.0)
+        .radius(6.0)
+        .align_items(view::Along::Middle)
+        .ground(fn() { if on() { pal().bar } else if a.pointed() { pal().tile } else { 0L } })
+        .says(fn() { Some(view::said(view::Role::Button, label=act().title, selected=on())) })
+        .on_press(fn() { k.run_act(e.get().1.id) })
+      icons::icon_node(a, signals::untracked(fn() { act().icon }), size=15.0, ink=fn() {
+        if act().danger { pal().danger } else { pal().muted }
+      }) |> ignore
+      a.box(fn(w : view::View) {
+        w.fill().words(fn() { act().title }, look=look(13.0)).ink(fn() { if act().danger { pal().danger } else { pal().ink } })
+      })
+      a.show(fn() { act().keys != "" }, fn(c : view::View) {
+        c.words(fn() { act().keys }, look=look(12.0)).ink(fn() { pal().faint })
+      }, at_once=true)
+    },
+    at_once=true,
+  )
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A quick link's form
+
+fn form_field(parent : view::View, label : String, f : ui::Field, placeholder : String, note : String) -> Unit {
+  parent.box(fn(rowv : view::View) {
+    rowv.row(true).gap(16.0).align_items(view::Along::Start)
+    rowv.box(fn(l : view::View) {
+      l.width(64.0).rigid().padding((0.0, 9.0, 0.0, 0.0))
+      l.words(label, look=look(13.0, weight=500)).ink(fn() { pal().muted })
+    })
+    rowv.box(fn(col : view::View) {
+      col.fill().gap(5.0)
+      col.box(fn(box : view::View) {
+        box
+          .padding((10.0, 7.0, 10.0, 7.0))
+          .radius(7.0)
+          .ground(fn() { pal().field })
+          .edge(fn() { (1.0, if f.focused() { pal().accent } else { pal().field_edge }) })
+        ui::field(
+          box,
+          f,
+          placeholder=placeholder,
+          font_size=14.0,
+          max_lines=1,
+          colors_by=fn() {
+            let p = pal()
+            (p.ink, p.faint, p.accent)
+          },
+          enter_sends=true,
+          submitted=fn(_s : String) { () },
+          label=label,
+        ) |> ignore
+      })
+      if note != "" {
+        col.box(fn(n : view::View) {
+          n.words(note, look=look(12.0)).ink(fn() { pal().faint })
+        })
+      }
+    })
+  })
+}
+
+fn link_form(v : view::View, k : Kite) -> Unit {
+  v.padding((24.0, 20.0, 24.0, 16.0)).gap(14.0)
+  form_field(v, "名称", k.name_f, "例如：GitHub 搜索", "")
+  form_field(v, "关键词", k.trigger_f, "例如：gh", "输入关键词和空格后接着输入要搜的内容")
+  form_field(v, "网址", k.url_f, "https://example.com/search?q={query}", "用 {query} 表示要搜索的内容")
+  v.box(fn(err : view::View) {
+    err.height(18.0).padding((80.0, 0.0, 0.0, 0.0))
+    err.words(fn() { k.form_error.get() }, look=look(12.0)).ink(fn() { pal().danger })
+  })
+  v.box(fn(gapv : view::View) { gapv.fill() })
+  v.box(fn(btns : view::View) {
+    btns.row(true).gap(8.0).align_items(view::Along::Middle)
+    btns.show(fn() { k.editing.get() != "" }, fn(d : view::View) {
+      button(d, "删除", fn() { k.delete_editing() }, danger=true)
+    }, at_once=true)
+    btns.box(fn(s : view::View) { s.fill() })
+    button(btns, "取消", fn() { k.open_page(Page::Search) })
+    button(btns, "保存", fn() { k.save_link() }, primary=true)
+  })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Settings
+
+fn section(parent : view::View, title : String) -> Unit {
+  parent.box(fn(h : view::View) {
+    h.padding((0.0, 6.0, 0.0, 2.0))
+    h.words(title, look=look(12.0, weight=500)).ink(fn() { pal().faint })
+  })
+}
+
+fn setting_row(parent : view::View, title : String, body : (view::View) -> Unit) -> Unit {
+  parent.box(fn(r : view::View) {
+    r.row(true).height(38.0).gap(12.0).align_items(view::Along::Middle)
+    r.box(fn(t : view::View) {
+      t.fill().words(title, look=look(14.0)).ink(fn() { pal().ink })
+    })
+    body(r)
+  })
+}
+
+fn hotkey_button(parent : view::View, k : Kite, which : String) -> Unit {
+  parent.box(fn(b : view::View) {
+    let rec = fn() { k.recording.get() == which }
+    b
+      .row(true)
+      .gap(4.0)
+      .min_width(128.0)
+      .height(28.0)
+      .padding((10.0, 0.0, 10.0, 0.0))
+      .radius(6.0)
+      .lies_along(view::Lies::Middle)
+      .align_items(view::Along::Middle)
+      .ground(fn() { pal().field })
+      .edge(fn() { (1.0, if rec() { pal().accent } else { pal().field_edge }) })
+      .says(Some(view::said(view::Role::Button, label=if which == "launcher" { "更改打开 Kitebar 的快捷键" } else { "更改剪贴板历史的快捷键" })))
+      .on_press(fn() { k.start_recording(which) })
+    b.box(fn(w : view::View) {
+      w.words(
+        fn() {
+          if rec() {
+            "请按下新的快捷键"
+          } else {
+            let s = k.settings.get()
+            hotkey_label(if which == "launcher" { s.launcher_key } else { s.clip_key }, k.sys.mac)
+          }
+        },
+        look=look(13.0, weight=500),
+      ).ink(fn() { if rec() { pal().accent } else { pal().ink } })
+    })
+  })
+}
+
+fn switch(parent : view::View, label : String, on : () -> Bool, flip : () -> Unit) -> Unit {
+  parent.box(fn(s : view::View) {
+    s
+      .width(36.0)
+      .height(22.0)
+      .radius(11.0)
+      .padding((2.0, 2.0, 2.0, 2.0))
+      .row(true)
+      .lies_along(fn() { if on() { view::Lies::End } else { view::Lies::Start } })
+      .ground(fn() { if on() { pal().accent } else { pal().bar } })
+      .says(fn() { Some(view::said(view::Role::Switch, label=label, check=if on() { view::Check::On } else { view::Check::Off })) })
+      .on_press(flip)
+    s.box(fn(knob : view::View) {
+      knob.width(18.0).height(18.0).radius(9.0).ground(0xFFFFFFFFL).shadow((2.0, 1.0, 0x00000033L))
+    })
+  })
+}
+
+fn settings_page(v : view::View, k : Kite) -> Unit {
+  v.padding((24.0, 8.0, 24.0, 12.0)).gap(0.0)
+  section(v, "快捷键")
+  setting_row(v, "打开 Kitebar", fn(r) { hotkey_button(r, k, "launcher") })
+  setting_row(v, "剪贴板历史", fn(r) { hotkey_button(r, k, "clip") })
+  section(v, "剪贴板")
+  setting_row(v, "记录剪贴板历史", fn(r) {
+    switch(r, "记录剪贴板历史", fn() { k.settings.get().clip_on }, fn() {
+      if k.settings.get().clip_on { k.disable_clips() } else { k.enable_clips() }
+    })
+  })
+  v.box(fn(n : view::View) {
+    n.padding((0.0, 0.0, 0.0, 6.0))
+    n.words("仅保存在内存中，最多 100 条。关闭记录或退出时清空。", look=look(12.0)).ink(fn() { pal().faint })
+  })
+  section(v, "快捷链接")
+  ui::scroll_box(v, fn(links : view::View) {
+    links.row(true).gap(6.0).wraps(6.0).padding((0.0, 4.0, 0.0, 4.0))
+    links.each(
+      fn() { k.settings.get().links },
+      fn(l : Link) { l.id },
+      fn(c : view::View, l : signals::Signal[Link]) {
+        c
+          .row(true)
+          .gap(6.0)
+          .height(28.0)
+          .padding((10.0, 0.0, 8.0, 0.0))
+          .radius(6.0)
+          .align_items(view::Along::Middle)
+          .ground(fn() { pal().tile })
+          .says(fn() { Some(view::said(view::Role::Button, label="编辑 " + l.get().name)) })
+          .on_press(fn() { k.edit_link(l.get()) })
+        c.box(fn(w : view::View) {
+          w.max_width(180.0).shrink(1.0).min_width(0.0)
+            .words(fn() { l.get().name }, look=look(13.0))
+            .ellipsis_past(true)
+            .ink(fn() { pal().ink })
+        })
+        c.show(fn() { l.get().trigger != "" }, fn(h : view::View) {
+          keycap(h, signals::untracked(fn() { l.get().trigger }))
+        }, at_once=true)
+      },
+      at_once=true,
+    )
+    links.box(fn(add : view::View) {
+      add
+        .row(true)
+        .gap(4.0)
+        .height(28.0)
+        .padding((8.0, 0.0, 10.0, 0.0))
+        .radius(6.0)
+        .align_items(view::Along::Middle)
+        .edge(fn() { (1.0, pal().field_edge) })
+        .says(Some(view::said(view::Role::Button, label="新建快捷链接")))
+        .on_press(fn() { k.edit_link(Link::{ id: "", name: "", trigger: "", url: "https://" }) })
+      icons::icon_node(add, "plus", size=14.0, ink=fn() { pal().muted }) |> ignore
+      add.box(fn(w : view::View) {
+        w.words("新建", look=look(13.0)).ink(fn() { pal().muted })
+      })
+    })
+  }) |> ignore
+  v.box(fn(btns : view::View) {
+    btns.row(true).gap(8.0).rigid().padding((0.0, 8.0, 0.0, 0.0))
+    btns.box(fn(s : view::View) { s.fill() })
+    button(btns, "恢复默认快捷键", fn() { k.reset_hotkeys() })
+  })
+}

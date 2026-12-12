@@ -1,0 +1,77 @@
+import "url"
+import "utf16"
+
+// Check the template before substitution. WHATWG parsers can recover from missing
+// slashes, strip controls and treat a backslash as '/', which would otherwise
+// make the boundary between the host and the first parameter ambiguous.
+pub fn quicklink(template : String, query : String) -> Result[String, String] {
+  if template.length() > 8192 {
+    return Err("链接模板太长，请缩短后重试")
+  }
+  let prefix = template.index_of("://")
+  if prefix != 4 && prefix != 5 {
+    return Err("请输入以 https:// 或 http:// 开头的完整网址")
+  }
+  let scheme = utf16::to_lower(template.slice(0, prefix))
+  if scheme != "https" && scheme != "http" {
+    return Err("仅支持 HTTPS 和 HTTP 链接")
+  }
+  let start = prefix + 3
+  let mut end = template.length()
+  let mut hash = template.length()
+  for i in 0..<template.length() {
+    let b = template.code_unit_at(i)
+    if b < 32 || b == 127 || b == 92 {
+      return Err("链接中不能包含控制字符或反斜杠")
+    }
+    if i >= start && i < end && (b == 47 || b == 63 || b == 35) {
+      end = i
+    }
+    if b == 35 && i < hash {
+      hash = i
+    }
+  }
+  if start >= end || template.slice(start, end).index_of("@") >= 0 {
+    return Err("请输入有效的主机名，网址中请勿包含账号或密码")
+  }
+  let marker = "{query}"
+  let fixed = template.slice(0, end) + template.slice(hash, template.length())
+  let rest = template.slice(end, hash).replace(marker, "")
+  if fixed.index_of("{") >= 0 || fixed.index_of("}") >= 0 ||
+    rest.index_of("{") >= 0 || rest.index_of("}") >= 0 {
+    return Err("请只在路径或查询参数中使用 {query} 占位符")
+  }
+  let slots = (hash - end - rest.length()) / marker.length()
+  let mut target = template
+  if slots > 0 {
+    if query.length() > 32768 / slots {
+      return Err("搜索内容太长，请缩短后重试")
+    }
+    let encoded = url::percent_encode(query, url::EncodeSet::Component)
+    target = template.replace(marker, encoded)
+    // A standalone '.' or '..' in the path is consumed by URL normalization.
+    // Reject such a substitution instead of opening a different directory.
+    let mark = template.index_of("?")
+    let stop = if mark >= 0 && mark < hash { mark } else { hash }
+    let path = template.slice(end, stop)
+    if path.index_of(marker) >= 0 {
+      for part in path.split("/") {
+        if part.index_of(marker) >= 0 {
+          let value = url::percent_decode_str(part.replace(marker, encoded))
+          if value == "." || value == ".." {
+            return Err("不能将当前目录或上级目录用作链接路径")
+          }
+        }
+      }
+    }
+  }
+  match url::Url::parse(target) {
+    Ok(u) => {
+      if u.scheme() != scheme || !u.has_host() || u.hostname() == "" || u.username() != "" || u.password_str() != "" {
+        return Err("请输入有效的网址")
+      }
+      Ok(u.href())
+    }
+    Err(_) => Err("网址格式有误，请检查主机名和端口")
+  }
+}
