@@ -31,10 +31,10 @@ fn checked_tray(mac : Bool) -> collections::OrderedMap[String, codec::Json] {
   tray
 }
 
-test "macOS tray opts in to the paper plane menu" {
+test "macOS tray opts in with the system K symbol" {
   let tray = checked_tray(true)
   debug_assert(jbool(tray, "macos", false), "macOS requires explicit tray opt-in")
-  debug_assert(jstr(tray, "symbol", "") == "paperplane.fill" && jstr(tray, "title", "?") == "", "symbol only")
+  debug_assert(jstr(tray, "symbol", "") == "k.square.fill" && jstr(tray, "title", "?") == "", "symbol only")
   debug_assert(tray.get("left").is_none() && tray.get("right").is_none(), "native menu clicks")
 }
 

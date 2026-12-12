@@ -6,6 +6,7 @@
 import "paint"
 import "signals"
 import "ui"
+import "ui_svg"
 import "utf16"
 import "view"
 
@@ -79,27 +80,14 @@ fn look(size : Double, weight~ : Int = 400) -> view::WordsLook {
   view::WordsLook::of(size, weight=weight).one_line()
 }
 
-/// Kitebar's mark: the paper kite of its icon, drawn small in its blues.
+// The K from packaging/Kitebar.svg with its command chevron cut out.
+// Keep the rounded tips inside the right edge at small sizes.
+let brand_svg : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"244 230 564 564\"><path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M258 324C258 290 278 270 312 270H396Q436 270 436 310V360Q436 378 448 366L520 292Q542 270 571 270H779C801 270 809 288 794 303L627 484C611 500 611 524 627 540L794 721C809 736 801 754 779 754H571Q542 754 520 732L448 658Q436 646 436 664V714Q436 754 396 754H312C278 754 258 734 258 700Z M458 512L407 468C379 444 415 399 445 424L523 488C539 501 539 523 523 536L445 600C415 625 379 580 407 556Z\"/></svg>"
+
 fn brand_mark(parent : view::View, size : Double, mono~ : Bool = false) -> Unit {
-  let k = size / 520.0
-  let pt = fn(xs : Array[Double]) -> Array[Double] {
-    let out : Array[Double] = []
-    for i in 0..<xs.length() {
-      out.push((xs[i] - (if i % 2 == 0 { 255.0 } else { 240.0 })) * k)
-    }
-    out
-  }
-  parent.box(fn(m : view::View) {
-    m.width(size).height(size).rigid()
-    m.shapes(fn() {
-      let dark = ui::tree_theme().dark
-      [
-        paint::shape_of([(pt([269.0, 453.0, 737.0, 253.0, 771.0, 256.0, 550.0, 470.0, 441.0, 637.0]), true)], fill=if mono { pal().muted } else if dark { 0xE6EEFFFFL } else { 0x2F55E8FFL }),
-        paint::shape_of([(pt([771.0, 256.0, 638.0, 725.0, 609.0, 745.0, 441.0, 637.0, 513.0, 467.0]), true)], fill=if mono { pal().faint } else { 0x3FCFE4FFL }),
-        paint::shape_of([(pt([269.0, 453.0, 546.0, 465.0, 441.0, 637.0]), true)], fill=if mono { pal().ink } else { 0x3997F9FFL }),
-      ]
-    })
-  })
+  ui_svg::SvgIcon(parent, xml=brand_svg, size=size, color_by=fn() {
+    if mono { pal().muted } else { pal().ink }
+  }).rigid().points(false)
 }
 
 fn key_glyph(parent : view::View, name : String, ink : () -> Int64) -> Unit {

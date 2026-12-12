@@ -1,28 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Kitebar · Command</title>
   <defs>
-    <linearGradient id="sky" x1="0.2" y1="0" x2="0.82" y2="1">
-      <stop stop-color="#355AF5"/><stop offset=".5" stop-color="#2941CF"/><stop offset="1" stop-color="#161975"/>
-    </linearGradient>
-    <linearGradient id="rim" x2=".2" y2="1">
-      <stop stop-color="#C9ECFF" stop-opacity=".56"/><stop offset=".7" stop-color="#7D8CFF" stop-opacity=".1"/><stop offset="1" stop-color="#24236D"/>
-    </linearGradient>
-    <linearGradient id="ivory" x2=".35" y2="1">
-      <stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#D5E7FF"/>
-    </linearGradient>
-    <linearGradient id="wing" x2=".85" y2=".75">
-      <stop stop-color="#A9FCF9"/><stop offset="1" stop-color="#44DCE9"/>
-    </linearGradient>
-    <linearGradient id="fin" x2=".9" y2=".32">
-      <stop stop-color="#3997F9"/><stop offset="1" stop-color="#89DEFF"/>
-    </linearGradient>
-    <path id="tile" d="M512 100C673 100 762 100 829 151C861 175 884 207 900 251C924 317 924 388 924 512C924 675 923 760 873 829C847 864 815 885 773 900C708 924 637 924 512 924C347 924 265 924 195 873C160 847 139 815 124 773C100 708 100 637 100 512C100 348 100 265 151 195C177 161 209 139 251 124C316 100 387 100 512 100Z"/>
+    <linearGradient id="base" x1="0.23" y1="0.04" x2="0.58" y2="0.97"><stop offset="0" stop-color="#232328"/><stop offset="1" stop-color="#0E0E10"/></linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#59595C"/><stop offset="1" stop-color="#2A2A2E"/></linearGradient>
   </defs>
-  <use xlink:href="#tile" fill="url(#sky)" stroke="url(#rim)" stroke-width="6"/>
-  <path d="M278 770C442 762 362 635 471 621" fill="none" stroke="#A9E8FF" stroke-width="32" stroke-linecap="round"/>
-  <path d="M268 455Q259 431 285 422L738 251Q783 235 769 281L636 727Q626 757 600 742L441 637Z" fill="#061A72" opacity=".27" transform="translate(3 18)"/>
-  <path d="M269 453Q259 431 287 421L737 253Q763 243 771 256L550 470L441 637Z" fill="url(#ivory)"/>
-  <path d="M771 256Q779 265 770 293L638 725Q629 752 609 745L441 637L513 467Z" fill="url(#wing)"/>
-  <path d="M269 453L546 465L441 637Z" fill="url(#fin)"/>
-  <path d="M441 637L546 465L627 745Q620 750 607 744Z" fill="#2361DC"/>
-  <path d="M441 637L546 465L771 256Q735 304 565 478Z" fill="#FFFFFF" opacity=".95"/>
+  <path d="M512 100 C680 100 764 100 829 150 C860 174 885 204 901 250 C924 316 924 391 924 512 C924 680 924 764 874 829 C850 860 820 885 774 901 C708 924 633 924 512 924 C344 924 260 924 195 874 C164 850 139 820 123 774 C100 708 100 633 100 512 C100 344 100 260 150 195 C174 164 204 139 250 123 C316 100 391 100 512 100 Z" fill="url(#base)" stroke="url(#edge)" stroke-width="4"/>
+  <path d="M258 324C258 290 278 270 312 270H396Q436 270 436 310V360Q436 378 448 366L520 292Q542 270 571 270H779C801 270 809 288 794 303L627 484C611 500 611 524 627 540L794 721C809 736 801 754 779 754H571Q542 754 520 732L448 658Q436 646 436 664V714Q436 754 396 754H312C278 754 258 734 258 700Z M458 512L407 468C379 444 415 399 445 424L523 488C539 501 539 523 523 536L445 600C415 625 379 580 407 556Z" fill="#FFFFFF" fill-rule="evenodd"/>
 </svg>

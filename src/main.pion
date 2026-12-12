@@ -56,7 +56,7 @@ pub fn app_theme() -> ui::Theme {
 fn tray_menu(mac : Bool) -> String {
   let items = "[{\"title\":\"打开 Kitebar\",\"action\":\"open\"},{\"title\":\"剪贴板历史\",\"action\":\"clips\"},{\"title\":\"设置…\",\"action\":\"settings\"},{\"separator\":true},{\"title\":\"退出 Kitebar\",\"role\":\"quit\"}]"
   if mac {
-    "[{\"role\":\"tray\",\"macos\":true,\"symbol\":\"paperplane.fill\",\"title\":\"\",\"tooltip\":\"Kitebar\",\"items\":\{items}}]"
+    "[{\"role\":\"tray\",\"macos\":true,\"symbol\":\"k.square.fill\",\"title\":\"\",\"tooltip\":\"Kitebar\",\"items\":\{items}}]"
   } else {
     "[{\"role\":\"tray\",\"left\":\"event\",\"title\":\"Kitebar\",\"tooltip\":\"Kitebar\",\"items\":\{items}}]"
   }
