@@ -61,13 +61,18 @@ def windows_pion_cache(work):
                             f"https://github.com/ccache/ccache/releases/download/v4.14.4/{CCACHE}.zip",
                             CCACHE_SHA256)
     shutil.unpack_archive(archive, work)
-    tools = work / CCACHE
-    # Only Pion gets the wrapper. Its driver splits CC/CXX on whitespace, so
-    # resolve the compiler names from the LLVM directory configured on PATH.
-    env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
-               CC="ccache clang.exe", CXX="ccache clang++.exe",
+    tools = (work / CCACHE).resolve()
+    ccache = tools / "ccache.exe"
+    # Pion launches CC as a single executable when compiling the MSVC runtime.
+    # Each ccache copy looks up its own name in the real LLVM directory.
+    shutil.copyfile(ccache, tools / "clang.exe")
+    shutil.copyfile(ccache, tools / "clang++.exe")
+    env = dict(os.environ, CC=str(tools / "clang.exe"), CXX=str(tools / "clang++.exe"),
+               CCACHE_PATH=str(Path(os.environ["CC"]).parent),
                CCACHE_DIR=str(work / "objects"), CCACHE_DEPEND="1")
-    return tools / "ccache.exe", env
+    run(Path(env["CC"]), "--version", env=env)
+    run(Path(env["CXX"]), "--version", env=env)
+    return ccache, env
 
 
 def run_pion(pionc, *args, env):
