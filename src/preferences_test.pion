@@ -110,9 +110,11 @@ test "preferences sidebar follows Tab and Shift+Tab across settings groups" {
   for step in [
     (false, "快捷键", "更改打开 Kitebar 的快捷键"),
     (false, "快捷键", "更改剪贴板历史的快捷键"),
+    (false, "快捷键", "登录时自动启动"),
     (false, "剪贴板历史", "记录剪贴板历史"),
     (false, "快捷链接", "编辑 Google 搜索"),
     (true, "剪贴板历史", "记录剪贴板历史"),
+    (true, "剪贴板历史", "登录时自动启动"),
     (true, "快捷键", "更改剪贴板历史的快捷键"),
   ] {
     t.tab(back=step.0)
@@ -147,6 +149,27 @@ test "preferences form fields take focus in both directions with a single footer
   debug_assert(saves.length() == 1, "expected one save, found \{saves.length()}")
   let rect = saves[0].rect
   debug_assert(rect.1 >= 434.0 && rect.1 + rect.3 <= panel_h, "save in footer")
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}
+
+test "preferences launch at login switch toggles system state and passes ui craft" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=true)
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Switch, label="登录时自动启动").is_some(), "launch at login switch visible")
+  debug_assert(!k.launch_at_login.get(), "default off in fixture")
+  t.click(view::Role::Switch, label="登录时自动启动")
+  t.frame(ms=16.0)
+  debug_assert(k.launch_at_login.get() && calls.launch_at_login.v, "toggled on")
+  debug_assert(calls.log.contains("launch_at_login true"), "called sys setter true")
+  t.click(view::Role::Switch, label="登录时自动启动")
+  t.frame(ms=16.0)
+  debug_assert(!k.launch_at_login.get() && !calls.launch_at_login.v, "toggled off")
+  debug_assert(calls.log.contains("launch_at_login false"), "called sys setter false")
   t.assert_ui_craft()
   w.close()
   t.dispose()

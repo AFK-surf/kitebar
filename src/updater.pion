@@ -14,6 +14,16 @@ pub let KITEBAR_UPDATE_PUBKEY : String = "7JLH7XylaRhtzNjIrAC581EcwlpOa21uC097AH
 /// Expected 16-hex key ID derived from `KITEBAR_UPDATE_PUBKEY`.
 pub let KITEBAR_UPDATE_KEY_ID : String = "5d572e9d295f20b2"
 
+/// Offline backup Ed25519 public key (32-byte raw key, Base64) for key rotation / disaster recovery.
+/// Corresponds to key_id "104eb6bdf8f6b324".
+pub let KITEBAR_UPDATE_BACKUP_PUBKEY : String = "NtWkpfXJO8FDzt7d77zc1pb/1qmgaYhRqwfZ8PPsHBk="
+
+/// Expected 16-hex key ID derived from `KITEBAR_UPDATE_BACKUP_PUBKEY`.
+pub let KITEBAR_UPDATE_BACKUP_KEY_ID : String = "104eb6bdf8f6b324"
+
+/// Pinned Ed25519 public key ring (primary + offline backup).
+pub let KITEBAR_UPDATE_PUBKEYS : Array[String] = [KITEBAR_UPDATE_PUBKEY, KITEBAR_UPDATE_BACKUP_PUBKEY]
+
 /// Marketing version string displayed in the UI.
 pub let KITEBAR_APP_VERSION : String = "0.1.0"
 
@@ -114,7 +124,7 @@ pub fn verify_kitebar_feed(
   feed_json : String,
   current_build : Int,
   mac : Bool,
-  pubkeys~ : Array[String] = [KITEBAR_UPDATE_PUBKEY],
+  pubkeys~ : Array[String] = KITEBAR_UPDATE_PUBKEYS,
   base_url~ : String = "",
   now_unix~ : Int64 = updater_sys::wall_unix(),
 ) -> Result[Option[VerifiedUpdate], String] {

@@ -35,6 +35,9 @@ extern "C" fn native_clear() -> Unit = "kb_clear"
 extern "C" fn native_retry_paste() -> Int = "kb_retry_paste"
 extern "C" fn native_copy(data : Ptr, n : Int) -> Int = "kb_copy_text"
 extern "C" fn native_put(id : Int, plain : Int, paste : Int) -> Int = "kb_put"
+extern "C" fn native_launch_at_login_get() -> Int = "kb_launch_at_login_get"
+extern "C" fn native_launch_at_login_set(on : Int) -> Int = "kb_launch_at_login_set"
+extern "C" fn native_app_version_string() -> Ptr = "kb_app_version_string"
 
 fn take(p : Ptr) -> Bytes {
   let n = size(p)
@@ -129,4 +132,16 @@ pub fn retry_paste() -> Int {
 pub fn copy_text(text : String) -> Bool {
   let b = text.to_bytes()
   native_copy(bytes_data_ptr(b), b.length()) != 0
+}
+
+pub fn launch_at_login_get() -> Bool {
+  native_launch_at_login_get() != 0
+}
+
+pub fn launch_at_login_set(on : Bool) -> Bool {
+  native_launch_at_login_set(flag(on)) != 0
+}
+
+pub fn app_version_string() -> String {
+  take(native_app_version_string()).to_string()
 }

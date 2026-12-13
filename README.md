@@ -4,7 +4,7 @@
 
 ## 安装与唤起
 
-从 [GitHub Releases](https://github.com/AFK-surf/kitebar/releases) 下载对应平台安装包。目前不支持登录系统时自动启动。
+从 [GitHub Releases](https://github.com/AFK-surf/kitebar/releases) 下载对应平台安装包。可在“设置”中开启“登录时自动启动”。
 
 - **Windows 10 / 11（x64）** 解压 `Kitebar-*-x64-win.zip`（或开发构建 `Kitebar-Windows-x64.zip`），打开 `Kitebar.exe`。单击系统托盘图标可打开启动器，右键可进入设置、检查更新或退出。
 - **Mac（Apple 芯片，macOS 15 或更高版本）** 解压 `Kitebar-*-arm64-mac.zip`（或开发构建 `Kitebar-macOS-arm64.zip`），将 `Kitebar.app` 拖入“应用程序”后打开。正式版经 Developer ID 签名与 Apple 公证。点击菜单栏的 Kitebar 图标可打开菜单。

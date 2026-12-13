@@ -13,6 +13,8 @@ pub struct Calls {
   clips : signals::Ref[Array[desktop::Clip]]
   taken : Array[String]
   app_version : signals::Ref[Int]
+  app_version_string : signals::Ref[String]
+  launch_at_login : signals::Ref[Bool]
   update_state : signals::Ref[String]
 }
 
@@ -22,6 +24,8 @@ pub fn Calls::new(clips : Array[desktop::Clip]) -> Calls {
     clips: signals::ref_new(clips),
     taken: ["Ctrl+Alt+K"],
     app_version: signals::ref_new(1),
+    app_version_string: signals::ref_new(""),
+    launch_at_login: signals::ref_new(false),
     update_state: signals::ref_new(""),
   }
 }
@@ -83,6 +87,14 @@ pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
     quit: fn() { calls.log.push("quit") },
     log: fn(text) { calls.log.push("log " + text) },
     app_version: fn() { calls.app_version.v },
+    app_version_string: fn() { calls.app_version_string.v },
+    launch_at_login_get: fn() { calls.launch_at_login.v },
+    launch_at_login_set: fn(on) {
+      calls.log.push("launch_at_login \{on}")
+      calls.launch_at_login.v = on
+      true
+    },
+    update_tray_menu: fn(ver) { calls.log.push("tray_menu " + ver) },
     update_fetch: fn(url, sha, size, name, now, _delta) {
       calls.log.push("update_fetch \{name} \{url} \{sha} \{size.to_int()} now=\{now}")
     },
@@ -172,7 +184,7 @@ fn demo_icon(path : String) -> Bytes {
 
 /// The pages the pictures show (shots/: one picture each, light and dark).
 pub fn demo_pages() -> Array[String] {
-  ["01-suggestions", "02-search", "03-link", "04-actions", "05-clips", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update"]
+  ["01-suggestions", "01-suggestions-update-ready", "02-search", "03-link", "04-actions", "05-clips", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update"]
 }
 
 /// The panel's state for one picture, on the synthetic data (`real_icons`: the system's own icons of the apps shown,
@@ -221,11 +233,24 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
         k.set_query("vsc")
       }
     }
-    "01-suggestions" => {
+    "01-suggestions" | "01-suggestions-update-ready" => {
       let apps = demo_apps(mac=mac)
       k.used("app:" + apps[0].1)
       k.used("cmd:clips")
       k.used("app:" + apps[if mac { 2 } else { 1 }].1)
+      if page == "01-suggestions-update-ready" {
+        let ready = VerifiedUpdate::{
+          version: "0.1.1",
+          build: 1001,
+          file: if mac { "Kitebar-0.1.1-1001-arm64-mac.zip" } else { "Kitebar-0.1.1-1001-x64-win.zip" },
+          url: "https://github.com/AFK-surf/kitebar/releases/download/v0.1.1/Kitebar-0.1.1-1001-arm64-mac.zip",
+          sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          size: 12582912L,
+          notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.1",
+        }
+        k.update_candidate.v = Some(ready)
+        k.set_update_state(UpdateUiState::Ready(ready))
+      }
     }
     "02-search" => {
       k.field.set("bwl")

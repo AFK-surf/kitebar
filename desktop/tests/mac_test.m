@@ -240,7 +240,12 @@ int main(int argc, const char *argv[]) {
     assert([NSFileManager.defaultManager removeItemAtPath:dir error:nil]);
     assert(!kb_launch("file:///tmp", 11));
     assert(!kb_icon("unknown", 7));
-    puts("isolated settings and invalid targets passed");
+    assert(!kb_in_app_bundle());
+    assert(kb_launch_at_login_get() == 0);
+    assert(kb_launch_at_login_set(1) == 0);
+    assert(kb_launch_at_login_set(0) == 0);
+    assert(kb_app_version_string() == NULL);
+    puts("isolated settings, non-bundle launch-at-login/version guards and invalid targets passed");
   }
   return 0;
 }

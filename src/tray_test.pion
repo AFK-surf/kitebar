@@ -44,3 +44,20 @@ test "Windows tray keeps primary activation and the secondary menu" {
   debug_assert(jstr(tray, "title", "") == "Kitebar", "Windows title")
   debug_assert(jstr(tray, "left", "") == "event" && tray.get("right").is_none(), "primary event and secondary menu")
 }
+
+test "tray menu switches check-update item to apply-update when a version is ready" {
+  for mac in [true, false] {
+    let tray = match codec::parse_json(tray_menu(mac, ready_version="0.1.1")) {
+      Ok(codec::Json::Array(menus)) if menus.length() == 1 => tray_object(menus[0])
+      _ => panic("expected one tray menu")
+    }
+    let items = match tray.get("items") {
+      Some(codec::Json::Array(xs)) => xs
+      _ => panic("expected tray items")
+    }
+    debug_assert(items.length() == 6, "tray menu length unchanged")
+    let upd = tray_object(items[3])
+    debug_assert(jstr(upd, "title", "") == "重启并更新至 v0.1.1", "ready update title")
+    debug_assert(jstr(upd, "action", "") == "apply-update", "ready update action")
+  }
+}

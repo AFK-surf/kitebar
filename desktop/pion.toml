@@ -5,9 +5,9 @@ version = "0.1.0"
 [link.macos]
 c_sources = ["native/mac.m"]
 cc_flags = ["-fobjc-arc", "-O2"]
-frameworks = ["Cocoa", "ApplicationServices", "ImageIO"]
+frameworks = ["Cocoa", "ApplicationServices", "ImageIO", "ServiceManagement"]
 
 [link.windows]
 c_sources = ["native/win.c"]
 cc_flags = ["-D_CRT_SECURE_NO_WARNINGS", "-O2"]
-libs = ["user32", "gdi32", "shell32", "ole32", "uuid", "windowscodecs", "shlwapi", "cabinet"]
+libs = ["user32", "gdi32", "shell32", "ole32", "uuid", "windowscodecs", "shlwapi", "cabinet", "advapi32"]

@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ImageIO/ImageIO.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
@@ -558,4 +559,49 @@ static int copy_text(NSPasteboard *pb, const char *s, int n) {
 int kb_copy_text(const char *s, int n) {
   if (n <= 0) { cancel_paste(); return 0; }
   return copy_text(NSPasteboard.generalPasteboard, s, n);
+}
+
+static BOOL kb_in_app_bundle(void) {
+  NSString *path = NSBundle.mainBundle.bundlePath;
+  return path.length > 4 && [path hasSuffix:@".app"];
+}
+
+int kb_launch_at_login_get(void) {
+  @autoreleasepool {
+    if (!kb_in_app_bundle()) return 0;
+    if (@available(macOS 13.0, *)) {
+      return SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? 1 : 0;
+    }
+    return 0;
+  }
+}
+
+int kb_launch_at_login_set(int on) {
+  @autoreleasepool {
+    if (!kb_in_app_bundle()) return 0;
+    if (@available(macOS 13.0, *)) {
+      NSError *err = nil;
+      SMAppService *svc = SMAppService.mainAppService;
+      if (on) {
+        if (svc.status == SMAppServiceStatusEnabled) return 1;
+        return [svc registerAndReturnError:&err] ? 1 : 0;
+      } else {
+        if (svc.status == SMAppServiceStatusNotRegistered || svc.status == SMAppServiceStatusNotFound) return 1;
+        return [svc unregisterAndReturnError:&err] ? 1 : 0;
+      }
+    }
+    return 0;
+  }
+}
+
+Blob *kb_app_version_string(void) {
+  @autoreleasepool {
+    if (!kb_in_app_bundle()) return NULL;
+    id ver = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+    if (![ver isKindOfClass:NSString.class]) return NULL;
+    NSString *trimmed = [(NSString *)ver stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return NULL;
+    const char *s = trimmed.UTF8String;
+    return s ? blob(s, strlen(s)) : NULL;
+  }
 }
