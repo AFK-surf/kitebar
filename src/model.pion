@@ -97,6 +97,7 @@ pub struct Kite {
   watching : signals::Signal[Bool]
   icons : signals::Signal[Int]
   selected : signals::Signal[Int]
+  hovered : signals::Signal[Option[String]]
   top : signals::Signal[Int]
   action_field : ui::Field
   action_query : signals::Signal[String]
@@ -181,6 +182,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     watching: signals::signal(false),
     icons: signals::signal(0),
     selected: signals::signal(0),
+    hovered: signals::signal(None),
     top: signals::signal(0),
     action_field: ui::Field::new(),
     action_query: signals::signal(""),
@@ -641,8 +643,35 @@ pub fn Kite::current(self : Kite) -> Option[Row] {
   if i >= 0 && i < rows.length() { Some(rows[i]) } else { None }
 }
 
+/// The row shown in the split detail pane: the hovered row while pointing at it,
+/// falling back to the selected row when unhovered or removed/filtered out.
+pub fn Kite::preview_row(self : Kite) -> Option[Row] {
+  match self.hovered.get() {
+    Some(id) => {
+      for row in self.rows.get() {
+        if row.id == id {
+          return Some(row)
+        }
+      }
+      self.current()
+    }
+    None => self.current()
+  }
+}
+
+pub fn Kite::set_hovered(self : Kite, id : Option[String]) -> Unit {
+  self.hovered.set(id)
+}
+
+pub fn Kite::clear_hovered(self : Kite, id : String) -> Unit {
+  if signals::untracked(fn() { self.hovered.get() }) == Some(id) {
+    self.hovered.set(None)
+  }
+}
+
 /// The selection moved by `by` rows (kept in the list, the shown window following it).
 pub fn Kite::move_by(self : Kite, by : Int) -> Unit {
+  self.hovered.set(None)
   let n = self.rows.get().length()
   if n == 0 {
     return
@@ -673,6 +702,7 @@ pub fn Kite::scroll_by(self : Kite, by : Int) -> Unit {
 
 pub fn Kite::select(self : Kite, i : Int) -> Unit {
   self.pending.v = None
+  self.hovered.set(None)
   self.selected.set(i)
   let top = self.top.get()
   if i < top {
@@ -689,6 +719,7 @@ pub fn Kite::set_query(self : Kite, q : String) -> Unit {
   signals::batch(fn() {
     self.query.set(q)
     self.selected.set(0)
+    self.hovered.set(None)
     self.top.set(0)
   })
 }
@@ -1276,6 +1307,7 @@ pub fn Kite::toggle_actions(self : Kite) -> Unit {
     self.close_menus()
   } else if self.acts().length() > 0 {
     self.pending.v = None
+    self.hovered.set(None)
     self.close_menus(refocus=false)
     self.field.let_go()
     self.action_sel.set(0)

@@ -74,6 +74,7 @@ pub fn Kite::toggle_types(self : Kite) -> Unit {
     return
   }
   self.pending.v = None
+  self.hovered.set(None)
   self.close_menus(refocus=false)
   self.field.let_go()
   let selected = if links { self.link_type.get() } else { self.clip_type.get() }
@@ -100,6 +101,7 @@ fn Kite::apply_type(self : Kite, target : signals::Signal[String], kind : String
   signals::batch(fn() {
     target.set(kind)
     self.selected.set(0)
+    self.hovered.set(None)
     self.top.set(0)
   })
 }

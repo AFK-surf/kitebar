@@ -458,6 +458,17 @@ fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
       k.choose("default")
     })
   rv.reacts(fn() { r().image }, fn(key : String) { k.want_picture(key) })
+  let has_preview = signals::untracked(fn() {
+    let p = k.page.get()
+    p == Page::Clips || p == Page::Links
+  })
+  if has_preview {
+    let row_id = signals::untracked(fn() { e.get().1.id })
+    rv.reacts(fn() { rv.pointed() }, fn(pointed : Bool) {
+      if pointed { k.set_hovered(Some(row_id)) } else { k.clear_hovered(row_id) }
+    })
+    rv.owns(fn() { k.clear_hovered(row_id) }) |> ignore
+  }
   rv.box(fn(body : view::View) {
     body.fill().row(true).padding((8.0, 0.0, 8.0, 0.0)).gap(12.0)
       .radius(6.0).align_items(view::Along::Middle)

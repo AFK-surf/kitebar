@@ -310,9 +310,9 @@ fn link_split(v : view::View, k : Kite) -> Unit {
     list(left, k)
   })
   v.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
-  // Recreate the preview's scroll position when the selection changes.
+  // Recreate the preview's scroll position when the previewed link changes.
   v.pick(fn() {
-    match k.current() {
+    match k.preview_row() {
       Some(r) if r.id.starts_with("link:") => k.link_of(r.id.slice(5, r.id.length()))
       _ => None
     }
