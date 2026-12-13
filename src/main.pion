@@ -22,10 +22,10 @@ pub fn main(world : World) -> Int {
 }
 
 /// The panel's window as the host opens it: a borderless floating panel that takes the keys without bringing Kitebar
-/// in front, so the app the person was in stays the one a paste goes to.
-fn panel_spec(acrylic : Bool) -> String {
-  let clear = !acrylic
-  "{\"panel\":true,\"noActivate\":true,\"borderless\":true,\"clear\":\{clear},\"level\":\"floating\",\"visible\":false,\"w\":750,\"h\":475,\"title\":\"Kitebar\",\"what\":\"kitebar-panel\"}"
+/// in front, so the app the person was in stays the one a paste goes to. Invar cuts it to the panel's corner radius and
+/// keeps its drawing surfaces while hidden, so the next summon shows at once.
+fn panel_spec() -> String {
+  "{\"panel\":true,\"noActivate\":true,\"borderless\":true,\"clear\":true,\"cornerRadius\":\{panel_radius},\"keepWarm\":true,\"level\":\"floating\",\"visible\":false,\"w\":750,\"h\":475,\"title\":\"Kitebar\",\"what\":\"kitebar-panel\"}"
 }
 
 fn panel_acrylic_supported() -> Bool {
@@ -33,17 +33,27 @@ fn panel_acrylic_supported() -> Bool {
 }
 
 // A clipboard check in the first window can build the panel's tree before
-// the host switches windows. Run once on that tree's own first frame.
-// The tree cancels its callback if the panel closes before then.
-fn panel_material(root : view::View, wid : Int, what : String) -> () -> Bool {
-  if wid <= 0 || what != panel_spec(true) { return fn() { false } }
+// the host switches windows. Request the material once, on the panel's own
+// first frame. Invar takes it off while it cannot show (transparency
+// effects off, battery saver, remote desktop, a software adapter) and puts
+// it back later, so the tint follows support on each of the panel's frames.
+fn panel_material(root : view::View, wid : Int) -> () -> Bool {
+  if wid <= 0 { return fn() { false } }
   let applied = signals::signal(false)
+  let live = signals::signal(false)
   ui::after(root, 0.0, fn() {
-    if ui::current_window_id() == wid && hostapi::window_current() == wid && panel_acrylic_supported() {
-      applied.set(hostapi::set_window_backdrop(hostapi::WindowBackdrop::Acrylic))
-    }
+    if ui::current_window_id() != wid || hostapi::window_current() != wid || !panel_acrylic_supported() { return }
+    if !hostapi::set_window_backdrop(hostapi::WindowBackdrop::Acrylic) { return }
+    applied.set(true)
+    live.set(true)
+    let hook = ui::on_before_frame(fn() {
+      if ui::current_window_id() == wid && hostapi::window_current() == wid {
+        live.set(panel_acrylic_supported())
+      }
+    })
+    root.owns(fn() { ui::remove_before_frame(hook) }) |> ignore
   }) |> ignore
-  fn() { applied.get() }
+  fn() { applied.get() && live.get() && !ui::glass_solid() && !ui::more_contrast() }
 }
 
 let panel_wid : signals::Ref[Int] = signals::ref_new(0)
@@ -103,7 +113,7 @@ fn panel_top(y : Double, height : Double) -> Double {
 /// (Windows may refuse the foreground: then brought in front as an app's window is, once).
 fn show_panel() -> Bool {
   if panel_wid.v <= 0 {
-    panel_wid.v = ui::window_open_here(panel_spec(panel_acrylic_supported()))
+    panel_wid.v = ui::window_open_here(panel_spec())
   }
   let wid = panel_wid.v
   if wid <= 0 {
@@ -142,7 +152,7 @@ fn install_window_tree(k : Kite) -> Unit {
     fn(root : view::View) {
       ui::set_tree_theme(app_theme)
       if what.contains("kitebar-panel") {
-        panel(root, k, acrylic=panel_material(root, wid, what))
+        panel(root, k, acrylic=panel_material(root, wid))
       } else if what.contains("kitebar-toast") {
         toast_view(root, toast_state, fn() {
           if toast_wid.v == wid { hostapi::window_set_visible(wid, false) }

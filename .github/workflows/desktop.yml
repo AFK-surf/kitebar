@@ -20,11 +20,14 @@ jobs:
         include:
           - os: macos-15
             archive: Kitebar-macOS-arm64
-          - os: windows-2022
+          - os: windows-2025
             archive: Kitebar-Windows-x64
     name: ${{ matrix.archive }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 3
+    env:
+      PION_REV: 413204a153e1511a0d34b83ef392b3a3889d9fbf
+      INVAR_REV: 7112e22dead38e7f8c85430c93efa106e7cc5121
     steps:
       - name: Record job start
         shell: bash
@@ -36,9 +39,9 @@ jobs:
           path: kitebar
 
       - name: Fetch pinned public Invar source
+        if: runner.os == 'macOS'
         shell: bash
         env:
-          INVAR_REV: 7cfb7af6a08c2e5eca0b8dc009b2f81c37a0ff09
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
@@ -56,33 +59,18 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: kitebar-${{ matrix.os }}-${{ hashFiles('kitebar/scripts/build.py', 'kitebar/.github/workflows/desktop.yml') }}-${{ github.sha }}
+          key: kitebar-${{ matrix.os }}-${{ env.PION_REV }}-${{ env.INVAR_REV }}-${{ hashFiles('kitebar/pion.lock', 'kitebar/shots/pion.lock') }}-${{ github.sha }}
           restore-keys: |
-            kitebar-${{ matrix.os }}-${{ hashFiles('kitebar/scripts/build.py', 'kitebar/.github/workflows/desktop.yml') }}-
+            kitebar-${{ matrix.os }}-${{ env.PION_REV }}-
 
       - name: Test, package and observe the Windows launcher panel
         if: runner.os == 'Windows'
         working-directory: kitebar
         shell: cmd
         env:
+          GIT_TERMINAL_PROMPT: '0'
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
-        run: |
-          @echo off
-          setlocal EnableExtensions DisableDelayedExpansion
-          set "VS_ROOT="
-          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\kitebar-vswhere.txt"
-          if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
-          for /f "usebackq delims=" %%I in ("%RUNNER_TEMP%\kitebar-vswhere.txt") do (
-            if defined VS_ROOT exit /b 1
-            set "VS_ROOT=%%I"
-          )
-          if not defined VS_ROOT exit /b 1
-          call "%VS_ROOT%\VC\Auxiliary\Build\vcvars64.bat"
-          if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
-          if not defined INCLUDE exit /b 1
-          if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" exit /b 1
-          python scripts/build.py --ci
-          exit /b %ERRORLEVEL%
+        run: python scripts/build.py --ci
 
       - name: Test, package and observe the macOS launcher panel
         if: runner.os == 'macOS'
@@ -91,6 +79,15 @@ jobs:
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
         run: python3 scripts/build.py --ci
+
+      # Save right after the build, before the slower hosted tests, so a cold
+      # main run that later hits the job timeout still leaves a warm cache.
+      - name: Warm Pion cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Upload native Windows panel pictures
         if: >-
@@ -101,6 +98,7 @@ jobs:
           name: Kitebar-Windows-x64-3x
           path: kitebar/out/windows-shots/*.png
           if-no-files-found: error
+          compression-level: 1
 
       - name: Test panel focus and restoration on a disposable Mac
         if: runner.os == 'macOS' && runner.environment == 'github-hosted'
@@ -129,13 +127,6 @@ jobs:
           path: kitebar/out/${{ matrix.archive }}.zip
           if-no-files-found: error
           compression-level: 0
-
-      - name: Warm Pion cache on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/pion-cas
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Check 60s duration target
         if: always()

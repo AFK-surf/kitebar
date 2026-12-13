@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -56,7 +57,21 @@ def compiler(folder, system):
     return home
 
 
-def windows_pion_cache(work):
+def collect_tools(jobs):
+    results = {}
+    errors = []
+    for name, job in jobs.items():
+        try:
+            results[name] = job.result()
+        except (Exception, SystemExit) as error:
+            print(f"{name} setup failed: {error}", file=sys.stderr, flush=True)
+            errors.append(error)
+    if errors:
+        raise errors[0]
+    return results
+
+
+def windows_pion_cache(work, base_env):
     archive = verified_file(f"{CCACHE}.zip",
                             f"https://github.com/ccache/ccache/releases/download/v4.14.4/{CCACHE}.zip",
                             CCACHE_SHA256)
@@ -67,11 +82,17 @@ def windows_pion_cache(work):
     # Each ccache copy looks up its own name in the real LLVM directory.
     shutil.copyfile(ccache, tools / "clang.exe")
     shutil.copyfile(ccache, tools / "clang++.exe")
-    env = dict(os.environ, CC=str(tools / "clang.exe"), CXX=str(tools / "clang++.exe"),
-               CCACHE_PATH=str(Path(os.environ["CC"]).parent),
-               CCACHE_DIR=str(work / "objects"), CCACHE_DEPEND="1")
-    run(Path(env["CC"]), "--version", env=env)
-    run(Path(env["CXX"]), "--version", env=env)
+    # Keep objects beside the restored Pion cache so the workflow saves both.
+    persistent = base_env.get("PION_CACHE_DIR")
+    objects = Path(persistent) / "ccache" if persistent else work / "objects"
+    objects.mkdir(parents=True, exist_ok=True)
+    print(f"ccache directory {objects} ({'persistent' if persistent else 'temporary'})", flush=True)
+    env = dict(base_env, CC=str(tools / "clang.exe"), CXX=str(tools / "clang++.exe"),
+               CCACHE_PATH=str(Path(base_env["CC"]).parent),
+               CCACHE_DIR=str(objects), CCACHE_DEPEND="1")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        collect_tools({key: pool.submit(run, Path(env[key]), "--version", env=env)
+                       for key in ("CC", "CXX")})
     return ccache, env
 
 
@@ -101,26 +122,148 @@ def mac_runtime(home):
                       PION_RT_SIMD_LIB=str(lib / "libpionrt_simd.a"))
 
 
-def configure(home, windows):
-    for key in ("PION_RT_LIB", "PION_RT_SIMD_LIB", "PION_RT_EXTRA_CFLAGS", "PION_SRC", "PION_QBE"):
-        os.environ.pop(key, None)
-    if not windows:
-        os.environ["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
-        mac_runtime(home)
-        return home / "bin/pionc"
-
+def windows_tools():
     # Use the SDK from the x64 VS developer environment. Leave PION_RT_LIB
     # unset so pionc builds the MSVC runtime object from share/pion/runtime.
     llvm = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LLVM/bin"
-    os.environ.update(CC=str(llvm / "clang.exe"), CXX=str(llvm / "clang++.exe"),
-                      PION_WIN_ABI="msvc", CPATH=str(home / "share/pion/runtime"),
-                      PATH=str(llvm) + os.pathsep + os.environ["PATH"])
-    if not (llvm / "clang.exe").is_file() or not os.environ.get("INCLUDE"):
-        raise SystemExit("Use the VS 2022 x64 developer prompt with LLVM installed.")
+    if not (llvm / "clang.exe").is_file():
+        raise SystemExit("Install LLVM in the standard Program Files directory.")
+    os.environ.update(CC=str(llvm / "clang.exe"), CXX=str(llvm / "clang++.exe"), PION_WIN_ABI="msvc")
     # Windows' system bash.exe may be a WSL launcher. Use Git for Windows.
-    git_bash = Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
+    return llvm, Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
+
+
+VCVARS_MARK = "===KITEBAR_VCVARS_ENV==="
+
+
+def vs_output(stage, args, **options):
+    try:
+        return subprocess.check_output(args, stderr=subprocess.PIPE, **options)
+    except subprocess.CalledProcessError as error:
+        # Keep stderr on the cause. Tool output may contain environment values.
+        raise SystemExit(f"{stage} failed with exit code {error.returncode}") from error
+
+
+def vcvars_split(data):
+    # cmd /u writes the marker and set output as UTF-16. Find the marker in the
+    # raw bytes, since helpers vcvars runs before it may write single-byte text.
+    mark = VCVARS_MARK.encode("utf-16-le")
+    index = data.find(mark)
+    if index < 0:
+        return data, None
+    return data[:index], data[index + len(mark):].decode("utf-16-le")
+
+
+def vcvars_diagnostics(stdout, stderr):
+    # Only what vcvars printed before the marker. Drop anything shaped like a variable.
+    for name, data in (("stdout", vcvars_split(stdout or b"")[0]), ("stderr", stderr or b"")):
+        wide = len(data) >= 2 and data[1::2].count(0) * 2 >= len(data) // 2
+        text = data.decode("utf-16-le" if wide else "utf-8", errors="replace").replace("\ufeff", "")
+        lines = [line for line in text.splitlines() if line.strip() and "=" not in line]
+        print(f"vcvars64.bat {name} before {VCVARS_MARK} ({len(lines)} lines):", file=sys.stderr)
+        for line in lines[-40:]:
+            print("  " + line, file=sys.stderr)
+    sys.stderr.flush()
+
+
+def visual_studio():
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    roots = vs_output("vswhere", [
+        vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        "-property", "installationPath", "-utf8"]).decode("utf-8-sig").splitlines()
+    if len(roots) != 1 or not Path(roots[0]).is_absolute():
+        raise SystemExit("Expected one installation path from vswhere -latest.")
+    # Keep paths out of cmd syntax. Only query tool variables after vcvars succeeds.
+    # 'set LIB' also returns LIBPATH. Discard other prefix matches such as PATHEXT.
+    # Print vcvars' own diagnostics, then a marker. Only lines after it are parsed.
+    command = (r"call .\vcvars64.bat -vcvars_ver=14.44 && (echo " + VCVARS_MARK + "&set INCLUDE&set LIB&set PATH"
+               "&if defined EXTERNAL_INCLUDE set EXTERNAL_INCLUDE"
+               "&if defined VCToolsInstallDir set VCToolsInstallDir"
+               "&if defined WindowsSdkDir set WindowsSdkDir"
+               "&if defined WindowsSDKVersion set WindowsSDKVersion"
+               "&if defined UniversalCRTSdkDir set UniversalCRTSdkDir"
+               "&if defined UCRTVersion set UCRTVersion"
+               "&set VCToolsVersion&set VSCMD_ARG_TGT_ARCH)")
+    cmd = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+    result = subprocess.run([cmd, "/d", "/u", "/v:off", "/s", "/c", command], capture_output=True,
+                            cwd=Path(roots[0]) / "VC/Auxiliary/Build")
+    text = vcvars_split(result.stdout)[1]
+    if result.returncode or text is None:
+        vcvars_diagnostics(result.stdout, result.stderr)
+        raise SystemExit(f"vcvars64.bat failed with exit code {result.returncode}")
+    required = {"INCLUDE", "LIB", "PATH", "VCTOOLSVERSION", "VSCMD_ARG_TGT_ARCH"}
+    allowed = required | {"LIBPATH", "EXTERNAL_INCLUDE", "VCTOOLSINSTALLDIR", "WINDOWSSDKDIR",
+                          "WINDOWSSDKVERSION", "UNIVERSALCRTSDKDIR", "UCRTVERSION"}
+    env = {}
+    for line in text.splitlines():
+        name, sep, value = line.partition("=")
+        key = name.upper()
+        if sep and key in allowed and value.strip():
+            env[key] = value
+    missing = sorted(required - env.keys())
+    if missing:
+        vcvars_diagnostics(result.stdout, result.stderr)
+        raise SystemExit("Missing Visual Studio settings: " + ", ".join(missing))
+    version = env["VCTOOLSVERSION"]
+    if env["VSCMD_ARG_TGT_ARCH"].lower() != "x64" or not re.fullmatch(r"14\.44\.[0-9]+(\.[0-9]+)*", version):
+        raise SystemExit("Expected the x64 MSVC 14.44 toolset.")
+    print("VCToolsVersion=" + version, flush=True)
+    return env
+
+
+def fetch_webview2(git_bash):
     run(git_bash, (HOST / "tools/fetch-webview2.sh").as_posix())
-    return home / "bin/pionc.exe"
+
+
+def prepare_invar(git_bash):
+    revision = os.environ.get("INVAR_REV", "")
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise SystemExit("Expected a full lowercase Invar revision.")
+    source = ROOT.parent / "invar"
+    source.mkdir(exist_ok=True)
+    if source.is_symlink() or any(source.iterdir()):
+        raise SystemExit("Expected an empty Invar directory.")
+    git = ("git", "-C", source)
+    run(*git, "init", "-q")
+    run(*git, "fetch", "-q", "--no-tags", "--depth=1", "https://github.com/AFK-surf/invar.git", revision)
+    fetched = subprocess.check_output([*git, "rev-parse", "--verify", "FETCH_HEAD"])
+    if fetched.rstrip(b"\r\n") != revision.encode("ascii"):
+        raise SystemExit("Unexpected Invar revision.")
+    run(*git, "checkout", "-q", "--detach", "FETCH_HEAD")
+    fetch_webview2(git_bash)
+
+
+def reset_pion_env():
+    for key in ("PION_RT_LIB", "PION_RT_SIMD_LIB", "PION_RT_EXTRA_CFLAGS", "PION_SRC", "PION_QBE"):
+        os.environ.pop(key, None)
+
+
+def prepare_windows_ci(folder, cache_work):
+    reset_pion_env()
+    llvm, git_bash = windows_tools()
+    # Keep the process environment fixed until all four jobs finish.
+    os.environ.pop("CPATH", None)
+    base_env = os.environ.copy()
+    start = time.monotonic()
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tools = collect_tools({
+                "Visual Studio": pool.submit(visual_studio),
+                "Pion": pool.submit(compiler, folder, sys.platform),
+                "Invar/WebView2": pool.submit(prepare_invar, git_bash),
+                "ccache": pool.submit(windows_pion_cache, cache_work, base_env),
+            })
+    finally:
+        print(f"Windows parallel setup took {time.monotonic() - start:.2f}s", flush=True)
+    home = tools["Pion"]
+    ccache, env = tools["ccache"]
+    sdk = tools["Visual Studio"]
+    sdk.update(PATH=str(llvm) + os.pathsep + sdk["PATH"], CPATH=str(home / "share/pion/runtime"))
+    os.environ.update(sdk)
+    env.update(sdk)
+    env.pop("KITEBAR_SHOTS", None)
+    env.pop("MBUI_NO_SINGLE_INSTANCE", None)
+    return home, ccache, env
 
 
 def licenses(home, destination):
@@ -183,15 +326,26 @@ def windows_tests(pionc, env):
     for pattern in ("msyh*.ttc", "simsun.ttc", "simhei.ttf"):
         matches = sorted(f.name for f in fonts.glob(pattern) if f.is_file())
         print("Windows CJK font files", pattern, ", ".join(matches) or "none", flush=True)
-    # Render in the same Pion test invocation. Publish only complete sets.
     with tempfile.TemporaryDirectory(dir=OUT) as temp:
         shots = Path(temp) / "shots"
         shots.mkdir()
         run_pion(pionc, "test", "--package", "engine", "--package", "desktop",
                  "--package", "kitebar", "--package", "kitebar_shots", "shots",
-                 env=dict(env, MBUI_NO_SINGLE_INSTANCE="1", KITEBAR_SHOTS=str(shots)))
+                 env=dict(env, MBUI_NO_SINGLE_INSTANCE="1", KITEBAR_SHOTS=str(shots), PION_JOBS="2"))
         verify_windows_shots(shots)
         shots.rename(OUT / "windows-shots")
+
+
+def windows_ci(pionc, env, release):
+    # Start everything at once. Release mode strips debug_assert, so the tests
+    # keep their own development build. The two Pion commands share the cache
+    # and split the runner's cores. No compiler output is read for scheduling.
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        collect_tools({"Native tests": pool.submit(native_tests, True),
+                       "Pion test": pool.submit(windows_tests, pionc, env),
+                       "Pion build": pool.submit(run_pion, *release, env=dict(env, PION_JOBS="2"))})
+    print(f"Windows tests and release took {time.monotonic() - start:.2f}s", flush=True)
 
 
 def verify_launcher(exe):
@@ -222,8 +376,8 @@ def verify_windows(exe):
 
 
 def smoke(exe, windows):
-    # A clean hosted runner only. The observer sees window bounds and the
-    # child PID, never keystrokes, accessibility data, or clipboard contents.
+    # A clean hosted runner only. The observer checks window geometry by PID,
+    # never keystrokes, accessibility data, or clipboard contents.
     observer = OUT / ("observe.exe" if windows else "observe")
     if not windows:
         run("clang", "scripts/observe.c", "-o", observer, "-framework", "CoreGraphics", "-framework", "CoreFoundation")
@@ -247,34 +401,46 @@ def main():
         raise SystemExit("Supported build hosts: macOS Apple Silicon and Windows x64")
     if ci and os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("--ci is for GitHub Actions only")
+    if ci and os.environ.get("PION_REV") != PIN:
+        raise SystemExit("The CI cache revision must match the pinned Pion compiler")
     os.chdir(ROOT)
     OUT.mkdir(exist_ok=True)
     with ExitStack() as stack:
         folder = stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))
-        home = compiler(folder, sys.platform)
-        pionc = configure(home, windows)
-        env = os.environ
-        ccache = None
         if ci and windows:
             work = stack.enter_context(tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]))
-            ccache, env = windows_pion_cache(Path(work))
+            home, ccache, env = prepare_windows_ci(folder, Path(work))
+        else:
+            home = compiler(folder, sys.platform)
+            reset_pion_env()
+            if windows:
+                llvm, git_bash = windows_tools()
+                if not os.environ.get("INCLUDE"):
+                    raise SystemExit("Use the VS 2022 x64 developer prompt with LLVM installed.")
+                os.environ["PATH"] = str(llvm) + os.pathsep + os.environ["PATH"]
+                os.environ["CPATH"] = str(home / "share/pion/runtime")
+                fetch_webview2(git_bash)
+            else:
+                os.environ["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
+                mac_runtime(home)
+            ccache, env = None, os.environ
+        pionc = home / ("bin/pionc.exe" if windows else "bin/pionc")
         bundle = OUT / ("windows" if windows else "Kitebar.app")
         if bundle.exists():
             shutil.rmtree(bundle)
         exe = bundle / ("Kitebar.exe" if windows else "Contents/MacOS/Kitebar")
         exe.parent.mkdir(parents=True)
-        if ci:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                native = pool.submit(native_tests, windows)
-                if windows:
-                    windows_tests(pionc, env)
-                else:
+        release = (pionc, "build", "--release", ".", "-o", exe)
+        if ci and windows:
+            windows_ci(pionc, env, release)
+        else:
+            if ci:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    native = pool.submit(native_tests, windows)
                     run_pion(pionc, "test", ".",
                              env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
-                native.result()
-            if ccache:
-                run(ccache, "--show-stats", env=env)
-        run_pion(pionc, "build", "--release", ".", "-o", exe, env=env)
+                    native.result()
+            run_pion(*release, env=env)
         verify_launcher(exe)
         if ccache:
             run(ccache, "--show-stats", env=env)

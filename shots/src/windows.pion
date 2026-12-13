@@ -53,6 +53,32 @@ fn enter_ink(world : World, label : String, rgba : FixedArray[Byte], stride : In
   count >= 30 && w >= 24 && h >= 16 && dx.abs() <= 6.0 && dy.abs() <= 2.0
 }
 
+// At 3x the first two rows meet at y=405. Sample a column clear of text
+// and icons, including one pixel of each highlight around the 6px gap.
+fn favorites_gap(world : World, name : String, dark : Bool, rgba : FixedArray[Byte], stride : Int) -> Bool {
+  let luma = fn(y : Int) -> Int {
+    let i = (y * stride + 1400) * 4
+    (2126 * rgba[i].to_int() + 7152 * rgba[i + 1].to_int() + 722 * rgba[i + 2].to_int() + 5000) / 10000
+  }
+  let selected = luma(350)
+  let hover = luma(460)
+  let bg = luma(576)
+  // Allow for the dark gradient, keeping the three reference bands disjoint.
+  let tolerance = 2
+  let direction = if dark { 1 } else { -1 }
+  let mut ok = direction * (selected - hover) > 2 * tolerance && direction * (hover - bg) > 2 * tolerance
+  let samples : Array[String] = []
+  for y in 401..<409 {
+    let value = luma(y)
+    let expected = if y == 401 { selected } else if y == 408 { hover } else { bg }
+    if (value - expected).abs() > tolerance { ok = false }
+    samples.push("\{value}")
+  }
+  let band = samples.join(",")
+  io_println(world, "\{name} gap x=1400 luma selected@350=\{selected} hover@460=\{hover} bg@576=\{bg} y401..408=[\{band}] ok=\{ok}")
+  ok
+}
+
 fn windows_pictures(world : World, dir : String) -> Int {
   let w = kitebar::panel_w
   let h = kitebar::panel_h
@@ -66,6 +92,7 @@ fn windows_pictures(world : World, dir : String) -> Int {
   // Give the native decoder a turn only while the Tester awaits an image.
   let live = ui::Live::{ host: host::native_host(), turn: fn() { host::pump_main_loop(1.0) } }
   let rgba = FixedArray::make(pw * ph * 4, 0.to_byte())
+  let mut gaps_ok = true
   for page in windows_pages() {
     for dark in [false, true] {
       let k = kitebar::demo_state(page, windows=true)
@@ -97,7 +124,8 @@ fn windows_pictures(world : World, dir : String) -> Int {
       let (inst, n) = film::prepare_metal_instances(t.scene())
       let bg = if dark { 0.10 } else { 0.98 }
       let ok = hostapi::drawn_pixels_of(inst, n, bg, bg, bg, scale, pw, ph, rgba)
-      t.dispose()
+      let check_gap = page == "15-favorites" && ok && svg_failures == 0
+      if !check_gap { t.dispose() }
       let path = dir + "/" + name + ".png"
       if !ok {
         io_println(world, "Windows readback failed for \{path}")
@@ -112,11 +140,26 @@ fn windows_pictures(world : World, dir : String) -> Int {
       match fs_write_bytes(world, path, pixels::png(pw, ph, rgba)) {
         Ok(_) => io_println(world, "wrote \{path} (\{pw}x\{ph})")
         Err(e) => {
+          if check_gap { t.dispose() }
           io_println(world, "could not write \{path}: \{e}")
           return 1
         }
       }
+      if check_gap {
+        // Reuse the buffer only after writing the original, unhovered PNG.
+        t.move_to(300.0, 150.0)
+        t.frame(ms=16.0)
+        let (moved, count) = film::prepare_metal_instances(t.scene())
+        let read = hostapi::drawn_pixels_of(moved, count, bg, bg, bg, scale, pw, ph, rgba)
+        t.dispose()
+        if !read {
+          io_println(world, "\{name} hover readback failed")
+          return 1
+        }
+        // Keep both themes' readings even if the first gap is wrong.
+        if !favorites_gap(world, name, dark, rgba, pw) { gaps_ok = false }
+      }
     }
   }
-  0
+  if gaps_ok { 0 } else { 1 }
 }

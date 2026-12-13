@@ -1,5 +1,8 @@
 // Black-box test of the unpacked Windows executable. Only a disposable
 // GitHub-hosted desktop is eligible. The marker never launches Kitebar.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
@@ -11,11 +14,14 @@
 #include <stdlib.h>
 #include <wchar.h>
 #ifdef _MSC_VER
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "gdi32.lib")
 #endif
 
 static PROCESS_INFORMATION app;
-static HWND fixture, panel, edit;
+static HWND fixture, panel, edit, patch;
+static int patch_clicks;
 static int accepting, changes;
 static const wchar_t previous[] = L"Kitebar fixture A";
 static wchar_t preferences[32768];
@@ -26,6 +32,7 @@ static wchar_t shortcut[32768], query[17];
 static int own_link, gestures, keys;
 static LARGE_INTEGER frequency;
 static const char *stage = "setup";
+static double reopen_ms[2][12];
 
 static int env_is(const char *name, const char *value) {
   const char *v = getenv(name);
@@ -81,6 +88,13 @@ static _Noreturn void fail(const char *what, int line) {
 // This edit is the same control before and after every panel transition.
 // A duplicate paste or any change other than the older fixture is fatal.
 static LRESULT CALLBACK destination(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+  if (patch && w == patch) {
+    // The background patch never takes the foreground. It only counts clicks
+    // that passed through the panel's transparent corner.
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (msg == WM_LBUTTONDOWN) ++patch_clicks;
+    return DefWindowProcW(w, msg, wp, lp);
+  }
   if (msg == WM_SETFOCUS && edit) {
     SetFocus(edit);
     return 0;
@@ -178,14 +192,16 @@ static BOOL CALLBACK find_panel(HWND w, LPARAM unused) {
   return FALSE;
 }
 
-static int visible(void) {
+static int visible(DWORD *seen) {
   if (!panel) EnumWindows(find_panel, 0);
   if (!panel || !IsWindowVisible(panel) || IsIconic(panel)) return 0;
   REQUIRE(is_panel(panel));
   RECT bounds;
   if (!GetClientRect(panel, &bounds) || bounds.bottom < 300) return 0;
   DWORD cloaked = 0;
-  return SUCCEEDED(DwmGetWindowAttribute(panel, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked;
+  if (FAILED(DwmGetWindowAttribute(panel, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) return 0;
+  if (seen) *seen |= cloaked; // A brief cloak can fall between samples.
+  return !cloaked;
 }
 
 static int focused(HWND w) {
@@ -219,6 +235,7 @@ static void pump(DWORD ms) {
     pump(5); \
   } \
 } while (0)
+
 
 // Wake the message wait on a show notification. The time endpoint always
 // comes from observing the live HWND, not a queued notification timestamp.
@@ -265,8 +282,9 @@ static void dismiss(void) {
 
 static void summon(WORD key, int sample) {
   REQUIRE(owner(panel) == app.dwProcessId && !IsWindowVisible(panel) && focused(fixture));
+  DWORD seen = 0;
   LONGLONG start = press(fixture, key, 1, 1, 0);
-  AWAIT(visible(), 4000);
+  AWAIT(visible(&seen), 4000);
   LONGLONG elapsed = ticks() - start;
   AWAIT(focused(panel), 4000);
   if (sample >= 0) {
@@ -274,6 +292,8 @@ static void summon(WORD key, int sample) {
     printf("Ctrl+Alt+%s %s=%d ticks=%lld visible_ms=%.3f focus_ms=%.3f chords=1 keydowns=3\n",
            key == VK_SPACE ? "Space" : "V", sample ? "sample" : "warmup", sample, elapsed,
            1000.0 * elapsed / frequency.QuadPart, 1000.0 * ready / frequency.QuadPart);
+    printf("reopen %s index=%d cloak_mask=%lu\n", key == VK_SPACE ? "Space" : "V", sample, (unsigned long)seen);
+    if (sample < 12) reopen_ms[key != VK_SPACE][sample] = 1000.0 * elapsed / frequency.QuadPart;
   }
 }
 
@@ -342,6 +362,187 @@ static void settle(DWORD ms) {
   while (GetTickCount64() < until) pump(10);
 }
 
+// Seen from outside the process: Invar clips the panel with DirectComposition
+// and never with a window region.
+static void require_no_region(HWND hwnd) {
+  HRGN region = CreateRectRgn(0, 0, 0, 0);
+  REQUIRE(region);
+  int kind = GetWindowRgn(hwnd, region);
+  REQUIRE(DeleteObject(region));
+  REQUIRE(kind == ERROR);
+}
+
+static int luma(COLORREF c) {
+  return (299 * GetRValue(c) + 587 * GetGValue(c) + 114 * GetBValue(c)) / 1000;
+}
+
+struct corner_probe {
+  RECT bounds;   // panel window rect when sampling began
+  RECT area;     // screen rect of the patch and the capture
+  int radius;    // panel radius in device pixels
+  int size;      // side of the captured square
+  int *delta;    // white minus black luma for each captured pixel
+};
+
+static int probe_stable(const struct corner_probe *probe) {
+  RECT now;
+  return WaitForSingleObject(app.hProcess, 0) == WAIT_TIMEOUT && focused(panel) &&
+         GetWindowRect(panel, &now) && EqualRect(&now, &probe->bounds) &&
+         owner(patch) == GetCurrentProcessId() && IsWindowVisible(patch);
+}
+
+// Fill the patch, let DWM compose twice and copy the square in one BitBlt.
+static const char *capture_fill(struct corner_probe *probe, int white) {
+  RECT client;
+  HDC dc = GetDC(patch);
+  if (!dc || !GetClientRect(patch, &client)) {
+    if (dc) ReleaseDC(patch, dc);
+    return "patch unavailable";
+  }
+  int painted = FillRect(dc, &client, (HBRUSH)GetStockObject(white ? WHITE_BRUSH : BLACK_BRUSH));
+  ReleaseDC(patch, dc);
+  if (!painted || !GdiFlush() || !UpdateWindow(patch) || FAILED(DwmFlush()) || FAILED(DwmFlush()))
+    return "patch paint or flush failed";
+  if (!probe_stable(probe)) return "panel moved, closed or lost focus";
+  int n = probe->size;
+  BITMAPINFO info = {0};
+  info.bmiHeader.biSize = sizeof info.bmiHeader;
+  info.bmiHeader.biWidth = n;
+  info.bmiHeader.biHeight = -n;
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void *bits = NULL;
+  HDC screen = GetDC(NULL);
+  HDC memory = screen ? CreateCompatibleDC(screen) : NULL;
+  HBITMAP bitmap = memory ? CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+  HGDIOBJ old = bitmap ? SelectObject(memory, bitmap) : NULL;
+  int copied = old && BitBlt(memory, 0, 0, n, n, screen, probe->area.left, probe->area.top, SRCCOPY) && GdiFlush();
+  if (copied) {
+    const uint32_t *px = bits;
+    for (int i = 0; i < n * n; ++i) {
+      uint32_t v = px[i];  // BGRA
+      int y = luma(RGB((v >> 16) & 255, (v >> 8) & 255, v & 255));
+      probe->delta[i] += white ? y : -y;
+    }
+  }
+  if (old) SelectObject(memory, old);
+  if (bitmap) DeleteObject(bitmap);
+  if (memory) DeleteDC(memory);
+  if (screen) ReleaseDC(NULL, screen);
+  if (!copied) return "screen capture failed";
+  return probe_stable(probe) ? NULL : "panel moved, closed or lost focus during capture";
+}
+
+static void cursor_to(POINT p) {
+  INPUT in = {0};
+  in.type = INPUT_MOUSE;
+  in.mi.dwFlags = MOUSEEVENTF_MOVE;  // An empty move reaches the panel's raw input sink.
+  REQUIRE(SetCursorPos(p.x, p.y) && SendInput(1, &in, sizeof in) == 1);
+  POINT now;
+  AWAIT(GetCursorPos(&now) && now.x == p.x && now.y == p.y, 1000);
+}
+
+static void click(void) {
+  INPUT in[2] = {0};
+  in[0].type = in[1].type = INPUT_MOUSE;
+  in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+  in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+  REQUIRE(SendInput(2, in, sizeof(INPUT)) == 2);
+}
+
+// Pixels outside the top-left arc must follow the patch exactly, the arc
+// must keep antialiased pixels between background and panel, and a click
+// outside the arc must reach the patch in this process.
+static const char *probe_corner(struct corner_probe *probe, int *corner, int *control, int *inside, int *partial) {
+  ZeroMemory(probe->delta, sizeof(int) * probe->size * probe->size);
+  for (int white = 0; white <= 1; ++white) {
+    const char *reason = capture_fill(probe, white);
+    if (reason) return reason;
+  }
+  int n = probe->size, half = n / 2, r = probe->radius;
+  // (half, half) is the panel's top-left pixel. The control lies left of the
+  // panel on the patch, the inside point well within the arc.
+  *corner = probe->delta[half * n + half];
+  *control = probe->delta[(half + r) * n + (half - r / 2 - 2)];
+  *inside = probe->delta[(half + r + 2) * n + (half + r + 2)];
+  *partial = 0;
+  int low = (*inside > 0 ? *inside : 0) + 16, high = *control - 16;
+  for (int y = 0; y <= r; ++y)
+    for (int x = 0; x <= r; ++x) {
+      int d = probe->delta[(half + y) * n + half + x];
+      if (d > low && d < high) ++*partial;
+    }
+  if (*control < 200) return "inconclusive control";
+  if (*inside < 0 || *inside >= 100) return "inside follows the background";
+  if (abs(*corner - *control) > 8) return "corner pixel differs from the background";
+  if (!*partial) return "no antialiased pixel on the arc";
+  return NULL;
+}
+
+static void check_panel(const char *label) {
+  REQUIRE(owner(panel) == app.dwProcessId && focused(panel));
+  require_no_region(panel);
+  REQUIRE(GetWindowLongW(panel, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP);
+  DPI_AWARENESS_CONTEXT previous_context = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(panel));
+  REQUIRE(previous_context);
+  int dpi = (int)GetDpiForWindow(panel);
+  REQUIRE(dpi > 0);
+  struct corner_probe probe = {0};
+  REQUIRE(GetWindowRect(panel, &probe.bounds));
+  probe.radius = MulDiv(12, dpi, 96);
+  int half = probe.radius + 12;
+  probe.size = 2 * half;
+  POINT corner = {probe.bounds.left, probe.bounds.top};
+  SetRect(&probe.area, corner.x - half, corner.y - half, corner.x + half, corner.y + half);
+  POINT far_corner = {probe.area.right - 1, probe.area.bottom - 1};
+  POINT near_corner = {probe.area.left, probe.area.top};
+  REQUIRE(MonitorFromPoint(near_corner, MONITOR_DEFAULTTONULL) && MonitorFromPoint(far_corner, MONITOR_DEFAULTTONULL));
+  probe.delta = calloc((size_t)probe.size * probe.size, sizeof(int));
+  REQUIRE(probe.delta);
+  patch = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"KitebarLauncherFixture", L"", WS_POPUP,
+                          probe.area.left, probe.area.top, probe.size, probe.size,
+                          NULL, NULL, GetModuleHandleW(NULL), NULL);
+  REQUIRE(patch && SetWindowPos(patch, panel, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE));
+
+  // A just revealed panel may still be composing: retry until it settles.
+  int c = 0, control = 0, inside = 0, partial = 0, tries = 0;
+  const char *reason = "not sampled";
+  ULONGLONG until = GetTickCount64() + 2000;
+  do {
+    if (tries++) pump(16);
+    reason = probe_corner(&probe, &c, &control, &inside, &partial);
+  } while (reason && GetTickCount64() < until);
+  printf("%s panel dpi=%d radius_px=%d region=none luma_delta corner=%d control=%d inside=%d "
+         "arc_partial_pixels=%d tries=%d\n", label, dpi, probe.radius, c, control, inside, partial, tries);
+  if (reason) fail(reason, __LINE__);
+
+  // Click outside the arc. Invar lets it through to the window underneath.
+  int before = patch_clicks;
+  cursor_to(corner);
+  AWAIT(WindowFromPoint(corner) == patch, 2000);
+  click();
+  AWAIT(patch_clicks == before + 1, 2000);
+  settle(50);
+  REQUIRE(patch_clicks == before + 1 && focused(panel));
+  POINT within = {corner.x + probe.radius + 2, corner.y + probe.radius + 2};
+  cursor_to(within);
+  AWAIT(WindowFromPoint(within) == panel, 2000);
+  printf("%s panel corner click passed through to fixture pid=%lu, inside hit panel pid=%lu\n",
+         label, GetCurrentProcessId(), app.dwProcessId);
+  // Park the pointer away from the panel so hover never changes its rows.
+  POINT park = {GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN) +
+                GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1};
+  REQUIRE(!PtInRect(&probe.bounds, park));
+  cursor_to(park);
+
+  REQUIRE(DestroyWindow(patch));
+  patch = NULL;
+  free(probe.delta);
+  require_no_region(panel);
+  REQUIRE(focused(panel) && SetThreadDpiAwarenessContext(previous_context));
+}
+
 static void seed(const wchar_t *s) {
   REQUIRE(focused(fixture));
   size_t bytes = (wcslen(s) + 1) * sizeof(wchar_t);
@@ -384,24 +585,54 @@ static void paste_previous(void) {
          changes, gestures - start_gestures, keys - start_keys);
 }
 
+// Match Invar's read-only checks, including the default on a failed query.
+static void report_glass_preferences(void) {
+  DWORD value = 1, size = sizeof value;
+  int reduced = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                             L"EnableTransparency", RRF_RT_REG_DWORD, NULL, &value, &size) == ERROR_SUCCESS && !value;
+  HIGHCONTRASTW hc = {0};
+  hc.cbSize = sizeof hc;
+  int contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) &&
+                 (hc.dwFlags & HCF_HIGHCONTRASTON);
+  printf("reduce_transparency=%d high_contrast=%d\n", reduced, contrast);
+}
+
+static int by_value(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+
+// Samples 1 to 11 reopen a panel that was shown before, so keepWarm holds its surfaces.
+static void report_reopen(int which) {
+  double sorted[11];
+  memcpy(sorted, reopen_ms[which] + 1, sizeof sorted);
+  qsort(sorted, 11, sizeof(double), by_value);
+  printf("reopen summary Ctrl+Alt+%s samples=11 warmup_ms=%.3f median_visible_ms=%.3f max_visible_ms=%.3f\n",
+         which ? "V" : "Space", reopen_ms[which][0], sorted[5], sorted[10]);
+}
+
 static void exercise(void) {
   stage = "initial Kitebar panel";
-  AWAIT(visible() && focused(panel) && hotkeys_ready(), 12000);
-  settle(80);
+  AWAIT(visible(NULL) && focused(panel) && hotkeys_ready(), 12000);
+  check_panel("initial");
   stage = "initial Esc and focus restoration";
   dismiss();
   puts("first show, Escape and external focus passed");
   stage = "launcher hotkey";
   for (int i = 0; i <= 11; ++i) {
     summon(VK_SPACE, i);
+    if (!i) check_panel("Ctrl+Alt+Space reopen");
     dismiss();
   }
   stage = "clipboard hotkey, single Esc and focus restoration";
   for (int i = 0; i <= 11; ++i) {
     summon('V', i);
+    if (!i) check_panel("Ctrl+Alt+V reopen");
     dismiss();
   }
   puts("Both hotkeys returned focus to the fixture after one Escape on every trial");
+  report_reopen(0);
+  report_reopen(1);
   paste_previous();
   stage = "search for newly installed shortcut";
   int start_keys = keys, start_gestures = gestures;
@@ -465,12 +696,12 @@ int main(void) {
   run_deadline = GetTickCount64() + 180000;
   fresh_preferences();
   install_marker();
-  stage = "fixture foreground";
   WNDCLASSW cls = {0};
   cls.hInstance = GetModuleHandleW(NULL);
   cls.lpfnWndProc = destination;
   cls.lpszClassName = L"KitebarLauncherFixture";
   REQUIRE(RegisterClassW(&cls));
+  stage = "fixture foreground";
   fixture = CreateWindowExW(0, cls.lpszClassName, L"Kitebar CI destination", WS_OVERLAPPEDWINDOW,
                             80, 80, 300, 160, NULL, NULL, GetModuleHandleW(NULL), NULL);
   REQUIRE(fixture);
@@ -482,6 +713,7 @@ int main(void) {
   SetFocus(edit);
   AWAIT(focused(fixture), 4000);
   stage = "launching unpacked Kitebar";
+  report_glass_preferences();
   launch(argv[1]);
   LocalFree(argv);
   exercise();

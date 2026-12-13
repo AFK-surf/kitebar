@@ -261,14 +261,12 @@ fn clip_type_overlay(layer : view::View, k : Kite) -> Unit {
         rows.box(fn(row : view::View) {
           let selected = fn() { k.type_sel.get() == i }
           let title = fn() { if k.page.get() == Page::Links { link_type_label(kind) } else { clip_type_label(kind) } }
-          row.height(32.0).rigid().padding((8.0, 0.0, 8.0, 0.0)).lies_along(view::Lies::Middle).radius(6.0)
-            .ground(fn() { if selected() { pal().bar } else if row.pointed() { pal().tile } else { 0L } })
-            .says(fn() { Some(view::said(view::Role::Button, label=title(), selected=selected())) })
-            .on_press(fn() {
-              if k.page.get() == Page::Links { k.set_link_type(kind) } else { k.set_clip_type(kind) }
+          menu_row(row, title, selected, fn() {
+            if k.page.get() == Page::Links { k.set_link_type(kind) } else { k.set_clip_type(kind) }
+          }, fn(body : view::View) {
+            body.box(fn(w : view::View) {
+              w.words(title, look=look(14.0, weight=500)).ink(fn() { pal().ink })
             })
-          row.box(fn(w : view::View) {
-            w.words(title, look=look(14.0, weight=500)).ink(fn() { pal().ink })
           })
         })
       }
