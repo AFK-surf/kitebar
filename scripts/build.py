@@ -71,6 +71,17 @@ def collect_tools(jobs):
     return results
 
 
+def fresh_dir(stack, path):
+    if path.exists() or path.is_symlink():
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+    path.mkdir(parents=True)
+    stack.callback(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
 def windows_pion_cache(work, base_env):
     archive = verified_file(f"{CCACHE}.zip",
                             f"https://github.com/ccache/ccache/releases/download/v4.14.4/{CCACHE}.zip",
@@ -84,15 +95,28 @@ def windows_pion_cache(work, base_env):
     shutil.copyfile(ccache, tools / "clang++.exe")
     # Keep objects beside the restored Pion cache so the workflow saves both.
     persistent = base_env.get("PION_CACHE_DIR")
-    objects = Path(persistent) / "ccache" if persistent else work / "objects"
+    cache_dir = Path(persistent).resolve() if persistent else None
+    objects = cache_dir / "ccache" if cache_dir else work / "objects"
     objects.mkdir(parents=True, exist_ok=True)
-    print(f"ccache directory {objects} ({'persistent' if persistent else 'temporary'})", flush=True)
-    env = dict(base_env, CC=str(tools / "clang.exe"), CXX=str(tools / "clang++.exe"),
-               CCACHE_PATH=str(Path(base_env["CC"]).parent),
-               CCACHE_DIR=str(objects), CCACHE_DEPEND="1")
+    print(f"ccache directory {objects} ({'persistent' if cache_dir else 'temporary'})", flush=True)
+    env = dict(
+        base_env,
+        CC=str(tools / "clang.exe"),
+        CXX=str(tools / "clang++.exe"),
+        CCACHE_PATH=str(Path(base_env["CC"]).parent),
+        CCACHE_DIR=str(objects),
+        CCACHE_DEPEND="1",
+        CCACHE_NOHASHDIR="1",
+        CCACHE_BASEDIR=str(ROOT.parent),
+        CCACHE_COMPILERCHECK="content",
+        CCACHE_SLOPPINESS="include_file_mtime,include_file_ctime",
+    )
+    if cache_dir is not None:
+        env["PION_CACHE_DIR"] = str(cache_dir)
     with ThreadPoolExecutor(max_workers=2) as pool:
         collect_tools({key: pool.submit(run, Path(env[key]), "--version", env=env)
                        for key in ("CC", "CXX")})
+    run(ccache, "--zero-stats", env=env)
     return ccache, env
 
 
@@ -406,10 +430,10 @@ def main():
     os.chdir(ROOT)
     OUT.mkdir(exist_ok=True)
     with ExitStack() as stack:
-        folder = stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))
+        folder = fresh_dir(stack, OUT / f"pion-{PIN}")
         if ci and windows:
-            work = stack.enter_context(tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]))
-            home, ccache, env = prepare_windows_ci(folder, Path(work))
+            work = fresh_dir(stack, Path(os.environ["RUNNER_TEMP"]) / f"kitebar-{CCACHE}")
+            home, ccache, env = prepare_windows_ci(folder, work)
         else:
             home = compiler(folder, sys.platform)
             reset_pion_env()
@@ -452,7 +476,6 @@ def main():
             licenses(home, bundle / "Contents/Resources/Licenses")
             run("bash", "scripts/package-mac.sh")
         if ci:
-            check = Path(folder) / "unpacked"
             if windows:
                 # Both smoke and the later hosted hotkey test use this extraction.
                 check = OUT / "launcher-test"
@@ -460,6 +483,7 @@ def main():
                 shutil.unpack_archive(OUT / "Kitebar-Windows-x64.zip", check)
                 app = check / "Kitebar.exe"
             else:
+                check = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))) / "unpacked"
                 run("ditto", "-x", "-k", OUT / "Kitebar-macOS-arm64.zip", check)
                 run("codesign", "--verify", "--strict", check / "Kitebar.app")
                 app = check / "Kitebar.app/Contents/MacOS/Kitebar"
