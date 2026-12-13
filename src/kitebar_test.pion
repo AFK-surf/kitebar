@@ -1716,3 +1716,159 @@ test "timing only canonical F1 through F12 names can register a function key" {
   debug_assert(k.settings.get().launcher_key == "Ctrl+F12", "accept F12")
   w.close()
 }
+
+fn hover_row(t : ui::Tester, label : String) -> Unit {
+  let r = t.get(view::Role::Button, label=label).rect
+  t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.frame(ms=16.0)
+}
+
+test "hover preview updates clipboard detail without changing selection and restores on leave or keyboard" {
+  for dark in [false, true] {
+    let calls = Calls::new([
+      desktop::Clip::{ id: 101, text: "https://example.com/guide", source: "Safari 浏览器", image: false },
+      desktop::Clip::{ id: 102, text: "会议纪要正文内容", source: "备忘录", image: false },
+      desktop::Clip::{ id: 103, text: "#2F55E8", source: "预览", image: false },
+      desktop::Clip::{ id: 104, text: "设计稿截图", source: "截图工具", image: true },
+    ])
+    let (k, w) = demo_kite(calls)
+    k.enable_clips()
+    k.open_page(Page::Clips)
+    k.keep_picture("clip:104", "fixture thumbnail".to_bytes())
+    let t = panel_tester(k, dark=dark)
+    debug_assert(k.selected.get() == 0 && cur(k) == "clip:101", "initial selection is row 0")
+    debug_assert(t.find("Safari 浏览器").is_some() && t.find("备忘录").is_none(), "initial preview is row 0")
+
+    // 1. Hover row 1 (text): preview updates immediately, selection stays at row 0.
+    hover_row(t, "会议纪要正文内容")
+    debug_assert(k.selected.get() == 0 && cur(k) == "clip:101", "hover keeps selection on row 0")
+    debug_assert(t.find("备忘录").is_some() && t.find("Safari 浏览器").is_none(), "preview shows hovered text clip")
+    t.assert_ui_craft()
+
+    // 2. Move directly from row 1 to row 2 (color), then row 3 (image): smooth handoff without race clear.
+    hover_row(t, "#2F55E8")
+    debug_assert(k.selected.get() == 0 && cur(k) == "clip:101", "selection unchanged on row 2 hover")
+    debug_assert(t.find("预览").is_some() && t.find("47, 85, 232").is_some() && t.find("备忘录").is_none(), "preview shows hovered color clip")
+    t.assert_ui_craft()
+
+    hover_row(t, "设计稿截图")
+    t.frame(ms=200.0)
+    debug_assert(k.selected.get() == 0 && cur(k) == "clip:101", "selection unchanged on image hover")
+    debug_assert(t.find("截图工具").is_some() && t.find("图片预览不可用").is_none(), "preview shows hovered image clip")
+    let mut big_image = false
+    for img in t.drawn_images() {
+      if img[0] > 284.0 && img[3] > 100.0 { big_image = true }
+    }
+    debug_assert(big_image, "hovered image renders in right detail pane")
+
+    // 3. Move pointer out of list: preview restores to selected row 0.
+    t.move_to(500.0, 200.0)
+    t.frame(ms=16.0)
+    debug_assert(t.find("Safari 浏览器").is_some() && t.find("截图工具").is_none(), "leaving list restores row 0 preview")
+
+    // 4. While pointer stays hovered on row 1, keyboard navigation / query / Ctrl+K / type menu restore selection preview.
+    hover_row(t, "会议纪要正文内容")
+    debug_assert(t.find("备忘录").is_some(), "re-hovered row 1")
+    t.key(ui::key_code_down)
+    t.frame(ms=16.0)
+    debug_assert(k.selected.get() == 1 && t.find("备忘录").is_some(), "down moves selection to row 1")
+    hover_row(t, "#2F55E8")
+    debug_assert(t.find("预览").is_some() && k.selected.get() == 1, "hovered row 2 while row 1 selected")
+    t.key(ui::key_code_up)
+    t.frame(ms=16.0)
+    debug_assert(k.selected.get() == 0 && t.find("Safari 浏览器").is_some() && t.find("预览").is_none(), "up key clears hover override")
+
+    hover_row(t, "会议纪要正文内容")
+    debug_assert(t.find("备忘录").is_some(), "hovered row 1 before actions menu")
+    t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+    t.frame(ms=16.0)
+    debug_assert(k.actions_open.get() && t.find("Safari 浏览器").is_some() && t.find("备忘录").is_none(), "actions menu clears hover override")
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+
+    hover_row(t, "#2F55E8")
+    debug_assert(t.find("预览").is_some(), "hovered row 2 before types menu")
+    t.key(ui::key_of_char('p'), mods=ui::mod_cmd)
+    t.frame(ms=16.0)
+    debug_assert(k.types_open.get() && t.find("Safari 浏览器").is_some() && t.find("预览").is_none(), "types menu clears hover override")
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+
+    hover_row(t, "会议纪要正文内容")
+    debug_assert(t.find("备忘录").is_some(), "hovered row 1 before typing query")
+    t.type_text("#2F55E8")
+    t.frame(ms=16.0)
+    debug_assert(t.find("预览").is_some() && t.find("备忘录").is_none(), "query clears hover override")
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+
+    // 5. Enter still pastes selected row 0 while hovering row 1; clicking row 1 pastes row 1.
+    hover_row(t, "会议纪要正文内容")
+    debug_assert(t.find("备忘录").is_some() && k.selected.get() == 0, "hovering row 1 before Enter")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(has(calls.log, "put 101 plain=false paste=true"), "Enter acts on selected row 0, not hovered row 1")
+
+    k.summon(Page::Clips)
+    t.frame(ms=16.0)
+    let r1 = t.get(view::Role::Button, label="会议纪要正文内容").rect
+    t.move_to(r1.0 + r1.2 / 2.0, r1.1 + r1.3 / 2.0)
+    t.frame(ms=16.0)
+    t.tap(r1.0 + r1.2 / 2.0, r1.1 + r1.3 / 2.0)
+    t.frame(ms=16.0)
+    debug_assert(has(calls.log, "put 102 plain=false paste=true"), "click pastes clicked row 1")
+
+    // 6. Removing or filtering out the hovered item falls back to k.current().
+    k.summon(Page::Clips)
+    t.frame(ms=16.0)
+    hover_row(t, "#2F55E8")
+    debug_assert(t.find("预览").is_some(), "hovering color clip before removal")
+    calls.clips.v = [calls.clips.v[0], calls.clips.v[1], calls.clips.v[3]]
+    k.refresh_clips()
+    t.frame(ms=16.0)
+    debug_assert(t.find("Safari 浏览器").is_some() && t.find("预览").is_none(), "deleted hovered item falls back to current")
+
+    hover_row(t, "会议纪要正文内容")
+    debug_assert(t.find("备忘录").is_some(), "hovering text clip before filter")
+    k.set_clip_type("link")
+    t.frame(ms=16.0)
+    debug_assert(t.find("Safari 浏览器").is_some() && t.find("备忘录").is_none(), "filtered-out hovered item falls back to current")
+
+    w.close()
+    t.dispose()
+  }
+}
+
+test "hover preview updates quick links detail without changing selection" {
+  for dark in [false, true] {
+    let calls = Calls::new([])
+    let (k, w) = demo_kite(calls)
+    k.open_page(Page::Links)
+    let t = panel_tester(k, dark=dark)
+    let rows = k.rows.get()
+    debug_assert(rows.length() >= 3 && k.selected.get() == 0, "default quick links loaded")
+    debug_assert(t.find("https://www.google.com/search?q={query}").is_some(), "initial preview is row 0 link")
+
+    hover_row(t, rows[1].title)
+    debug_assert(k.selected.get() == 0 && cur(k) == rows[0].id, "hover keeps link selection on row 0")
+    debug_assert(t.find("https://www.baidu.com/s?wd={query}").is_some() && t.find("https://www.google.com/search?q={query}").is_none(), "preview shows hovered row 1 link")
+    t.assert_ui_craft()
+
+    hover_row(t, rows[2].title)
+    debug_assert(k.selected.get() == 0, "selection stays on row 0 when moving to row 2")
+    debug_assert(t.find("https://github.com/search?q={query}").is_some(), "preview moves cleanly to row 2 link")
+
+    t.move_to(500.0, 200.0)
+    t.frame(ms=16.0)
+    debug_assert(t.find("https://www.google.com/search?q={query}").is_some(), "leaving list restores row 0 link preview")
+
+    hover_row(t, rows[2].title)
+    debug_assert(t.find("https://github.com/search?q={query}").is_some(), "re-hovered row 2 link")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(k.query.get() == "g ", "Enter still triggers selected row 0 link, not hovered row 2")
+
+    w.close()
+    t.dispose()
+  }
+}

@@ -95,8 +95,8 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
   })
   v.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
   // Native deduplication preserves the id but replaces the source. The
-  // selected row includes that source even though the list hides it.
-  v.pick(fn() { k.current() }, fn(right : view::View, selection : Option[Row]) {
+  // previewed row includes that source even though the list hides it.
+  v.pick(fn() { k.preview_row() }, fn(right : view::View, selection : Option[Row]) {
     right.fill().clips(true)
     let key = match selection { Some(row) => row.id, None => "" }
     if !key.starts_with("clip:") { return }
