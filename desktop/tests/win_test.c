@@ -603,6 +603,22 @@ int main(void) {
   test_join();
   test_local_files();
   test_launch_at_login_and_version();
+  {
+    Blob *ts = kb_format_unix_local(1700000000LL);
+    assert(kb_size(ts) >= 29 && memcmp(ts->bytes + 19, " (UTC", 5) == 0);
+    kb_free(ts);
+    assert(kb_format_unix_local(-1LL) == NULL);
+    assert(kb_system_action("unknown-action", 14) == 0);
+    assert(kb_system_action("", 0) == 0);
+    wchar_t *dl = kb_known_folder_path(0);
+    wchar_t *dk = kb_known_folder_path(1);
+    assert(dl && *dl);
+    assert(dk && *dk);
+    free(dl);
+    free(dk);
+    assert(kb_put_text("", 0, 0) == 0);
+    puts("timestamp formatter, known folder paths, put_text guard and unknown system action passed");
+  }
   CoUninitialize();
   return 0;
 }

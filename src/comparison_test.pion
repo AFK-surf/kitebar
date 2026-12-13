@@ -42,7 +42,7 @@ test "comparison replay of six Windows queries with two usage histories" (world 
       let t = panel_tester(k)
       debug_assert(k.query.get() == "" && k.field.text() == "" && k.field.focused(), "start from an empty editor")
       debug_assert(k.apps.get() == apps && k.settings.get() == seed && seed.links == base.links, "fixture intact")
-      debug_assert(k.rows.get().length() == apps.length() + seed.links.length() + builtins(false).length(), "all builtins retained")
+      debug_assert(k.rows.get().length() == apps.length() + seed.links.length() + core_builtins(false).length(), "all builtins retained")
       for i in 0..<q.length() {
         t.type_text(q.slice(i, i + 1))
         t.frame(ms=16.0)

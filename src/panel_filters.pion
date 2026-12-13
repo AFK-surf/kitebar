@@ -6,16 +6,28 @@ import "ui"
 import "utf16"
 
 pub fn clip_types() -> Array[String] {
-  ["all", "text", "image", "link", "color"]
+  ["all", "pinned", "text", "image", "link", "color"]
 }
 
 pub fn clip_type_label(kind : String) -> String {
   match kind {
+    "pinned" => "置顶"
     "text" => "文本"
     "image" => "图片"
     "link" => "链接"
     "color" => "颜色"
     _ => "全部类型"
+  }
+}
+
+pub fn clip_filter_pill_label(kind : String) -> String {
+  match kind {
+    "pinned" => "置顶"
+    "text" => "文本"
+    "image" => "图片"
+    "link" => "链接"
+    "color" => "颜色"
+    _ => "全部"
   }
 }
 
@@ -212,6 +224,16 @@ fn Kite::clip_delete_enabled(self : Kite) -> Bool {
 // Both the list and its action menu use the available actions for this clip.
 // A hidden shortcut must never activate the highlighted action instead.
 fn Kite::clip_shortcut(self : Kite, code : Int, mods : Int, primary : Int) -> Bool {
+  if !self.actions_open.get() && !self.types_open.get() && self.settings.get().clip_on &&
+     mods == primary && code >= ui::key_of_char('1') && code <= ui::key_of_char('9') {
+    let idx = code - ui::key_of_char('1')
+    let rows = self.rows.get()
+    if idx >= 0 && idx < rows.length() {
+      self.select(idx)
+      self.run(rows[idx], "default")
+    }
+    return true
+  }
   let remove = if self.sys.mac { ui::key_code_backspace } else { ui::key_code_delete }
   let id = if code == ui::key_code_enter {
     if mods == primary { "copy" } else if mods == ui::mod_shift_key { "plain" } else { return true }

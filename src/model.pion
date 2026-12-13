@@ -60,6 +60,9 @@ pub struct Sys {
   open_url : (String) -> Bool
   reveal : (String) -> Bool
   copy_text : (String) -> Bool
+  put_text : (String, Bool) -> Int
+  format_unix : (Int64) -> String
+  system_action : (String) -> Bool
   retry_paste : () -> Int
   hotkey_set : (String, String) -> Bool
   hotkey_clear : (String) -> Unit
@@ -130,9 +133,8 @@ pub struct Kite {
   form_error : signals::Signal[String]
   shown : signals::Signal[Bool]
   smoke : signals::Ref[Bool]
-  /// A paste asked while a modifier was still down (⇧Enter): (clip, plain, until when it waits), made once the keys
-  /// are let go of, a copy alone past that moment.
-  pending : signals::Ref[Option[(Int, Bool, Double)]]
+  /// A paste asked while a modifier was still down (⇧Enter / Ctrl+1..9): (clip id or -1 for pinned, pinned text, plain, until when it waits).
+  pending : signals::Ref[Option[(Int, String, Bool, Double)]]
   /// Only the current wake may retry a paste. No clip data crosses the worker boundary.
   paste_wake : signals::Ref[Option[(String, Double)]]
   paste_seq : signals::Ref[Int]
@@ -169,7 +171,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     same=fn(_a, _b) { false },
   )
   let clip_index = signals::computed_by(
-    fn(_old) { clip_catalog(clips.get()) },
+    fn(_old) { clip_catalog(clips.get(), settings.get().pinned_clips) },
     same=fn(_a, _b) { false },
   )
   let catalog = signals::computed_by(
@@ -181,7 +183,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
       match page.get() {
         Page::Clips => if settings.get().clip_on { clip_rows(clip_index.get(), query.get(), clip_type.get()) } else { [] }
         Page::Links => link_rows(links.get(), query.get())
-        _ => search_rows(catalog.get(), settings.get(), query.get(), sys.home)
+        _ => search_rows(catalog.get(), settings.get(), query.get(), sys.home, sys.format_unix)
       }
     },
     same=fn(a, b) { a == b },
@@ -256,7 +258,11 @@ struct Builtin {
   keywords : Array[String]
 }
 
-fn builtins(mac : Bool) -> Array[Builtin] {
+fn is_system_command(id : String) -> Bool {
+  ["cmd:lock-screen", "cmd:sleep", "cmd:empty-trash", "cmd:open-downloads", "cmd:open-desktop"].contains(id)
+}
+
+fn core_builtins(mac : Bool) -> Array[Builtin] {
   [
     Builtin::{
       id: "cmd:clips",
@@ -308,6 +314,61 @@ fn builtins(mac : Bool) -> Array[Builtin] {
       keywords: ["quit", "exit"],
     },
   ]
+}
+
+fn builtins(mac : Bool) -> Array[Builtin] {
+  let core = core_builtins(mac)
+  let out : Array[Builtin] = []
+  for b in core {
+    if b.id != "cmd:quit" {
+      out.push(b)
+    }
+  }
+  for b in [
+    Builtin::{
+      id: "cmd:lock-screen",
+      title: "锁定屏幕",
+      subtitle: "立即锁定当前屏幕",
+      icon: "lock",
+      keywords: ["lock", "screen", "锁屏", "锁定"],
+    },
+    Builtin::{
+      id: "cmd:sleep",
+      title: "进入睡眠",
+      subtitle: "让电脑进入睡眠状态",
+      icon: "moon",
+      keywords: ["sleep", "suspend", "睡眠", "休眠"],
+    },
+    Builtin::{
+      id: "cmd:empty-trash",
+      title: if mac { "打开废纸篓" } else { "清空回收站" },
+      subtitle: if mac { "在访达中打开废纸篓以检查或清倒" } else { "打开确认提示并清空回收站" },
+      icon: "trash",
+      keywords: ["trash", "recycle", "empty", "回收站", "废纸篓", "清空"],
+    },
+    Builtin::{
+      id: "cmd:open-downloads",
+      title: "打开下载文件夹",
+      subtitle: if mac { "在访达中打开下载文件夹" } else { "在资源管理器中打开下载文件夹" },
+      icon: "download",
+      keywords: ["downloads", "download", "下载"],
+    },
+    Builtin::{
+      id: "cmd:open-desktop",
+      title: "打开桌面文件夹",
+      subtitle: if mac { "在访达中打开桌面文件夹" } else { "在资源管理器中打开桌面文件夹" },
+      icon: "folder",
+      keywords: ["desktop", "桌面"],
+    },
+  ] {
+    out.push(b)
+  }
+  for b in core {
+    if b.id == "cmd:quit" {
+      out.push(b)
+    }
+  }
+  out
 }
 
 fn host_of(url : String) -> String {
@@ -438,8 +499,10 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, old : 
   let indices : Array[Int] = []
   for i, r in rows {
     if available.contains(r.id) {
-      ordinary.push(items[i])
-      indices.push(i)
+      if !is_system_command(r.id) {
+        ordinary.push(items[i])
+        indices.push(i)
+      }
       available.remove(r.id)
     }
   }
@@ -600,9 +663,140 @@ fn go_row(l : Link, words : String) -> Row {
   }
 }
 
-fn search_rows(c : Catalog, s : Settings, q : String, home : String) -> Array[Row] {
+let allowed_tlds : Array[String] = [
+  "com", "org", "net", "io", "dev", "ai", "cn", "co", "me", "gg", "surf", "xyz",
+  "edu", "gov", "tv", "build", "fail", "hk", "jp", "uk", "de",
+]
+
+fn valid_domain_label(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 63 {
+    return false
+  }
+  let first = s.code_unit_at(0)
+  let last = s.code_unit_at(s.length() - 1)
+  if first == 45 || last == 45 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn valid_port(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 5 {
+    return false
+  }
+  let mut p = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    p = p * 10 + (c - 48)
+  }
+  p >= 1 && p <= 65535
+}
+
+/// Detect an explicit http(s) URL or a bare domain/localhost query without spaces.
+pub fn typed_url(q : String) -> Option[String] {
+  let t = q.trim()
+  if t.length() == 0 || t.length() > 2048 {
+    return None
+  }
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c <= 32 {
+      return None
+    }
+  }
+  let low = utf16::to_lower(t)
+  let candidate = if low.starts_with("https://") || low.starts_with("http://") {
+    let scheme_len = if low.starts_with("https://") { 8 } else { 7 }
+    let rest = low.slice(scheme_len, low.length())
+    let mut cut = rest.length()
+    for sep in ["/", "?", "#"] {
+      let idx = rest.index_of(sep)
+      if idx >= 0 && idx < cut {
+        cut = idx
+      }
+    }
+    let host = rest.slice(0, cut)
+    if host.length() == 0 || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+      return None
+    }
+    t
+  } else {
+    let mut cut = low.length()
+    for sep in ["/", "?", "#"] {
+      let idx = low.index_of(sep)
+      if idx >= 0 && idx < cut {
+        cut = idx
+      }
+    }
+    let authority = low.slice(0, cut)
+    if authority.length() == 0 {
+      return None
+    }
+    let colon = authority.index_of(":")
+    let host = if colon >= 0 {
+      let port = authority.slice(colon + 1, authority.length())
+      if !valid_port(port) {
+        return None
+      }
+      authority.slice(0, colon)
+    } else {
+      authority
+    }
+    if host == "localhost" {
+      "http://" + t
+    } else {
+      if !host.contains(".") {
+        return None
+      }
+      let labels = host.split(".")
+      if labels.length() < 2 {
+        return None
+      }
+      for lbl in labels {
+        if !valid_domain_label(lbl) {
+          return None
+        }
+      }
+      let tld = labels[labels.length() - 1]
+      if !allowed_tlds.contains(tld) {
+        return None
+      }
+      "https://" + t
+    }
+  }
+  match engine::quicklink(candidate, "") {
+    Ok(href) => Some(href)
+    Err(_) => None
+  }
+}
+
+fn search_rows(c : Catalog, s : Settings, q : String, home : String, format_unix : (Int64) -> String) -> Array[Row] {
   if q == "" && c.initial.length() > 0 { return c.initial }
   let out : Array[Row] = []
+  match eval_query(q, format_ts=format_unix) {
+    Some(res) =>
+      out.push(Row::{
+        id: "calc:" + res.copy_value,
+        title: res.display,
+        subtitle: res.subtitle,
+        kind: "calc",
+        icon: res.icon,
+        image: "",
+        tag: res.tag,
+        hint: "",
+      })
+    None => ()
+  }
   let skip = match link_typed(s, q) {
     Some((l, words)) => {
       out.push(go_row(l, words))
@@ -622,9 +816,28 @@ fn search_rows(c : Catalog, s : Settings, q : String, home : String) -> Array[Ro
       tag: "文件",
       hint: "",
     })
+  } else if skip == "" {
+    match typed_url(q) {
+      Some(url) =>
+        out.push(Row::{
+          id: "url:" + url,
+          title: url,
+          subtitle: "在默认浏览器中打开",
+          kind: "url",
+          icon: "globe",
+          image: "",
+          tag: "网址",
+          hint: "",
+        })
+      None => ()
+    }
   }
+  let empty_q = q.trim() == ""
   for i in engine::search(c.items, q, result_cap) {
     if i >= 0 && i < c.rows.length() && c.rows[i].id != skip {
+      if empty_q && is_system_command(c.rows[i].id) {
+        continue
+      }
       out.push(c.rows[i])
     }
   }
@@ -640,10 +853,32 @@ fn clip_title(text : String) -> String {
   if first == "" { "（空白文本）" } else { first }
 }
 
-fn clip_catalog(clips : Array[desktop::Clip]) -> Catalog {
+fn clip_catalog(clips : Array[desktop::Clip], pinned : Array[PinnedClip]) -> Catalog {
   let items : Array[engine::Item] = []
   let rows : Array[Row] = []
+  let pinned_texts : Map[String, Bool] = Map::new()
+  for p in pinned {
+    pinned_texts.set(p.text, true)
+    let raw_kind = clip_kind(desktop::Clip::{ id: 0, text: p.text, source: p.source, image: false })
+    let title = clip_title(p.text)
+    items.push(engine::item("pin:\{p.id}", title, p.source, "clip", [p.text], 0, 0))
+    rows.push(Row::{
+      id: "pin:\{p.id}",
+      title: title,
+      subtitle: p.source,
+      kind: "clip",
+      icon: if raw_kind == "link" { "link" } else { "file-text" },
+      image: "",
+      tag: "置顶",
+      hint: raw_kind,
+    })
+  }
   for c in clips {
+    // Only deduplicate live clips strictly below the 4 KiB preview boundary so a full
+    // >4 KiB live clip (or two long clips sharing a 4 KiB prefix) is never hidden.
+    if !c.image && c.text.length() < 4090 && pinned_texts.contains(c.text) {
+      continue
+    }
     let kind = clip_kind(c)
     let title = if c.image { if c.text != "" { c.text } else { "图片" } } else { clip_title(c.text) }
     items.push(engine::item("clip:\{c.id}", title, c.source, "clip", if c.image { [] } else { [c.text] }, 0, 0))
@@ -655,7 +890,7 @@ fn clip_catalog(clips : Array[desktop::Clip]) -> Catalog {
       icon: if c.image { "image" } else if kind == "link" { "link" } else { "file-text" },
       image: if c.image { "clip:\{c.id}" } else { "" },
       tag: clip_type_label(kind),
-      hint: "",
+      hint: kind,
     })
   }
   Catalog::{ items, rows, initial: [], favorite_count: 0 }
@@ -664,8 +899,18 @@ fn clip_catalog(clips : Array[desktop::Clip]) -> Catalog {
 fn clip_rows(c : Catalog, q : String, kind : String) -> Array[Row] {
   let out : Array[Row] = []
   for i in engine::search(c.items, q, 100) {
-    if i >= 0 && i < c.rows.length() && (kind == "all" || c.rows[i].tag == clip_type_label(kind)) {
-      out.push(c.rows[i])
+    if i >= 0 && i < c.rows.length() {
+      let row = c.rows[i]
+      let matches = if kind == "all" {
+        true
+      } else if kind == "pinned" {
+        row.id.starts_with("pin:")
+      } else {
+        row.hint == kind || row.tag == clip_type_label(kind)
+      }
+      if matches {
+        out.push(row)
+      }
     }
   }
   out
@@ -1057,12 +1302,36 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
         }
       None => ()
     }
+  } else if r.id.starts_with("calc:") {
+    let text = match eval_query(self.query.get(), format_ts=self.sys.format_unix) {
+      Some(cr) => if act == "equation" { cr.equation } else { cr.copy_value }
+      None => r.id.slice(5, r.id.length())
+    }
+    if (self.sys.copy_text)(text) {
+      self.dismiss()
+      (self.sys.notify)("已复制：\{text}")
+    } else {
+      self.notice.set("未能复制，请重试")
+    }
+  } else if r.id.starts_with("url:") {
+    let url = r.id.slice(4, r.id.length())
+    match act {
+      "copy" => self.copy_text(url, "已复制网址")
+      _ => {
+        self.dismiss()
+        if !(self.sys.open_url)(url) {
+          (self.sys.notify)("无法打开网址")
+        }
+      }
+    }
   } else if r.id.starts_with("file:") {
     let path = r.id.slice(5, r.id.length())
     match act {
       "copy" => self.copy_text(path, "已复制路径")
       _ => self.reveal(path)
     }
+  } else if r.id.starts_with("pin:") {
+    self.pinned_act(r.id.slice(4, r.id.length()), act)
   } else if r.id.starts_with("clip:") {
     self.clip_act(digits(r.id.slice(5, r.id.length())), act)
   }
@@ -1122,6 +1391,13 @@ fn Kite::copy_text(self : Kite, text : String, said : String) -> Unit {
   self.notice.set(if (self.sys.copy_text)(text) { said } else { "未能复制，请重试" })
 }
 
+fn Kite::run_system_action(self : Kite, action : String, fail_msg : String) -> Unit {
+  self.dismiss()
+  if !(self.sys.system_action)(action) {
+    (self.sys.notify)(fail_msg)
+  }
+}
+
 fn Kite::command(self : Kite, id : String) -> Unit {
   match id {
     "cmd:clips" => self.open_page(Page::Clips)
@@ -1135,6 +1411,11 @@ fn Kite::command(self : Kite, id : String) -> Unit {
       self.notice.set("正在重新载入应用…")
     }
     "cmd:quit" => (self.sys.quit)()
+    "cmd:lock-screen" => self.run_system_action("lock", "无法锁定屏幕")
+    "cmd:sleep" => self.run_system_action("sleep", "无法进入睡眠")
+    "cmd:empty-trash" => self.run_system_action("empty-trash", if self.sys.mac { "无法打开废纸篓" } else { "无法清空回收站" })
+    "cmd:open-downloads" => self.run_system_action("open-downloads", "无法打开下载文件夹")
+    "cmd:open-desktop" => self.run_system_action("open-desktop", "无法打开桌面文件夹")
     _ => ()
   }
 }
@@ -1185,21 +1466,81 @@ fn Kite::clip_is_image(self : Kite, id : Int) -> Bool {
   false
 }
 
+fn Kite::pinned_of(self : Kite, id : String) -> Option[PinnedClip] {
+  for p in self.settings.get().pinned_clips {
+    if p.id == id {
+      return Some(p)
+    }
+  }
+  None
+}
+
+fn Kite::clear_history_keep_pinned(self : Kite) -> Unit {
+  (self.sys.clear_clips)()
+  self.forget_clip_images()
+  self.refresh_clips()
+  if self.settings.get().pinned_clips.length() > 0 {
+    self.notice.set("已清空剪贴板历史（保留置顶条目）")
+  } else {
+    self.notice.set("已清空剪贴板历史")
+  }
+}
+
+fn Kite::pinned_act(self : Kite, pid : String, act : String) -> Unit {
+  if pid == "" {
+    return
+  }
+  match act {
+    "unpin" => {
+      self.save(settings_unpin_clip(self.settings.get(), pid))
+      let n = self.rows.get().length()
+      if self.selected.get() >= n {
+        self.select(if n > 0 { n - 1 } else { 0 })
+      }
+      self.notice.set("已取消置顶")
+    }
+    "clear" => self.clear_history_keep_pinned()
+    "pause" => self.toggle_pause()
+    _ => {
+      match self.pinned_of(pid) {
+        None => ()
+        Some(p) => {
+          let paste = act != "copy"
+          if paste && ui::mods_held() != 0 {
+            self.pending.v = Some((-1, p.text, true, hostapi::now() + paste_wait_ms))
+            ui::wake_after(16.0)
+            return
+          }
+          self.put_pinned(p.text, paste)
+        }
+      }
+    }
+  }
+}
+
 fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
   if id < 0 {
     return
   }
   match act {
+    "pin" => {
+      for c in self.clips.get() {
+        if c.id == id && !c.image {
+          self.save(settings_pin_clip(self.settings.get(), c.text, c.source))
+          if c.text.length() >= 4090 {
+            self.notice.set("已置顶条目（超长文本仅保留前 4 KB）")
+          } else {
+            self.notice.set("已置顶条目")
+          }
+          break
+        }
+      }
+    }
     "delete" => {
       (self.sys.delete_clip)(id)
       self.refresh_clips()
     }
-    "clear" => {
-      (self.sys.clear_clips)()
-      self.forget_clip_images()
-      self.refresh_clips()
-      self.notice.set("已清空剪贴板历史")
-    }
+    "clear" => self.clear_history_keep_pinned()
     "pause" => self.toggle_pause()
     "plain" if self.clip_is_image(id) => ()
     _ => {
@@ -1207,7 +1548,7 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
       let paste = act != "copy"
       if paste && ui::mods_held() != 0 {
         // (a modifier still down would reach the app pasted into with the paste: waited for, the panel still up)
-        self.pending.v = Some((id, plain, hostapi::now() + paste_wait_ms))
+        self.pending.v = Some((id, "", plain, hostapi::now() + paste_wait_ms))
         ui::wake_after(16.0)
         return
       }
@@ -1223,15 +1564,15 @@ pub let paste_wait_ms : Double = 500.0
 fn Kite::pending_tick(self : Kite) -> Unit {
   match self.pending.v {
     None => ()
-    Some((id, plain, until)) =>
+    Some((id, pinned_text, plain, until)) =>
       if !self.shown.get() {
         self.pending.v = None
       } else if ui::mods_held() == 0 {
         self.pending.v = None
-        self.put(id, plain, true)
+        if id >= 0 { self.put(id, plain, true) } else { self.put_pinned(pinned_text, true) }
       } else if hostapi::now() >= until {
         self.pending.v = None
-        self.put(id, plain, false)
+        if id >= 0 { self.put(id, plain, false) } else { self.put_pinned(pinned_text, false) }
       } else {
         ui::wake_after(16.0)
       }
@@ -1301,6 +1642,14 @@ pub fn Kite::toggle_launch_at_login(self : Kite) -> Unit {
 pub fn Kite::toggle_auto_update(self : Kite) -> Unit {
   let s = self.settings.get()
   self.save(Settings::{ ..s, auto_update: !s.auto_update })
+}
+
+pub fn Kite::set_theme(self : Kite, mode : String) -> Unit {
+  let next = normalize_theme(mode)
+  let s = self.settings.get()
+  if s.theme != next {
+    self.save(Settings::{ ..s, theme: next })
+  }
 }
 
 pub fn Kite::open_updates(self : Kite, check~ : Bool = true) -> Unit {
@@ -1449,6 +1798,18 @@ fn Kite::put(self : Kite, id : Int, plain : Bool, paste : Bool) -> Unit {
   self.dismiss()
   let deadline = hostapi::now() + 200.0
   let got = (self.sys.put_clip)(id, plain, paste)
+  self.finish_put(got, paste, deadline)
+}
+
+fn Kite::put_pinned(self : Kite, text : String, paste : Bool) -> Unit {
+  self.paste_wake.v = None
+  self.dismiss()
+  let deadline = hostapi::now() + 200.0
+  let got = (self.sys.put_text)(text, paste)
+  self.finish_put(got, paste, deadline)
+}
+
+fn Kite::finish_put(self : Kite, got : Int, paste : Bool, deadline : Double) -> Unit {
   if got == 0 {
     (self.sys.notify)("未能复制此条目，请重新选择")
   } else if !paste {
@@ -1537,12 +1898,23 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
           out.push(Act::{ id: "delete", title: "删除链接", keys: "", icon: "trash", danger: true })
           out
         }
+        "calc" =>
+          [
+            Act::{ id: "default", title: "复制结果", keys: enter, icon: "copy", danger: false },
+            Act::{ id: "equation", title: "复制完整等式", keys: "", icon: "file-text", danger: false },
+          ]
+        "url" =>
+          [
+            Act::{ id: "default", title: "打开网址", keys: enter, icon: "external-link", danger: false },
+            Act::{ id: "copy", title: "复制网址", keys: "", icon: "copy", danger: false },
+          ]
         "file" =>
           [
             Act::{ id: "default", title: reveal, keys: enter, icon: "folder", danger: false },
             Act::{ id: "copy", title: "复制路径", keys: "", icon: "copy", danger: false },
           ]
         "clip" => {
+          let pinned = r.id.starts_with("pin:")
           let out = [
             Act::{ id: "default", title: "粘贴", keys: enter, icon: "arrow-up-right", danger: false },
             Act::{ id: "copy", title: "仅复制", keys: cmd + enter, icon: "copy", danger: false },
@@ -1550,13 +1922,16 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
           if r.tag != "图片" {
             out.push(Act::{ id: "plain", title: "粘贴为纯文本", keys: if mac { "⇧↵" } else { "Shift+Enter" }, icon: "file-text", danger: false })
           }
-          for a in [
-            Act::{ id: "pause", title: if self.watching.get() { "暂停记录" } else { "继续记录" }, keys: "", icon: if self.watching.get() { "pause" } else { "play" }, danger: false },
-            Act::{ id: "delete", title: "删除条目", keys: if !self.clip_delete_enabled() { "" } else if mac { "⌘⌫" } else { "Ctrl+Del" }, icon: "trash", danger: true },
-            Act::{ id: "clear", title: "清空全部", keys: "", icon: "eraser", danger: true },
-          ] {
-            out.push(a)
+          if pinned {
+            out.push(Act::{ id: "unpin", title: "取消置顶", keys: "", icon: "pin", danger: false })
+          } else if r.tag != "图片" {
+            out.push(Act::{ id: "pin", title: "置顶条目", keys: "", icon: "pin", danger: false })
           }
+          out.push(Act::{ id: "pause", title: if self.watching.get() { "暂停记录" } else { "继续记录" }, keys: "", icon: if self.watching.get() { "pause" } else { "play" }, danger: false })
+          if !pinned {
+            out.push(Act::{ id: "delete", title: "删除条目", keys: if !self.clip_delete_enabled() { "" } else if mac { "⌘⌫" } else { "Ctrl+Del" }, icon: "trash", danger: true })
+          }
+          out.push(Act::{ id: "clear", title: "清空全部", keys: "", icon: "eraser", danger: true })
           out
         }
         _ => []

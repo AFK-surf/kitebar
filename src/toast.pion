@@ -5,9 +5,9 @@ import "signals"
 import "ui"
 import "view"
 
-pub let toast_w : Double = 248.0
+pub let toast_w : Double = 300.0
 pub let toast_h : Double = 48.0
-let toast_spec : String = "{\"panel\":true,\"noActivate\":true,\"ignoresMouseEvents\":true,\"borderless\":true,\"clear\":true,\"level\":\"floating\",\"visible\":false,\"w\":248,\"h\":48,\"title\":\"Kitebar\",\"what\":\"kitebar-toast\"}"
+let toast_spec : String = "{\"panel\":true,\"noActivate\":true,\"ignoresMouseEvents\":true,\"borderless\":true,\"clear\":true,\"level\":\"floating\",\"visible\":false,\"w\":300,\"h\":48,\"title\":\"Kitebar\",\"what\":\"kitebar-toast\"}"
 let toast_wid : signals::Ref[Int] = signals::ref_new(0)
 let toast_state : signals::Signal[(Int, String)] = signals::signal((0, ""))
 
@@ -30,12 +30,16 @@ fn toast_view(root : view::View, state : signals::Signal[(Int, String)], hide : 
   root.pick(fn() { state.get() }, fn(box : view::View, current : (Int, String)) {
     if current.1 == "" { return }
     let opacity = signals::signal(1.0)
-    box.fill().row(true).gap(10.0).align_items(view::Along::Middle).lies_along(view::Lies::Middle)
+    box.fill().row(true).padding((14.0, 0.0, 14.0, 0.0)).gap(10.0)
+      .align_items(view::Along::Middle).lies_along(view::Lies::Middle)
       .radius(12.0).clips(true).ground(fn() { pal().ground }).edge(fn() { (1.0, pal().edge) })
       .alpha(fn() { opacity.get() })
     brand_mark(box, 18.0)
     box.box(fn(w : view::View) {
-      w.words(current.1, look=look(14.0, weight=500)).ink(fn() { pal().ink })
+      w.shrink(1.0).min_width(0.0)
+        .words(current.1, look=look(14.0, weight=500))
+        .ellipsis_past(true)
+        .ink(fn() { pal().ink })
     })
     ui::after(box, 1440.0, fn() {
       box.steps(60, 10, fn(i : Int, _at : Double) {

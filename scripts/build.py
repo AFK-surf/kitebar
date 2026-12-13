@@ -29,7 +29,7 @@ ARCHIVES = {
     "win32": ("windows-x86_64.zip", "827db6df14fb1b73113f058de37ab925c4c98529f2c54c7b6faf56315b2f95a4"),
 }
 WIN_LIBS = ["user32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "uuid.lib",
-            "windowscodecs.lib", "shlwapi.lib", "cabinet.lib", "advapi32.lib"]
+            "windowscodecs.lib", "shlwapi.lib", "cabinet.lib", "advapi32.lib", "powrprof.lib"]
 
 
 def run(*args, **options):

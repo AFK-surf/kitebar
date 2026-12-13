@@ -41,13 +41,13 @@ test "shot scenes keep Windows key settings, actions and link views distinct" {
 
 test "shot scenes keep the same seventh color selected under Ctrl K" {
   let usual = kitebar::demo_state("05-clips", windows=true).rows.get()
-  debug_assert(usual.length() == 6 && usual[5].title == "#2F55E8", "film data unchanged")
+  debug_assert(usual.length() == 7 && usual[0].id == "pin:p1" && usual[6].title == "#2F55E8", "pinned entry plus original six clips")
   let preview = kitebar::demo_state("17-clip-color", windows=true)
   let menu = kitebar::demo_state("21-color-actions", windows=true)
   let rows = preview.rows.get()
   debug_assert(rows.length() == 8 && menu.rows.get() == rows, "same eight clips in both color scenes")
   for i in 0..<5 {
-    debug_assert(rows[i] == usual[i], "original non-color clip \{i}")
+    debug_assert(rows[i] == usual[i + 1], "original non-color clip \{i}")
   }
   debug_assert(preview.selected.get() == 6 && menu.selected.get() == 6, "orange in row seven")
   debug_assert(!preview.actions_open.get() && menu.actions_open.get() && menu.acts() == preview.acts(), "full action menu")

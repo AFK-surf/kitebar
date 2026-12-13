@@ -50,14 +50,14 @@ test "brand mark keeps its dimensions and reuses the SVG after a theme change an
   }
 }
 
-test "all 29 MIT vector glyphs produce non-empty paint shapes" {
+test "all 35 MIT vector glyphs produce non-empty paint shapes" {
   let names = [
-    "arrow-left", "arrow-up-right", "chevron-down", "chevron-up", "close", "command", "copy",
-    "edit", "enter", "eraser", "external-link", "file", "file-text", "folder", "globe", "image",
-    "key", "layout-grid", "link", "more-vertical", "pause", "play", "plus", "refresh", "search",
-    "settings", "star", "trash", "zap",
+    "arrow-left", "arrow-up-right", "chevron-down", "chevron-up", "clock", "close", "command", "copy",
+    "download", "edit", "enter", "eraser", "external-link", "file", "file-text", "folder", "globe",
+    "hash", "image", "key", "layout-grid", "link", "lock", "moon", "more-vertical", "pause", "pin",
+    "play", "plus", "refresh", "search", "settings", "star", "trash", "zap",
   ]
-  debug_assert(names.length() == 29, "all 29 launcher glyph names")
+  debug_assert(names.length() == 35, "all 35 launcher glyph names")
   for name in names {
     let shapes = glyph_shapes(name, 16.0)
     debug_assert(shapes.length() > 0, "non-empty vector shapes for \{name}")

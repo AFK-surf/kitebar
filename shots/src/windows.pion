@@ -133,7 +133,7 @@ fn windows_pictures(world : World, dir : String) -> Int {
       }
       if page == "21-color-actions" {
         let footer = enter_ink(world, name + " footer", rgba, pw, 1821, 1342)
-        let menu = enter_ink(world, name + " menu", rgba, pw, 2130, 558)
+        let menu = enter_ink(world, name + " menu", rgba, pw, 2130, 462)
         if !footer || !menu { return 1 }
       }
       if svg_failures > 0 { return 1 }

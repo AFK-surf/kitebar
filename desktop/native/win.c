@@ -15,7 +15,9 @@
 // is needed for PKEY_FileDescription.
 #include <initguid.h>
 #include <propkey.h>
+#include <powrprof.h>
 #include <stdio.h>
+#include <time.h>
 #include <wchar.h>
 #include "desktop.h"
 
@@ -951,6 +953,89 @@ int kb_copy_text(const char *s, int n) {
   return result;
 }
 
+int kb_put_text(const char *s, int n, int paste) {
+  Target before = target;
+  cancel_paste();
+  if (!s || n <= 0 || n > KB_MAX_ENTRY || memchr(s, 0, n)) return 0;
+  wchar_t *text = wide(s, n);
+  if (!text) return 0;
+  Clip *c = new_clip(NULL);
+  int result = c && add_part(c, KB_FMT_TEXT, text, (wcslen(text) + 1) * sizeof(wchar_t))
+                   ? restore(c, 1, paste, before)
+                   : 0;
+  free(text);
+  drop(c);
+  return result;
+}
+
+Blob *kb_format_unix_local(int64_t secs) {
+  if (secs < 0 || secs > 253402300799LL) return NULL;
+  __time64_t t = (__time64_t)secs;
+  struct tm lt, gt;
+  if (_localtime64_s(&lt, &t) != 0 || _gmtime64_s(&gt, &t) != 0) return NULL;
+  long days_diff = 0;
+  if (lt.tm_year != gt.tm_year) {
+    days_diff = lt.tm_year > gt.tm_year ? 1 : -1;
+  } else if (lt.tm_yday != gt.tm_yday) {
+    days_diff = lt.tm_yday > gt.tm_yday ? 1 : -1;
+  }
+  long off_min = days_diff * 1440 + (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
+  char sign = off_min < 0 ? '-' : '+';
+  long aoff = off_min < 0 ? -off_min : off_min;
+  long oh = aoff / 60;
+  long om = aoff % 60;
+  char buf[64];
+  int n = snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d (UTC%c%02ld:%02ld)",
+                   lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                   lt.tm_hour, lt.tm_min, lt.tm_sec, sign, oh, om);
+  return (n > 0 && n < (int)sizeof(buf)) ? blob(buf, (size_t)n) : NULL;
+}
+
+static wchar_t *kb_known_folder_path(int which) {
+  const KNOWNFOLDERID *fid = which == 0 ? &FOLDERID_Downloads : &FOLDERID_Desktop;
+  PWSTR path = NULL;
+  if (FAILED(SHGetKnownFolderPath(fid, 0, NULL, &path)) || !path) return NULL;
+  wchar_t *copy = _wcsdup(path);
+  CoTaskMemFree(path);
+  return copy;
+}
+
+static DWORD WINAPI empty_trash_worker(void *arg) {
+  (void)arg;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  SHEmptyRecycleBinW(NULL, NULL, 0);
+  if (SUCCEEDED(hr)) CoUninitialize();
+  return 0;
+}
+
+int kb_system_action(const char *action, int n) {
+  if (!action || n <= 0 || n > 64 || memchr(action, 0, n)) return 0;
+  if (n == 4 && !memcmp(action, "lock", 4)) {
+    return LockWorkStation() ? 1 : 0;
+  }
+  if (n == 5 && !memcmp(action, "sleep", 5)) {
+    return SetSuspendState(FALSE, FALSE, FALSE) ? 1 : 0;
+  }
+  if (n == 11 && !memcmp(action, "empty-trash", 11)) {
+    return QueueUserWorkItem(empty_trash_worker, NULL, WT_EXECUTEDEFAULT) ? 1 : 0;
+  }
+  if (n == 14 && !memcmp(action, "open-downloads", 14)) {
+    wchar_t *p = kb_known_folder_path(0);
+    if (!p) return 0;
+    INT_PTR r = (INT_PTR)ShellExecuteW(NULL, L"open", p, NULL, NULL, SW_SHOWNORMAL);
+    free(p);
+    return r > 32 ? 1 : 0;
+  }
+  if (n == 12 && !memcmp(action, "open-desktop", 12)) {
+    wchar_t *p = kb_known_folder_path(1);
+    if (!p) return 0;
+    INT_PTR r = (INT_PTR)ShellExecuteW(NULL, L"open", p, NULL, NULL, SW_SHOWNORMAL);
+    free(p);
+    return r > 32 ? 1 : 0;
+  }
+  return 0;
+}
+
 static const wchar_t *const KB_RUN_SUBKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t *const KB_RUN_VALUE = L"Kitebar";
 
@@ -1101,7 +1186,7 @@ static Blob *parse_env_value(const char *data, size_t n, const char *key) {
 
 Blob *kb_app_version_string(void) {
   HMODULE mod = GetModuleHandleW(NULL);
-  HRSRC res = FindResourceW(mod, L"MBUI_ENV", RT_RCDATA);
+  HRSRC res = FindResourceW(mod, L"MBUI_ENV", MAKEINTRESOURCEW(10));
   if (!res) return NULL;
   DWORD sz = SizeofResource(mod, res);
   if (!sz || sz > 65536) return NULL;

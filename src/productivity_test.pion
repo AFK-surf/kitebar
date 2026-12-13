@@ -1,0 +1,251 @@
+import "desktop"
+import "ui"
+import "utf16"
+import "view"
+
+test "inline calc row copies result on Enter and equation via action menu" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=false)
+  let t = panel_tester(k, dark=false)
+  k.set_query("(128 + 32) * 1.5")
+  t.frame(ms=16.0)
+  debug_assert(cur(k) == "calc:240" && cur(k, title=true) == "240", "calc at row 0")
+  t.assert_ui_craft()
+  t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+  t.frame(ms=16.0)
+  let acts = k.acts()
+  debug_assert(acts.length() == 2 && acts[0].id == "default" && acts[1].id == "equation", "calc actions")
+  k.run_act("equation")
+  debug_assert(calls.copied.v == "(128 + 32) * 1.5 = 240", "copied full equation")
+  debug_assert(calls.log.contains("notify 已复制：(128 + 32) * 1.5 = 240"), "equation toast")
+  k.summon(Page::Search)
+  k.set_query("0xff")
+  t.frame(ms=16.0)
+  debug_assert(cur(k) == "calc:255", "hex conversion at row 0")
+  t.key(ui::key_code_enter)
+  debug_assert(calls.copied.v == "255" && !k.shown.get(), "Enter copies result and dismisses")
+  debug_assert(calls.log.contains("notify 已复制：255"), "result toast")
+  w.close()
+  t.dispose()
+}
+
+test "pinned clips persist, deduplicate live clips, survive clear-all and support Ctrl/Cmd 1..9" {
+  for mac in [false, true] {
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let clips = [
+      desktop::Clip::{ id: 10, text: "deploy command", source: "终端", image: false },
+      desktop::Clip::{ id: 9, text: "second note", source: "备忘录", image: false },
+      desktop::Clip::{ id: 8, text: "", source: "截图", image: true },
+    ]
+    let calls = Calls::new(clips)
+    let (k, w) = demo_kite(calls, mac=mac)
+    k.enable_clips()
+    k.open_page(Page::Clips)
+    let t = panel_tester(k, dark=mac)
+    t.assert_ui_craft()
+    // Image clips cannot be pinned.
+    k.select(2)
+    let img_acts = k.acts()
+    for a in img_acts {
+      debug_assert(a.id != "pin", "image clip cannot be pinned")
+    }
+    // Pin first text clip.
+    k.select(0)
+    k.run_act("pin")
+    t.frame(ms=16.0)
+    debug_assert(k.settings.get().pinned_clips.length() == 1, "one pinned clip saved")
+    // Deduplicated: live clip:10 with identical text must not appear twice.
+    let rows = k.rows.get()
+    debug_assert(rows.length() == 3 && rows[0].id.starts_with("pin:") && rows[0].tag == "置顶", "pinned at top, deduped")
+    debug_assert(rows[1].id == "clip:9" && rows[2].id == "clip:8", "remaining live clips")
+    // Roundtrip persistence through settings JSON.
+    let reloaded = parse_settings(settings_text(k.settings.get()))
+    debug_assert(reloaded.pinned_clips == k.settings.get().pinned_clips, "pinned clips persist in settings")
+    // Compact filter pill bar works.
+    t.click(view::Role::Button, label="筛选：置顶")
+    t.frame(ms=16.0)
+    debug_assert(k.clip_type.get() == "pinned" && k.rows.get().length() == 1, "pinned filter pill")
+    t.click(view::Role::Button, label="筛选：全部")
+    t.frame(ms=16.0)
+    debug_assert(k.clip_type.get() == "all" && k.rows.get().length() == 3, "all filter pill")
+    t.assert_ui_craft()
+    // Ctrl+1 / Cmd+1 pastes pinned row 0 via put_text.
+    t.key(ui::key_of_char('1'), mods=primary)
+    debug_assert(calls.log.contains("put_text paste=true deploy command"), "primary+1 pastes pinned clip")
+    // Reopen and press primary+2 to paste live row 1 via put_clip.
+    k.summon(Page::Clips)
+    t.frame(ms=16.0)
+    t.key(ui::key_of_char('2'), mods=primary)
+    debug_assert(calls.log.contains("put 9 plain=false paste=true"), "primary+2 pastes live clip")
+    // Clear all preserves pinned entries and reports it in notice.
+    k.summon(Page::Clips)
+    t.frame(ms=16.0)
+    k.run_act("clear")
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id.starts_with("pin:"), "clear keeps pinned")
+    debug_assert(k.notice.get() == "已清空剪贴板历史（保留置顶条目）", "clear notice mentions pinned")
+    // Unpin removes it.
+    k.run_act("unpin")
+    t.frame(ms=16.0)
+    debug_assert(k.settings.get().pinned_clips.length() == 0 && k.rows.get().length() == 0, "unpinned")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "typed_url opens explicit URLs and allowed bare domains without hijacking normal searches" {
+  debug_assert(typed_url("https://example.com/docs") == Some("https://example.com/docs"), "explicit https")
+  debug_assert(typed_url("http://localhost:8080/api") == Some("http://localhost:8080/api"), "explicit http localhost")
+  debug_assert(typed_url("localhost:3000") == Some("http://localhost:3000/"), "bare localhost")
+  debug_assert(typed_url("github.com/AFK-surf/kitebar") == Some("https://github.com/AFK-surf/kitebar"), "bare domain")
+  debug_assert(typed_url("app.example.surf") == Some("https://app.example.surf/"), "surf TLD")
+  for bad in [
+    "", "safari", "hello world", "foo.invalidtld", "360", "not a url.com", "https://",
+    "https://trusted.com@evil.com", "https://example.com\\foo", "https://:8080", "https://a..b",
+    "Safari.app", "Kitebar.app", "build.sh", "main.cc",
+  ] {
+    debug_assert(typed_url(bad).is_none(), "must reject \{bad}")
+  }
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=false)
+  k.shown.set(true)
+  k.set_query("github.com/AFK-surf/kitebar")
+  debug_assert(cur(k) == "url:https://github.com/AFK-surf/kitebar", "url row offered")
+  k.run_act("copy")
+  debug_assert(calls.copied.v == "https://github.com/AFK-surf/kitebar", "copy url action")
+  k.choose("default")
+  debug_assert(calls.log.contains("open https://github.com/AFK-surf/kitebar") && !k.shown.get(), "open url and dismiss")
+  w.close()
+}
+
+test "system commands stay out of empty suggestions unless favorited and execute via Sys" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=false)
+  k.shown.set(true)
+  // Not in default empty suggestions.
+  for r in k.rows.get() {
+    debug_assert(!is_system_command(r.id), "system command \{r.id} hidden from default suggestions")
+  }
+  // Searchable and executable.
+  k.set_query("锁屏")
+  debug_assert(cur(k) == "cmd:lock-screen", "lock screen found by search")
+  k.run_act("favorite")
+  k.set_query("")
+  debug_assert(cur(k) == "cmd:lock-screen" && k.favorite_count() == 1, "favorited system command appears")
+  k.choose("default")
+  debug_assert(calls.log.contains("sys lock") && !k.shown.get(), "lock dispatched and panel dismissed")
+  k.summon(Page::Search)
+  k.set_query("下载")
+  debug_assert(cur(k) == "cmd:open-downloads", "open downloads found")
+  k.choose("default")
+  debug_assert(calls.log.contains("sys open-downloads"), "open-downloads dispatched")
+  w.close()
+}
+
+test "appearance theme persists, normalizes unknown values, and switches live tree theme" {
+  let loaded = parse_settings("{\"theme\":\"dark\"}")
+  debug_assert(loaded.theme == "dark", "parses dark")
+  let bad = parse_settings("{\"theme\":\"neon-pink\"}")
+  debug_assert(bad.theme == "system", "unknown theme falls back to system")
+  debug_assert(!app_theme_for("light").dark && app_theme_for("dark").dark, "explicit light/dark themes")
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=true)
+  let t = ui::Tester::tree(
+    fn(root : view::View) { panel(root, k) },
+    w=panel_w,
+    h=panel_h,
+    scale=2.0,
+    platform=0,
+    dark=false,
+    theme=fn() { app_theme_for(k.settings.get().theme) },
+    corners_held=false,
+    fanout_limit=256,
+  )
+  t.frame(ms=16.0)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  debug_assert(!ui::tree_theme().dark && k.settings.get().theme == "system", "starts system/light")
+  t.click(view::Role::Radio, label="深色")
+  t.frame(ms=16.0)
+  debug_assert(k.settings.get().theme == "dark" && ui::tree_theme().dark, "immediately switched to dark")
+  t.assert_ui_craft()
+  t.click(view::Role::Radio, label="浅色")
+  t.frame(ms=16.0)
+  debug_assert(k.settings.get().theme == "light" && !ui::tree_theme().dark, "immediately switched to light")
+  t.assert_ui_craft()
+  debug_assert(parse_settings(settings_text(k.settings.get())).theme == "light", "theme persisted")
+  w.close()
+  t.dispose()
+}
+
+test "truncate_utf8 preserves UTF-8 boundaries for 3-byte CJK and 4-byte emoji" {
+  // Pion String is UTF-8: '文' is 3 bytes (E6 96 87), '🚀' is 4 bytes (F0 9F 9A 80).
+  debug_assert("文".length() == 3 && "🚀".length() == 4, "Pion String is UTF-8")
+  // 4096 % 3 == 1: must back up 1 byte to 4095 so the final '文' is intact.
+  let cjk = utf16::str_repeat("文", 1500)
+  let cut_cjk = truncate_utf8(cjk, pinned_clip_text_cap)
+  debug_assert(cut_cjk.length() == 4095 && cut_cjk.ends_with("文"), "backs up cleanly to 3-byte CJK boundary")
+
+  // Cutting mid-4-byte emoji (at 32766 + 2 = 32768) backs up to 32766 with zero partial bytes.
+  let split_emoji = utf16::str_repeat("a", pinned_clip_text_cap - 2) + "🚀" + "tail"
+  let cut_emoji = truncate_utf8(split_emoji, pinned_clip_text_cap)
+  debug_assert(cut_emoji.length() == pinned_clip_text_cap - 2 && cut_emoji.ends_with("a"), "backs up before split 4-byte emoji")
+
+  // Exact fit keeps the 4-byte emoji intact.
+  let exact_emoji = utf16::str_repeat("a", pinned_clip_text_cap - 4) + "🚀" + "tail"
+  let cut_exact = truncate_utf8(exact_emoji, pinned_clip_text_cap)
+  debug_assert(cut_exact.length() == pinned_clip_text_cap && cut_exact.ends_with("🚀"), "keeps exact-fit 4-byte emoji")
+
+  // Roundtrip through settings_pin_clip + JSON serialization.
+  let pinned = settings_pin_clip(default_settings(), split_emoji, "终端")
+  let roundtrip = parse_settings(settings_text(pinned))
+  debug_assert(roundtrip.pinned_clips.length() == 1 && roundtrip.pinned_clips[0].text == cut_emoji, "safe pinned clip roundtrip")
+}
+
+test "clip_filter_bar stays mounted on empty categories and recovers on clicking all" {
+  let calls = Calls::new([
+    desktop::Clip::{ id: 1, text: "plain text only", source: "备忘录", image: false },
+  ])
+  let (k, w) = demo_kite(calls, mac=true)
+  k.enable_clips()
+  k.open_page(Page::Clips)
+  let t = panel_tester(k, dark=false)
+  t.click(view::Role::Button, label="筛选：置顶")
+  t.frame(ms=16.0)
+  debug_assert(k.clip_type.get() == "pinned" && k.rows.get().length() == 0, "empty pinned category")
+  debug_assert(t.query(view::Role::Button, label="筛选：全部").is_some(), "filter bar stays mounted when empty")
+  t.assert_ui_craft()
+  t.click(view::Role::Button, label="筛选：全部")
+  t.frame(ms=16.0)
+  debug_assert(k.clip_type.get() == "all" && k.rows.get().length() == 1, "clicking all restores list")
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}
+
+test "pinned clips cap at 4KB with honest notice, safe dedup for long clips, and bounded JSON size" {
+  // 30 worst-case JSON-escaped 4KB pinned entries stay well under 1 MiB (< 2 MiB KB_MAX_SETTINGS).
+  let mut s = default_settings()
+  let quote_block = utf16::str_repeat("\"", 4090)
+  for i in 0..<pinned_clips_cap {
+    let text = "\{i}:" + quote_block
+    s = settings_pin_clip(s, text, "终端")
+  }
+  debug_assert(s.pinned_clips.length() == pinned_clips_cap, "capped at 30")
+  let serialized = settings_text(s)
+  debug_assert(serialized.length() < 1048576, "worst-case 30x4KB pinned JSON stays under 1 MiB, got \{serialized.length()}")
+
+  // Pinning a >=4090-byte clip emits an honest truncation notice and does not hide the live clip.
+  let long_text = utf16::str_repeat("a", 4096)
+  let calls = Calls::new([
+    desktop::Clip::{ id: 77, text: long_text, source: "终端", image: false },
+  ])
+  let (k, w) = demo_kite(calls, mac=true)
+  k.enable_clips()
+  k.open_page(Page::Clips)
+  k.run_act("pin")
+  debug_assert(k.notice.get() == "已置顶条目（超长文本仅保留前 4 KB）", "honest 4KB truncation notice")
+  let rows = k.rows.get()
+  debug_assert(rows.length() == 2 && rows[0].id.starts_with("pin:") && rows[1].id == "clip:77", "long live clip is not hidden")
+  w.close()
+}

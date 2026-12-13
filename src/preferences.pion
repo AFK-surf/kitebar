@@ -239,6 +239,49 @@ fn settings_launch_at_login(group : view::View, k : Kite) -> Unit {
   })
 }
 
+fn settings_appearance(group : view::View, k : Kite) -> Unit {
+  group.row(true).rigid().padding((12.0, 9.0, 12.0, 9.0)).gap(12.0)
+    .radius(5.0).ground(fn() { pal().tile }).align_items(view::Along::Middle)
+  group.box(fn(text : view::View) {
+    text.fill().min_width(0.0).gap(4.0)
+    text.box(fn(t : view::View) {
+      t.words("外观", look=look(13.0)).ink(fn() { pal().ink })
+    })
+    text.box(fn(t : view::View) {
+      t.words("切换浅色、深色或跟随系统外观。", look=look(12.0)).ink(fn() { pal().faint })
+    })
+  })
+  group.box(fn(seg : view::View) {
+    seg.row(true).rigid().padding((2.0, 2.0, 2.0, 2.0)).gap(2.0)
+      .radius(6.0).ground(fn() { pal().field }).edge(fn() { (1.0, pal().field_edge) })
+    for opt in [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")] {
+      let (mode, label) = opt
+      seg.box(fn(b : view::View) {
+        let active = fn() { k.settings.get().theme == mode }
+        b.height(24.0).rigid().padding((9.0, 0.0, 9.0, 0.0)).radius(4.0)
+          .lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+          .ground(fn() {
+            if active() { pal().accent } else if b.pointed() { pal().bar } else { 0L }
+          })
+          .says(fn() {
+            Some(view::said(view::Role::Radio, label=label, check=if active() { view::Check::On } else { view::Check::Off }))
+          })
+          .focusable(true).focus_ring_theme()
+          .on_press(fn() { k.set_theme(mode) })
+        b.box(fn(w : view::View) {
+          w.words(label, look=look(12.0, weight=500)).ink(fn() {
+            if active() {
+              if ui::tree_theme().dark { 0x101630FFL } else { 0xFFFFFFFFL }
+            } else {
+              pal().ink
+            }
+          })
+        })
+      })
+    }
+  })
+}
+
 fn settings_history(group : view::View, k : Kite) -> Unit {
   group.row(true).rigid().padding((12.0, 9.0, 12.0, 9.0)).gap(12.0)
     .radius(5.0).ground(fn() { pal().tile }).align_items(view::Along::Start)
@@ -248,7 +291,7 @@ fn settings_history(group : view::View, k : Kite) -> Unit {
       t.words("记录剪贴板历史", look=look(13.0)).ink(fn() { pal().ink })
     })
     text.box(fn(t : view::View) {
-      t.words("仅保存在内存中，最多 100 条。关闭记录或退出时清空。", look=look(12.0)).ink(fn() { pal().faint })
+      t.words("普通历史仅存内存，关闭或退出清空；主动置顶文本会持久保存。", look=look(12.0)).ink(fn() { pal().faint })
     })
   })
   switch(group, "记录剪贴板历史", fn() { k.settings.get().clip_on }, fn() {
@@ -422,6 +465,7 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
         content.padding((22.0, 16.0, 22.0, 16.0)).gap(14.0)
         keys_ref.v = Some(content.box(fn(panel : view::View) { settings_hotkeys(panel, k) }))
         content.box(fn(panel : view::View) { settings_launch_at_login(panel, k) })
+        content.box(fn(panel : view::View) { settings_appearance(panel, k) })
         history_ref.v = Some(content.box(fn(panel : view::View) { settings_history(panel, k) }))
         links_ref.v = Some(content.box(fn(panel : view::View) { settings_links(panel, k) }))
         update_ref.v = Some(content.box(fn(panel : view::View) { settings_update(panel, k) }))

@@ -245,7 +245,16 @@ int main(int argc, const char *argv[]) {
     assert(kb_launch_at_login_set(1) == 0);
     assert(kb_launch_at_login_set(0) == 0);
     assert(kb_app_version_string() == NULL);
-    puts("isolated settings, non-bundle launch-at-login/version guards and invalid targets passed");
+    Blob *ts = kb_format_unix_local(1700000000LL);
+    assert(kb_size(ts) >= 29 && memcmp(ts->bytes + 19, " (UTC", 5) == 0);
+    kb_free(ts);
+    assert(kb_format_unix_local(-1LL) == NULL);
+    assert(kb_system_action("unknown-action", 14) == 0);
+    assert(kb_system_action("", 0) == 0);
+    assert(kb_known_folder_path(0).length > 0);
+    assert(kb_known_folder_path(1).length > 0);
+    assert(kb_put_text("", 0, 0) == 0);
+    puts("isolated settings, non-bundle launch-at-login/version guards, timestamp, folder paths and invalid targets passed");
   }
   return 0;
 }

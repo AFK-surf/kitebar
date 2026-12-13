@@ -64,9 +64,18 @@ fn panel_material(root : view::View, wid : Int) -> () -> Bool {
 
 let panel_wid : signals::Ref[Int] = signals::ref_new(0)
 
-pub fn app_theme() -> ui::Theme {
-  let base = if ui::system_dark_now() { ui::Theme::dark() } else { ui::Theme::light() }
+pub fn app_theme_for(mode : String) -> ui::Theme {
+  let dark = match mode {
+    "dark" => true
+    "light" => false
+    _ => ui::system_dark_now()
+  }
+  let base = if dark { ui::Theme::dark() } else { ui::Theme::light() }
   ui::Theme::{ ..base, bg: 0L }
+}
+
+pub fn app_theme() -> ui::Theme {
+  app_theme_for("system")
 }
 
 fn tray_menu(mac : Bool, ready_version~ : String = "") -> String {
@@ -103,6 +112,9 @@ fn native_sys() -> Sys {
     open_url: fn(url) { hostapi::open_url(url) },
     reveal: fn(path) { hostapi::reveal_file(path) },
     copy_text: fn(text) { desktop::copy_text(text) },
+    put_text: fn(text, paste) { desktop::put_text(text, paste) },
+    format_unix: fn(secs) { desktop::format_unix_local(secs) },
+    system_action: fn(action) { desktop::system_action(action) },
     retry_paste: fn() { desktop::retry_paste() },
     hotkey_set: fn(id, accel) { hostapi::hotkey_set(id, accel) },
     hotkey_clear: fn(id) { hostapi::hotkey_clear(id) },
@@ -170,9 +182,10 @@ fn tray_opens(json : String) -> Bool {
 }
 
 fn install_window_tree(k : Kite) -> Unit {
+  let theme_fn = fn() { app_theme_for(k.settings.get().theme) }
   ui::set_window_tree(fn(wid : Int, what : String) {
     fn(root : view::View) {
-      ui::set_tree_theme(app_theme)
+      ui::set_tree_theme(theme_fn)
       if what.contains("kitebar-panel") {
         panel(root, k, acrylic=panel_material(root, wid))
       } else if what.contains("kitebar-toast") {
@@ -253,7 +266,7 @@ fn run_app(
     hostapi::window_hold()
   }
   hostapi::window_setup(200.0, 120.0, 200.0, 120.0, inset=true)
-  ui::run("Kitebar", fn(root : view::View) { first_window(root, k, started) }, theme=app_theme)
+  ui::run("Kitebar", fn(root : view::View) { first_window(root, k, started) }, theme=fn() { app_theme_for(k.settings.get().theme) })
 }
 
 // Win32 shows the held window cloaked to give it a first frame. Hide it

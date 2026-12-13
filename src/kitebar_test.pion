@@ -294,7 +294,7 @@ test "many long quick links scroll in the settings and stay in the panel" {
   k.open_page(Page::Settings)
   t.frame(ms=16.0)
   debug_assert(t.scroll_faults().length() == 0, "no scroll faults")
-  for _ in 0..<(k.settings.get().links.length() + 5) {
+  for _ in 0..<(k.settings.get().links.length() + 8) {
     t.tab()
     t.frame(ms=16.0)
   }
@@ -468,8 +468,8 @@ test "highlight gap in the type menu" {
       t.frame(ms=16.0)
       // Skip the separator below All and compare consecutive types.
       t.key(ui::key_code_down)
-      check_menu_gap(t, dark, upper, "筛选类型", "文本", "图片")
-      debug_assert(k.clip_type.get() == (if upper { "text" } else { "image" }), "clicked type applied")
+      check_menu_gap(t, dark, upper, "筛选类型", "置顶", "文本")
+      debug_assert(k.clip_type.get() == (if upper { "pinned" } else { "text" }), "clicked type applied")
       t.dispose()
     }
   }
@@ -592,7 +592,7 @@ test "Windows control shortcuts and long bindings work in the shared panel" {
   t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
   t.frame(ms=16.0)
   let menu = t.get(view::Role::Menu, label="操作菜单").rect
-  debug_assert(menu == (392.0, 145.0, 350.0, 280.0), "six actions at \{menu.0},\{menu.1} \{menu.2}x\{menu.3}")
+  debug_assert(menu == (392.0, 113.0, 350.0, 312.0), "seven actions at \{menu.0},\{menu.1} \{menu.2}x\{menu.3}")
   debug_assert(t.get(view::Role::Button, label="删除条目").rect == (400.0, 320.0, 334.0, 32.0), "15 point divider before delete")
   debug_assert(t.find("Shift").is_some() && t.find("Del").is_some() && !t.find("Ctrl+").is_some() && !t.find("Enter").is_some(), "Windows menu has separate keycaps")
   t.tap(510.0, 311.0)
@@ -610,7 +610,7 @@ test "Windows control shortcuts and long bindings work in the shared panel" {
       }
     }
   }
-  debug_assert(aligned == 6, "all six menu labels aligned")
+  debug_assert(aligned == 7, "all seven menu labels aligned")
   t.key(ui::key_escape)
   t.key(ui::key_code_delete, mods=ui::mod_ctrl)
   debug_assert(has(calls.log, "delete 9"), "Ctrl+Del")
@@ -1512,6 +1512,11 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   t.tab()
   t.frame(ms=16.0)
   debug_assert(focused_label(t) == "登录时自动启动" && !k.launch_at_login.get(), "Tab reaches launch at login without toggling")
+  for lbl in ["跟随系统", "浅色", "深色"] {
+    t.tab()
+    t.frame(ms=16.0)
+    debug_assert(focused_label(t) == lbl, "Tab reaches theme option " + lbl)
+  }
   t.tab()
   t.frame(ms=16.0)
   debug_assert(focused_label(t) == "记录剪贴板历史" && !k.watching.get(), "Tab alone does not opt in")
@@ -1528,7 +1533,7 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   t.key(ui::key_escape)
   t.key(ui::key_of_char(','), mods=ui::mod_ctrl)
   t.frame(ms=16.0)
-  for _ in 0..<9 {
+  for _ in 0..<12 {
     t.tab()
     t.frame(ms=16.0)
   }

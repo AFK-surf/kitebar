@@ -38,6 +38,9 @@ extern "C" fn native_put(id : Int, plain : Int, paste : Int) -> Int = "kb_put"
 extern "C" fn native_launch_at_login_get() -> Int = "kb_launch_at_login_get"
 extern "C" fn native_launch_at_login_set(on : Int) -> Int = "kb_launch_at_login_set"
 extern "C" fn native_app_version_string() -> Ptr = "kb_app_version_string"
+extern "C" fn native_format_unix_local(secs : Int64) -> Ptr = "kb_format_unix_local"
+extern "C" fn native_put_text(data : Ptr, n : Int, paste : Int) -> Int = "kb_put_text"
+extern "C" fn native_system_action(data : Ptr, n : Int) -> Int = "kb_system_action"
 
 fn take(p : Ptr) -> Bytes {
   let n = size(p)
@@ -144,4 +147,20 @@ pub fn launch_at_login_set(on : Bool) -> Bool {
 
 pub fn app_version_string() -> String {
   take(native_app_version_string()).to_string()
+}
+
+pub fn format_unix_local(secs : Int64) -> String {
+  take(native_format_unix_local(secs)).to_string()
+}
+
+/// Write UTF-8 text to clipboard and optionally paste into the captured target.
+/// Returns 0 = failed, 1 = copied, 2 = paste initiated, 3 = waiting for focus.
+pub fn put_text(text : String, paste : Bool) -> Int {
+  let b = text.to_bytes()
+  native_put_text(bytes_data_ptr(b), b.length(), flag(paste))
+}
+
+pub fn system_action(action : String) -> Bool {
+  let b = action.to_bytes()
+  native_system_action(bytes_data_ptr(b), b.length()) != 0
 }
