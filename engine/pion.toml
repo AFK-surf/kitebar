@@ -1,0 +1,8 @@
+[package]
+name = "engine"
+version = "0.1.0"
+
+[dependencies]
+headless = { path = "../../invar/packages/headless" }
+utf16 = { path = "../../invar/packages/utf16" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.3", subdir = "packages/url" }

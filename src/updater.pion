@@ -1,0 +1,277 @@
+// Auto-update feed verification, pinned Ed25519 public key, and background feed fetching.
+// Production paths never accept environment-variable overrides for public keys or feed URLs;
+// tests inject keys, base URLs, timestamps, and host hooks through explicit function arguments or `Sys`.
+
+import "codec"
+import "collections"
+import "updater"
+import "updater_sys"
+
+/// Pinned Kitebar release signing Ed25519 public key (32-byte raw key, Base64).
+/// Corresponds to key_id "5d572e9d295f20b2".
+pub let KITEBAR_UPDATE_PUBKEY : String = "7JLH7XylaRhtzNjIrAC581EcwlpOa21uC097AHlVeb0="
+
+/// Expected 16-hex key ID derived from `KITEBAR_UPDATE_PUBKEY`.
+pub let KITEBAR_UPDATE_KEY_ID : String = "5d572e9d295f20b2"
+
+/// Marketing version string displayed in the UI.
+pub let KITEBAR_APP_VERSION : String = "0.1.0"
+
+/// Minimum build number eligible for silent background auto-checks/downloads.
+/// Release builds use `major * 1_000_000 + minor * 1_000 + patch` (>= 1000),
+/// keeping local dev/ad-hoc `build=1` binaries from polling and failing macOS DR checks.
+pub let UPDATE_MIN_AUTO_BUILD : Int = 1000
+
+/// Startup delay before the first automatic background check (15 seconds).
+pub let UPDATE_BOOT_DELAY_MS : Int = 15000
+
+/// Interval between automatic background checks (24 hours).
+pub let UPDATE_CHECK_INTERVAL_MS : Int = 86400000
+
+/// Interval between host download/install progress polls while active.
+pub let UPDATE_POLL_INTERVAL_MS : Int = 400
+
+/// Timeout for `Installing` phase if the host fails to exit or report completion (45 seconds).
+pub let UPDATE_INSTALL_TIMEOUT_MS : Double = 45000.0
+
+/// A signature-verified update candidate ready for download or installation.
+#derive(Eq)
+pub struct VerifiedUpdate {
+  pub version : String
+  pub build : Int
+  pub file : String
+  pub url : String
+  pub sha256 : String
+  pub size : Int64
+  pub notes_url : String
+}
+
+/// UI-facing auto-update lifecycle state.
+#derive(Eq)
+pub enum UpdateUiState {
+  Idle
+  Checking
+  UpToDate
+  Available(VerifiedUpdate)
+  Downloading(VerifiedUpdate, Int)
+  Ready(VerifiedUpdate)
+  Installing(VerifiedUpdate)
+  Failed(String, Option[VerifiedUpdate])
+}
+
+/// Expected platform `kind` in signed Kitebar release manifests.
+pub fn update_expected_kind(mac : Bool) -> String {
+  if mac { "macos-arm64" } else { "windows-x64" }
+}
+
+/// Static GitHub Releases feed URL for the current platform.
+pub fn update_feed_url(mac : Bool) -> String {
+  if mac {
+    "https://github.com/AFK-surf/kitebar/releases/latest/download/latest-macos-arm64.json"
+  } else {
+    "https://github.com/AFK-surf/kitebar/releases/latest/download/latest-windows-x64.json"
+  }
+}
+
+/// Build the download URL for a verified artifact file.
+pub fn update_artifact_url(version : String, file : String, base_url~ : String = "") -> String {
+  if base_url != "" {
+    let trimmed = if base_url.ends_with("/") {
+      base_url.slice(0, base_url.length() - 1)
+    } else {
+      base_url
+    }
+    return trimmed + "/" + file
+  }
+  "https://github.com/AFK-surf/kitebar/releases/download/v" + version + "/" + file
+}
+
+fn default_notes_url(version : String) -> String {
+  "https://github.com/AFK-surf/kitebar/releases/tag/v" + version
+}
+
+fn valid_https_url(url : String) -> Bool {
+  url.starts_with("https://") && url.length() > 8 && !url.contains(" ") && !url.contains("\n") && !url.contains("\r")
+}
+
+fn json_pos_i64(obj : collections::OrderedMap[String, codec::Json], key : String) -> Option[Int64] {
+  match obj.get(key) {
+    Some(codec::Json::Number(n, _)) => {
+      let i = n.to_int64()
+      if n > 0.0 && i.to_double() == n && i < 9007199254740992L {
+        Some(i)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+/// Verify a Kitebar release feed against pinned Ed25519 keys, platform kind, expiry, and monotonic build number.
+/// Every returned field is read strictly from the Ed25519-verified `signed.release` payload (never unsigned outer fields).
+pub fn verify_kitebar_feed(
+  feed_json : String,
+  current_build : Int,
+  mac : Bool,
+  pubkeys~ : Array[String] = [KITEBAR_UPDATE_PUBKEY],
+  base_url~ : String = "",
+  now_unix~ : Int64 = updater_sys::wall_unix(),
+) -> Result[Option[VerifiedUpdate], String] {
+  if pubkeys.is_empty() {
+    return Err("no pinned update public keys")
+  }
+  let feed = match updater::parse_release_feed(feed_json) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+  // Security: reject any unsigned outer `deltas[]` array outright so an attacker
+  // without the signing key can never hijack artifact selection.
+  if !feed.deltas.is_empty() {
+    return Err("unsigned outer deltas are not allowed")
+  }
+  let expected_kind = update_expected_kind(mac)
+  match updater::verify_feed_signature(feed, pubkeys, expected_kind=expected_kind) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let signed = match feed.signed {
+    Some(s) => s
+    None => return Err("release is not signed")
+  }
+  let release_bytes = match codec::from_base64_exact(signed.release) {
+    Some(b) => b
+    None => return Err("signed release payload is not valid base64")
+  }
+  let obj = match codec::parse_json(release_bytes.to_string()) {
+    Ok(codec::Json::Object(o)) => o
+    _ => return Err("signed release payload is not a JSON object")
+  }
+
+  // Validate monotonic build first so already-up-to-date users still see "Up to date"
+  // even if no new release has been published past the manifest expiry window.
+  let signed_build = match json_pos_i64(obj, "build") {
+    Some(b) if b <= 2147483647L => b.to_int()
+    _ => return Err("signed release missing valid build")
+  }
+  if signed_build != feed.version_code {
+    return Err("signed release build does not match feed versionCode")
+  }
+  if signed_build <= current_build {
+    return Ok(None)
+  }
+
+  // Enforce anti-freeze expiry timestamp inside the signed payload for candidate upgrades.
+  let expires = match json_pos_i64(obj, "expires") {
+    Some(ts) => ts
+    None => return Err("signed release missing valid expires")
+  }
+  if now_unix <= 0L || now_unix > expires {
+    return Err("signed release manifest has expired")
+  }
+
+  let signed_version = jstr(obj, "version", "").trim()
+  if signed_version == "" || signed_version.contains(" ") || signed_version.contains("\n") || signed_version.contains("\r") {
+    return Err("signed release missing valid version")
+  }
+  if signed_version != feed.version {
+    return Err("signed release version does not match feed version")
+  }
+
+  let signed_file = jstr(obj, "file", "")
+  if !updater::is_safe_rel_path(signed_file) || signed_file != feed.file {
+    return Err("signed release file failed validation")
+  }
+
+  let signed_sha256 = jstr(obj, "sha256", "")
+  if !updater::is_lower_hex64(signed_sha256) || signed_sha256 != feed.sha256 {
+    return Err("signed release sha256 failed validation")
+  }
+
+  let signed_size = match json_pos_i64(obj, "size") {
+    Some(sz) if sz == feed.size => sz
+    _ => return Err("signed release size failed validation")
+  }
+
+  // Never fall back to unsigned outer `notes_url`.
+  let raw_notes = jstr(obj, "notes_url", "")
+  let notes_url = if valid_https_url(raw_notes) {
+    raw_notes
+  } else {
+    default_notes_url(signed_version)
+  }
+
+  Ok(
+    Some(
+      VerifiedUpdate::{
+        version: signed_version,
+        build: signed_build,
+        file: signed_file,
+        url: update_artifact_url(signed_version, signed_file, base_url=base_url),
+        sha256: signed_sha256,
+        size: signed_size,
+        notes_url,
+      },
+    ),
+  )
+}
+
+fn update_temp_dir() -> String {
+  for key in ["TMPDIR", "TEMP", "TMP"] {
+    match updater_sys::getenv(key) {
+      Some(dir) if dir.trim() != "" => {
+        let d = dir.trim()
+        return if d.ends_with("/") || d.ends_with("\\") {
+          d.slice(0, d.length() - 1)
+        } else {
+          d
+        }
+      }
+      _ => ()
+    }
+  }
+  "/tmp"
+}
+
+/// Download a release feed JSON to a unique temporary file, read its UTF-8 text, and remove the temp file.
+pub fn fetch_feed_text(url : String) -> Result[String, String] {
+  let nonce = updater_sys::random_hex(8)
+  let tag = if nonce != "" { nonce } else { updater_sys::mono_ms().to_string() }
+  let path = update_temp_dir() + "/kitebar-feed-" + updater_sys::pid().to_string() + "-" + tag + ".json"
+  let dl = updater_sys::http_download(url, path)
+  match dl {
+    Err(e) => {
+      updater_sys::rm_rf(path) |> ignore
+      updater_sys::rm_rf(path + ".part") |> ignore
+      Err(e)
+    }
+    Ok(_) => {
+      let text = updater_sys::read_file_text(path)
+      updater_sys::rm_rf(path) |> ignore
+      match text {
+        Some(s) => Ok(s)
+        None => Err("failed to read downloaded update feed")
+      }
+    }
+  }
+}
+
+/// Human-readable Chinese error message for common updater errors.
+pub fn update_error_label(raw : String) -> String {
+  if raw == "" {
+    return "发生未知错误"
+  }
+  if raw == "quarantined" || raw.contains("quarantined") {
+    return "该版本曾启动失败并已自动隔离"
+  }
+  if raw.contains("expired") {
+    return "更新清单已过期，请稍后重试"
+  }
+  if raw.contains("not signed") || raw.contains("signature") || raw.contains("Signature") || raw.contains("untrusted") {
+    return "更新清单签名校验失败"
+  }
+  if raw.contains("kind mismatch") {
+    return "更新包平台不匹配"
+  }
+  raw
+}

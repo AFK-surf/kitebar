@@ -1,0 +1,262 @@
+// Shared by the history picker, row icons and previews.
+import "desktop"
+import "engine"
+import "signals"
+import "ui"
+import "utf16"
+
+pub fn clip_types() -> Array[String] {
+  ["all", "text", "image", "link", "color"]
+}
+
+pub fn clip_type_label(kind : String) -> String {
+  match kind {
+    "text" => "文本"
+    "image" => "图片"
+    "link" => "链接"
+    "color" => "颜色"
+    _ => "全部类型"
+  }
+}
+
+pub fn clip_kind(c : desktop::Clip) -> String {
+  if c.image { return "image" }
+  let text = c.text.trim()
+  if clip_color(text).is_some() { return "color" }
+  if text.length() >= 8 && !text.contains(" ") {
+    match engine::quicklink(text, "") {
+      Ok(_) => return "link"
+      Err(_) => ()
+    }
+  }
+  "text"
+}
+
+pub fn Kite::favorite_count(self : Kite) -> Int {
+  if self.page.get() != Page::Search || self.query.get() != "" { return 0 }
+  self.catalog.get().favorite_count
+}
+
+pub fn Kite::set_action_query(self : Kite, q : String) -> Unit {
+  if !self.actions_open.get() { return }
+  signals::batch(fn() {
+    self.action_query.set(q)
+    self.action_sel.set(0)
+  })
+}
+
+fn Kite::close_menus(self : Kite, refocus~ : Bool = true) -> Unit {
+  if !self.actions_open.get() && !self.types_open.get() { return }
+  if self.actions_open.get() {
+    self.action_field.let_go()
+    self.action_field.set("")
+  }
+  if self.types_open.get() {
+    self.type_field.let_go()
+    self.type_field.set("")
+  }
+  signals::batch(fn() {
+    self.action_query.set("")
+    self.action_sel.set(0)
+    self.actions_open.set(false)
+    self.type_query.set("")
+    self.types_open.set(false)
+    self.type_sel.set(0)
+  })
+  if refocus { self.field.focus() }
+}
+
+pub fn Kite::toggle_types(self : Kite) -> Unit {
+  let links = self.page.get() == Page::Links
+  if !links && (self.page.get() != Page::Clips || !self.settings.get().clip_on) { return }
+  if self.types_open.get() {
+    self.close_menus()
+    return
+  }
+  self.pending.v = None
+  self.hovered.set(None)
+  self.close_menus(refocus=false)
+  self.field.let_go()
+  let selected = if links { self.link_type.get() } else { self.clip_type.get() }
+  for i, kind in self.filtered_types() {
+    if kind == selected { self.type_sel.set(i) }
+  }
+  self.types_open.set(true)
+  self.type_field.focus()
+}
+
+pub fn Kite::set_clip_type(self : Kite, kind : String) -> Unit {
+  if self.page.get() != Page::Clips || !self.settings.get().clip_on || !clip_types().contains(kind) { return }
+  self.apply_type(self.clip_type, kind)
+}
+
+pub fn Kite::set_link_type(self : Kite, kind : String) -> Unit {
+  if self.page.get() != Page::Links || !link_types().contains(kind) { return }
+  self.apply_type(self.link_type, kind)
+}
+
+fn Kite::apply_type(self : Kite, target : signals::Signal[String], kind : String) -> Unit {
+  self.pending.v = None
+  self.close_menus()
+  signals::batch(fn() {
+    target.set(kind)
+    self.selected.set(0)
+    self.hovered.set(None)
+    self.top.set(0)
+  })
+}
+
+fn Kite::add_favorite_action(self : Kite, acts : Array[Act], r : Row) -> Unit {
+  if !stable_id(r.id) { return }
+  let saved = self.settings.get().favorites.contains(r.id)
+  acts.push(Act::{ id: "favorite", title: if saved { "取消收藏" } else { "添加到收藏" }, keys: "", icon: "star", danger: false })
+}
+
+pub fn Kite::acts(self : Kite) -> Array[Act] {
+  let acts = self.row_actions()
+  let q = utf16::to_lower(self.action_query.get().trim())
+  if q == "" { return acts }
+  let matches : Array[Act] = []
+  for a in acts {
+    if utf16::to_lower(a.title).contains(q) { matches.push(a) }
+  }
+  matches
+}
+
+fn link_row(l : Link, host : String) -> Row {
+  Row::{ id: "link:" + l.id, title: l.name, subtitle: host, kind: "link", icon: "globe", image: "", tag: "链接", hint: l.trigger }
+}
+
+// Keep this index separate from the launcher. In the browser a path or trigger
+// is always a local filter, never an instruction to open a file or send a query.
+fn link_catalog(links : Array[Link], kind : String) -> Catalog {
+  let items : Array[engine::Item] = []
+  let rows : Array[Row] = []
+  for l in links {
+    let category = if l.url.contains("{query}") { "search" } else { "site" }
+    if kind == "all" || kind == category {
+      let row = link_row(l, host_of(l.url))
+      rows.push(row)
+      items.push(engine::item(row.id, l.name, l.url, "link", [l.trigger], 0, 0))
+    }
+  }
+  Catalog::{ items, rows, initial: [], favorite_count: 0 }
+}
+
+fn link_rows(c : Catalog, q : String) -> Array[Row] {
+  if q == "" { return c.rows }
+  let out : Array[Row] = []
+  for i in engine::search(c.items, q, c.rows.length()) {
+    out.push(c.rows[i])
+  }
+  out
+}
+
+fn link_types() -> Array[String] {
+  ["all", "site", "search"]
+}
+
+pub fn link_type_label(kind : String) -> String {
+  match kind {
+    "site" => "网站"
+    "search" => "搜索"
+    _ => "全部快捷链接"
+  }
+}
+
+pub fn Kite::set_type_query(self : Kite, q : String) -> Unit {
+  if !self.types_open.get() { return }
+  signals::batch(fn() {
+    self.type_query.set(q)
+    self.type_sel.set(0)
+  })
+}
+
+pub fn Kite::filtered_types(self : Kite) -> Array[String] {
+  let links = self.page.get() == Page::Links
+  let options = if links { link_types() } else { clip_types() }
+  let q = utf16::to_lower(self.type_query.get().trim())
+  if q == "" { return options }
+  let matches : Array[String] = []
+  for kind in options {
+    let name = if links { link_type_label(kind) } else { clip_type_label(kind) }
+    if name.contains(q) || kind.contains(q) { matches.push(kind) }
+  }
+  matches
+}
+
+fn Kite::toggle_favorite(self : Kite, id : String) -> Unit {
+  if !stable_id(id) { return }
+  let s = self.settings.get()
+  let favorites = remove_word(s.favorites, id)
+  if s.favorites.length() == favorites.length() { favorites.push(id) }
+  self.save(Settings::{ ..s, favorites })
+  // Keep the same row selected when it moves between groups.
+  if self.page.get() == Page::Search && self.query.get() == "" {
+    for i, row in self.rows.get() {
+      if row.id == id {
+        self.select(i)
+        return
+      }
+    }
+    self.select(0)
+  }
+}
+
+// Let the editor own its deletion chords while either search has text.
+fn Kite::clip_delete_enabled(self : Kite) -> Bool {
+  self.query.get() == "" && self.action_query.get() == "" && !self.types_open.get() &&
+    !self.field.composing() && !self.action_field.composing()
+}
+
+// Both the list and its action menu use the available actions for this clip.
+// A hidden shortcut must never activate the highlighted action instead.
+fn Kite::clip_shortcut(self : Kite, code : Int, mods : Int, primary : Int) -> Bool {
+  let remove = if self.sys.mac { ui::key_code_backspace } else { ui::key_code_delete }
+  let id = if code == ui::key_code_enter {
+    if mods == primary { "copy" } else if mods == ui::mod_shift_key { "plain" } else { return true }
+  } else if code == remove && mods == primary && self.clip_delete_enabled() {
+    "delete"
+  } else {
+    return false
+  }
+  for a in self.acts() {
+    if a.id == id {
+      self.run_act(id)
+      return true
+    }
+  }
+  true
+}
+
+fn Kite::menu_key(self : Kite, code : Int, mods : Int) -> Bool {
+  if code == ui::key_escape {
+    self.close_menus()
+    return true
+  }
+  if code == ui::key_tab { return true }
+  if mods != 0 { return code == ui::key_code_enter }
+  if code != ui::key_code_up && code != ui::key_code_down && code != ui::key_code_enter {
+    return false
+  }
+  let types = self.types_open.get()
+  let sel = if types { self.type_sel } else { self.action_sel }
+  let options = if types { self.filtered_types() } else { [] }
+  let actions = if types { [] } else { self.acts() }
+  let n = if types { options.length() } else { actions.length() }
+  if n == 0 { return true }
+  let i = sel.get()
+  if code != ui::key_code_enter {
+    let step = if code == ui::key_code_down { 1 } else { n - 1 }
+    sel.set((i + step) % n)
+  } else if i >= 0 && i < n {
+    if !types {
+      self.run_act(actions[i].id)
+    } else if self.page.get() == Page::Links {
+      self.set_link_type(options[i])
+    } else {
+      self.set_clip_type(options[i])
+    }
+  }
+  true
+}

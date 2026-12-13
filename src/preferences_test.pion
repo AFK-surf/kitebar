@@ -1,0 +1,153 @@
+import "ui"
+import "utf16"
+import "view"
+
+test "preferences sidebar focuses the requested control without changing it" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  debug_assert(t.find("Kitebar 设置").is_some(), "dedicated settings window")
+  debug_assert(t.get(view::Role::Button, label="关闭设置").rect == (706.0, 0.0, 44.0, 32.0), "top right close")
+  t.click(view::Role::Button, label="剪贴板历史")
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "记录剪贴板历史" && !k.watching.get(), "jump never grants consent")
+  debug_assert(t.query(view::Role::Button, label="剪贴板历史", selected=true).is_some(), "active group")
+  t.click(view::Role::Button, label="快捷链接")
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "编辑 Google 搜索", "first quick link")
+  t.click(view::Role::Button, label="自动更新")
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "检查更新", "update section primary button")
+  debug_assert(t.query(view::Role::Button, label="自动更新", selected=true).is_some(), "active update group")
+  t.click(view::Role::Button, label="快捷键")
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "更改打开 Kitebar 的快捷键" && !t.key_catching(), "no capture on jump")
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  t.key(ui::key_of_char('v'), mods=ui::mod_ctrl | ui::mod_alt)
+  t.frame(ms=16.0)
+  debug_assert(k.key_error.get() != "" && t.find(k.key_error.get()).is_some(), "conflict in settings")
+  t.click(view::Role::Button, label="关闭设置")
+  t.frame(ms=16.0)
+  debug_assert(k.page.get() == Page::Search && k.field.focused(), "back to search")
+  w.close()
+  t.dispose()
+}
+
+test "preferences link details follow selection and filtering" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let site = Link::{ id: "", name: "示例文档", trigger: "", url: "https://example.com/docs" }
+  k.save(settings_with_link(k.settings.get(), site))
+  let t = panel_tester(k, dark=true)
+  k.command("cmd:links")
+  t.frame(ms=16.0)
+  let links = k.settings.get().links
+  let first = t.get(view::Role::Button, label=links[0].name).rect
+  debug_assert(first == (8.0, 97.0, 268.0, 38.0), "left column at \{first.0},\{first.1} \{first.2}x\{first.3}")
+  debug_assert(t.find(links[0].url).is_some(), "preview includes the URL template")
+  t.key(ui::key_code_down)
+  t.frame(ms=16.0)
+  debug_assert(t.find(links[1].url).is_some() && t.find(links[0].url).is_none(), "preview updates")
+  debug_assert(t.find(links[1].trigger).is_some(), "keyword")
+  k.set_link_type("site")
+  t.frame(ms=16.0)
+  debug_assert(t.find(site.url).is_some() && t.find("默认浏览器").is_some(), "website in browser")
+  debug_assert(t.find(links[1].trigger).is_none(), "missing keyword cleared")
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}
+
+test "preferences no links jumps to add and form errors keep focus" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  k.settings.set(Settings::{ ..k.settings.get(), links: [] })
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="快捷链接")
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "新建快捷链接", "add when empty")
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  t.key(ui::key_code_enter)
+  t.frame(ms=16.0)
+  debug_assert(k.name_f.focused() && t.find("请填写名称").is_some(), "validation on Enter")
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}
+
+test "preferences long URL scrolls without moving metadata or the list" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let long = Link::{
+    id: "l1",
+    name: utf16::str_repeat("很长的名称", 16),
+    trigger: utf16::str_repeat("keyword", 12),
+    url: "https://example.com/" + utf16::str_repeat("abcdef", 250),
+  }
+  k.settings.set(settings_with_link(k.settings.get(), long))
+  k.open_page(Page::Links)
+  let t = panel_tester(k)
+  let first = t.get(view::Role::Button, label=long.name).rect
+  let start = t.find("example.com/")
+  let info = t.find("信息")
+  t.wheel(460.0, 155.0, 100.0)
+  t.frame(ms=16.0)
+  debug_assert(start.is_some() && start != t.find("example.com/"), "long URL wraps and scrolls")
+  debug_assert(info.is_some() && info == t.find("信息"), "pinned details")
+  debug_assert(first == t.get(view::Role::Button, label=long.name).rect, "independent list")
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}
+
+test "preferences sidebar follows Tab and Shift+Tab across settings groups" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  for step in [
+    (false, "快捷键", "更改打开 Kitebar 的快捷键"),
+    (false, "快捷键", "更改剪贴板历史的快捷键"),
+    (false, "剪贴板历史", "记录剪贴板历史"),
+    (false, "快捷链接", "编辑 Google 搜索"),
+    (true, "剪贴板历史", "记录剪贴板历史"),
+    (true, "快捷键", "更改剪贴板历史的快捷键"),
+  ] {
+    t.tab(back=step.0)
+    t.frame(ms=16.0)
+    debug_assert(focused_label(t) == step.2, "focus on " + step.2)
+    debug_assert(t.get(view::Role::Button, selected=true).label == step.1, "highlight " + step.1)
+  }
+  debug_assert(!k.watching.get() && !t.key_catching(), "Tab moves focus without activating controls")
+  w.close()
+  t.dispose()
+}
+
+test "preferences form fields take focus in both directions with a single footer save" {
+  let (k, w) = demo_kite(Calls::new([]), mac=false)
+  let t = panel_tester(k)
+  k.edit_link(k.settings.get().links[0])
+  t.frame(ms=16.0)
+  debug_assert(k.name_f.focused(), "editing starts in the name")
+  t.tab()
+  t.frame(ms=16.0)
+  debug_assert(k.trigger_f.focused(), "keyword follows name")
+  t.tab()
+  t.frame(ms=16.0)
+  debug_assert(k.url_f.focused(), "URL follows keyword")
+  t.tab(back=true)
+  t.frame(ms=16.0)
+  debug_assert(k.trigger_f.focused(), "back to keyword")
+  t.tab(back=true)
+  t.frame(ms=16.0)
+  debug_assert(k.name_f.focused(), "back to name")
+  let saves = t.all(view::Role::Button, has="保存")
+  debug_assert(saves.length() == 1, "expected one save, found \{saves.length()}")
+  let rect = saves[0].rect
+  debug_assert(rect.1 >= 434.0 && rect.1 + rect.3 <= panel_h, "save in footer")
+  t.assert_ui_craft()
+  w.close()
+  t.dispose()
+}

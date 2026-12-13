@@ -1,0 +1,431 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semver version (e.g. 0.1.2)
+        required: true
+        type: string
+      build:
+        description: Optional monotonic build number (> 1; leave blank for major*1000000+minor*1000+patch)
+        required: false
+        default: ''
+        type: string
+      publish:
+        description: Sign, notarize, generate signed manifests, and publish GitHub Release
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kitebar-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PION_REV: 413204a153e1511a0d34b83ef392b3a3889d9fbf
+  INVAR_REV: 8532490430be3d121f3659992db444bcfa42e908
+  KITEBAR_UPDATE_PUBKEY: 7JLH7XylaRhtzNjIrAC581EcwlpOa21uC097AHlVeb0=
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      build: ${{ steps.resolve.outputs.build }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      mac_archive: ${{ steps.resolve.outputs.mac_archive }}
+      win_archive: ${{ steps.resolve.outputs.win_archive }}
+    steps:
+      - name: Resolve release version, monotonic build number, and archive names
+        id: resolve
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_BUILD: ${{ inputs.build }}
+          IN_PUBLISH: ${{ inputs.publish }}
+        run: |
+          import json, os, re, subprocess
+
+          event = os.environ["EVENT_NAME"]
+          if event == "push":
+              tag = os.environ["REF_NAME"]
+              if not tag.startswith("v"):
+                  raise SystemExit(f"Release tag must start with v: {tag}")
+              version = tag[1:]
+              raw_build = ""
+              publish = "true"
+          else:
+              version = os.environ["IN_VERSION"].strip()
+              raw_build = os.environ.get("IN_BUILD", "").strip()
+              publish = "true" if os.environ.get("IN_PUBLISH", "").lower() == "true" else "false"
+
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+          if not m:
+              raise SystemExit(f"Version must be MAJOR.MINOR.PATCH: {version!r}")
+          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+          if not (0 <= minor < 1000 and 0 <= patch < 1000):
+              raise SystemExit(f"minor and patch must be in 0..999: {version!r}")
+
+          computed_build = major * 1_000_000 + minor * 1_000 + patch
+          if raw_build:
+              build = int(raw_build)
+              if build < 1000:
+                  raise SystemExit(f"Explicit build must be >= 1000 (matching auto-update threshold): {build}")
+          else:
+              build = computed_build
+              if build < 1000:
+                  raise SystemExit(f"Computed build must be >= 1000: {build}")
+
+          # Enforce strict monotonicity against the latest published GitHub Release (if any).
+          # Authenticate with GH_TOKEN so private repos are readable; only HTTP 404 (no prior release) skips.
+          repo = os.environ["GITHUB_REPOSITORY"]
+          latest_proc = subprocess.run(
+              ["gh", "api", f"repos/{repo}/releases/latest"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          if latest_proc.returncode == 0:
+              rel = json.loads(latest_proc.stdout)
+              checked = []
+              for target_name in ("latest-macos-arm64.json", "latest-windows-x64.json"):
+                  for asset in rel.get("assets", []):
+                      if asset.get("name") == target_name:
+                          asset_api = asset.get("url", "")
+                          if asset_api:
+                              dl = subprocess.run(
+                                  ["gh", "api", "-H", "Accept: application/octet-stream", asset_api],
+                                  check=True,
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,
+                                  text=True,
+                              )
+                              prev = json.loads(dl.stdout)
+                              prev_build = int(prev.get("versionCode", 0))
+                              if build <= prev_build:
+                                  raise SystemExit(
+                                      f"New build {build} must be strictly greater than latest {target_name} build {prev_build}"
+                                  )
+                              checked.append(f"{target_name}={prev_build}")
+                          break
+              print(f"Verified monotonic build {build} > previous ({', '.join(checked) or 'no manifests'})")
+          elif "404" in latest_proc.stderr or "Not Found" in latest_proc.stderr:
+              print("No prior published release found (HTTP 404); skipping previous build comparison")
+          else:
+              raise SystemExit(f"Failed to query latest release: {latest_proc.stderr.strip()}")
+
+          mac_archive = f"Kitebar-{version}-{build}-arm64-mac.zip"
+          win_archive = f"Kitebar-{version}-{build}-x64-win.zip"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"build={build}\n")
+              fh.write(f"publish={publish}\n")
+              fh.write(f"mac_archive={mac_archive}\n")
+              fh.write(f"win_archive={win_archive}\n")
+
+  build-mac:
+    needs: meta
+    runs-on: macos-15
+    environment: ios-testflight
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: kitebar
+
+      - name: Fetch pinned public Invar source
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init -q invar
+          git -C invar fetch -q --no-tags --depth=1 https://github.com/AFK-surf/invar.git "$INVAR_REV"
+          fetched=$(git -C invar rev-parse --verify FETCH_HEAD)
+          if [[ "$fetched" != "$INVAR_REV" ]]; then
+            echo "::error::Unexpected Invar revision $fetched"
+            exit 1
+          fi
+          git -C invar checkout -q --detach FETCH_HEAD
+
+      - name: Restore Pion cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: kitebar-macos-15-${{ env.PION_REV }}-${{ env.INVAR_REV }}-${{ hashFiles('kitebar/pion.lock', 'kitebar/shots/pion.lock') }}-${{ github.sha }}
+          restore-keys: |
+            kitebar-macos-15-${{ env.PION_REV }}-
+
+      - name: Test and build Kitebar.app and invar-updater
+        working-directory: kitebar
+        shell: bash
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+          KITEBAR_VERSION: ${{ needs.meta.outputs.version }}
+          KITEBAR_BUILD: ${{ needs.meta.outputs.build }}
+          KITEBAR_ARCHIVE_NAME: ${{ needs.meta.outputs.mac_archive }}
+        run: python3 scripts/build.py --test --version "$KITEBAR_VERSION" --build "$KITEBAR_BUILD"
+
+      - name: Developer ID sign and notarize macOS bundle
+        working-directory: kitebar
+        shell: bash
+        env:
+          PUBLISH: ${{ needs.meta.outputs.publish }}
+          MAC_ARCHIVE: ${{ needs.meta.outputs.mac_archive }}
+          MAC_DEVELOPER_P12_B64: ${{ secrets.MAC_DEVELOPER_P12_B64 }}
+          MAC_DEVELOPER_P12_PASSWORD: ${{ secrets.MAC_DEVELOPER_P12_PASSWORD }}
+          MAC_SIGNING_SHA1: ${{ vars.MAC_SIGNING_SHA1 || secrets.MAC_SIGNING_SHA1 }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID || secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          has_sign=true
+          for v in MAC_DEVELOPER_P12_B64 MAC_DEVELOPER_P12_PASSWORD MAC_SIGNING_SHA1 ASC_PRIVATE_KEY_B64 ASC_KEY_ID ASC_ISSUER_ID APPLE_TEAM_ID; do
+            if [ -z "${!v:-}" ]; then
+              has_sign=false
+              echo "Missing signing/notarization credential: $v"
+            fi
+          done
+          if [ "$has_sign" != "true" ]; then
+            if [ "$PUBLISH" = "true" ]; then
+              echo "::error::publish=true requires all Developer ID signing and notarization credentials (fail-closed)"
+              exit 1
+            fi
+            echo "Dry-run (publish=false): skipping Developer ID signing & notarization; keeping ad-hoc signed bundle"
+            exit 0
+          fi
+
+          keychain="$RUNNER_TEMP/kitebar-signing.keychain-db"
+          kc_pass=$(openssl rand -hex 24)
+          p12="$RUNNER_TEMP/devid.p12"
+          asc_p8="$RUNNER_TEMP/asc.p8"
+          printf '%s' "$MAC_DEVELOPER_P12_B64" | base64 --decode > "$p12"
+          printf '%s' "$ASC_PRIVATE_KEY_B64" | base64 --decode > "$asc_p8"
+
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$p12" -P "$MAC_DEVELOPER_P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
+
+          app="out/Kitebar.app"
+          helper="$app/Contents/Helpers/invar-updater"
+          # Inside-out Developer ID signing with hardened runtime + secure timestamp
+          codesign --force --options runtime --timestamp --sign "$MAC_SIGNING_SHA1" "$helper"
+          codesign --force --options runtime --timestamp --sign "$MAC_SIGNING_SHA1" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          submit_zip="$RUNNER_TEMP/kitebar-notary.zip"
+          ditto -c -k --keepParent "$app" "$submit_zip"
+          if [ "$PUBLISH" = "true" ]; then
+            xcrun notarytool submit "$submit_zip" \
+              --key "$asc_p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
+              --wait --timeout 10m
+            xcrun stapler staple "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+            rm -f "out/$MAC_ARCHIVE"
+            ditto -c -k --keepParent "$app" "out/$MAC_ARCHIVE"
+          else
+            rm -f "out/$MAC_ARCHIVE"
+            ditto -c -k --keepParent "$app" "out/$MAC_ARCHIVE"
+          fi
+
+      - name: Clean up temporary signing material
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/kitebar-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/devid.p12" "$RUNNER_TEMP/asc.p8" "$RUNNER_TEMP/kitebar-notary.zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-mac
+          path: |
+            kitebar/out/${{ needs.meta.outputs.mac_archive }}
+            kitebar/out/Kitebar.app/Contents/Helpers/invar-updater
+          if-no-files-found: error
+          compression-level: 0
+
+  build-win:
+    needs: meta
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: kitebar
+
+      - name: Fetch pinned public Invar source
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init -q invar
+          git -C invar fetch -q --no-tags --depth=1 https://github.com/AFK-surf/invar.git "$INVAR_REV"
+          fetched=$(git -C invar rev-parse --verify FETCH_HEAD)
+          if [[ "$fetched" != "$INVAR_REV" ]]; then
+            echo "::error::Unexpected Invar revision $fetched"
+            exit 1
+          fi
+          git -C invar checkout -q --detach FETCH_HEAD
+
+      - name: Restore Pion cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: kitebar-windows-2025-${{ env.PION_REV }}-${{ env.INVAR_REV }}-${{ hashFiles('kitebar/pion.lock', 'kitebar/shots/pion.lock') }}-${{ github.sha }}
+          restore-keys: |
+            kitebar-windows-2025-${{ env.PION_REV }}-
+
+      - name: Test and build Windows release archive
+        working-directory: kitebar
+        shell: pwsh
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+          KITEBAR_VERSION: ${{ needs.meta.outputs.version }}
+          KITEBAR_BUILD: ${{ needs.meta.outputs.build }}
+          KITEBAR_ARCHIVE_NAME: ${{ needs.meta.outputs.win_archive }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/build.py --test --version "$env:KITEBAR_VERSION" --build "$env:KITEBAR_BUILD" --release-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-win
+          path: kitebar/out/${{ needs.meta.outputs.win_archive }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [meta, build-mac, build-win]
+    runs-on: macos-15
+    environment: ios-testflight
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-mac
+          path: dist/mac
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-win
+          path: dist/win
+
+      - name: Generate and cross-verify signed release manifests
+        shell: bash
+        env:
+          PUBLISH: ${{ needs.meta.outputs.publish }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          BUILD: ${{ needs.meta.outputs.build }}
+          MAC_ARCHIVE: ${{ needs.meta.outputs.mac_archive }}
+          WIN_ARCHIVE: ${{ needs.meta.outputs.win_archive }}
+          KITEBAR_SIGN_KEY: ${{ secrets.KITEBAR_SIGN_KEY }}
+        run: |
+          set -euo pipefail
+          helper=$(find dist/mac -name invar-updater -type f | head -n 1)
+          chmod +x "$helper"
+          mac_zip=$(find dist/mac -name "$MAC_ARCHIVE" -type f | head -n 1)
+          win_zip=$(find dist/win -name "$WIN_ARCHIVE" -type f | head -n 1)
+          test -f "$mac_zip"
+          test -f "$win_zip"
+
+          if [ -z "${KITEBAR_SIGN_KEY:-}" ]; then
+            if [ "$PUBLISH" = "true" ]; then
+              echo "::error::publish=true requires KITEBAR_SIGN_KEY secret (fail-closed)"
+              exit 1
+            fi
+            echo "Dry-run (publish=false): KITEBAR_SIGN_KEY not set; skipping manifest signing"
+            unset KITEBAR_SIGN_KEY
+            "$helper" --version
+            exit 0
+          fi
+
+          mkdir -p dist/release
+          cp "$mac_zip" "dist/release/$MAC_ARCHIVE"
+          cp "$win_zip" "dist/release/$WIN_ARCHIVE"
+
+          python3 scripts/sign_release.py \
+            --kind macos-arm64 --version "$VERSION" --build "$BUILD" \
+            --artifact "dist/release/$MAC_ARCHIVE" \
+            --out dist/release/latest-macos-arm64.json
+
+          python3 scripts/sign_release.py \
+            --kind windows-x64 --version "$VERSION" --build "$BUILD" \
+            --artifact "dist/release/$WIN_ARCHIVE" \
+            --out dist/release/latest-windows-x64.json
+
+          # Drop signing key from environment before invoking external verifiers.
+          unset KITEBAR_SIGN_KEY
+          "$helper" --version
+
+          # Cross-verify with both Python verifier and native invar-updater binary (expiry enforced).
+          python3 scripts/sign_release.py --verify \
+            --manifest dist/release/latest-macos-arm64.json \
+            --pubkey "$KITEBAR_UPDATE_PUBKEY" --kind macos-arm64
+          python3 scripts/sign_release.py --verify \
+            --manifest dist/release/latest-windows-x64.json \
+            --pubkey "$KITEBAR_UPDATE_PUBKEY" --kind windows-x64
+
+          "$helper" verify-manifest \
+            --manifest dist/release/latest-macos-arm64.json \
+            --kind macos-arm64 --keys "$KITEBAR_UPDATE_PUBKEY" \
+            --current-build 0 --current-version 0.0.0
+          "$helper" verify-manifest \
+            --manifest dist/release/latest-windows-x64.json \
+            --kind windows-x64 --keys "$KITEBAR_UPDATE_PUBKEY" \
+            --current-build 0 --current-version 0.0.0
+
+      - name: Publish GitHub Release
+        if: needs.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          MAC_ARCHIVE: ${{ needs.meta.outputs.mac_archive }}
+          WIN_ARCHIVE: ${{ needs.meta.outputs.win_archive }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber \
+              "dist/release/$MAC_ARCHIVE" \
+              "dist/release/$WIN_ARCHIVE" \
+              dist/release/latest-macos-arm64.json \
+              dist/release/latest-windows-x64.json
+          else
+            gh release create "$tag" \
+              --target "${{ github.sha }}" \
+              --title "Kitebar $tag" \
+              --generate-notes \
+              "dist/release/$MAC_ARCHIVE" \
+              "dist/release/$WIN_ARCHIVE" \
+              dist/release/latest-macos-arm64.json \
+              dist/release/latest-windows-x64.json
+          fi

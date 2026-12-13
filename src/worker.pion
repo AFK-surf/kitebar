@@ -1,0 +1,137 @@
+// What runs off the render thread (`ui::Worker`): the system's apps listed, their icons read, an app launched, the
+// settings read and written, and release update feeds/timers run off-thread. Cmd and Ev hold only immutable values
+// (strings, booleans, ints), so they pass cleanly between threads.
+
+import "codec"
+import "desktop"
+import "ui"
+
+pub enum Cmd {
+  LoadSettings
+  SaveSettings(String)
+  LoadApps
+  Icon(String)
+  Launch(String)
+  /// Paste retries and smoke steps wake the host even when all windows are hidden.
+  Wait(Int, String)
+  /// Download a release feed JSON on the dedicated update worker (`url`, `manual`).
+  FetchUpdateFeed(String, Bool)
+  /// Short poll timer for active download/install progress (dedicated worker, wakes even when hidden).
+  WaitUpdate(Int, String)
+  /// Long periodic schedule timer for 15s boot / 24h auto-update checks (dedicated worker).
+  WaitUpdateSchedule(Int, String)
+}
+
+pub enum Ev {
+  /// The kept settings' text ("" none yet).
+  Settings(String)
+  /// The apps, one `title \t path` a line.
+  Apps(String)
+  /// An app's icon, its PNG in base64 (bytes are not handed between threads).
+  Icon(String, String)
+  Launched(String, Bool)
+  Saved(Bool)
+  Waited(String)
+  /// Result of fetching a release feed: `(ok, body_or_error, manual)`.
+  UpdateFeed(Bool, String, Bool)
+  /// Background update timer tick (`tag`).
+  UpdateTick(String)
+}
+
+/// Apps as one text (immutable across threads): `title \t path` a line, neither holding a tab or a line break.
+pub fn apps_text(apps : Array[(String, String)]) -> String {
+  let sb = StringBuilder::new()
+  for a in apps {
+    let (title, path) = a
+    if title.contains("\t") || title.contains("\n") || path.contains("\t") || path.contains("\n") {
+      continue
+    }
+    sb.write_string(title)
+    sb.write_string("\t")
+    sb.write_string(path)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+pub fn apps_of_text(text : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for line in text.split("\n") {
+    let parts = line.split("\t")
+    if parts.length() == 2 && parts[0] != "" && parts[1] != "" {
+      out.push((parts[0], parts[1]))
+    }
+  }
+  out
+}
+
+fn start_worker(world : World, s : Scope) -> ui::Worker[Cmd, Ev] {
+  let (worker, ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  spawn(s, fn() -> Unit {
+    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) { handle_native(world, cmd, emit) })
+  })
+  worker
+}
+
+// Keep worker wakes independent of window visibility. App/icon IO, paste timers,
+// update HTTP fetches, update progress polls, and 15s/24h update schedules each
+// own a dedicated worker so none can stall another.
+fn bind_workers(
+  sys : Sys,
+  worker : ui::Worker[Cmd, Ev],
+  timer : ui::Worker[Cmd, Ev],
+  updater_worker : ui::Worker[Cmd, Ev],
+  update_timer : ui::Worker[Cmd, Ev],
+  update_sched : ui::Worker[Cmd, Ev],
+) -> Kite {
+  let k = Kite::new(sys, fn(cmd : Cmd) {
+    match cmd {
+      Cmd::Wait(_, _) => timer.send(cmd) |> ignore
+      Cmd::FetchUpdateFeed(_, _) => updater_worker.send(cmd) |> ignore
+      Cmd::WaitUpdate(_, _) => update_timer.send(cmd) |> ignore
+      Cmd::WaitUpdateSchedule(_, _) => update_sched.send(cmd) |> ignore
+      _ => worker.send(cmd) |> ignore
+    }
+  })
+  let receive = fn(ev : Ev) { k.event(ev) }
+  timer.bind(receive)
+  worker.bind(receive)
+  updater_worker.bind(receive)
+  update_timer.bind(receive)
+  update_sched.bind(receive)
+  k
+}
+
+pub fn handle_native(world : World, cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+  match cmd {
+    Cmd::LoadSettings => emit(Ev::Settings(desktop::load_settings()))
+    Cmd::SaveSettings(text) => emit(Ev::Saved(desktop::save_settings(text)))
+    Cmd::LoadApps => {
+      let apps : Array[(String, String)] = []
+      for a in desktop::applications() {
+        apps.push((a.title, a.path))
+      }
+      emit(Ev::Apps(apps_text(apps)))
+    }
+    Cmd::Icon(path) => {
+      let png = desktop::icon(path)
+      if png.length() > 0 {
+        emit(Ev::Icon(path, codec::base64(png)))
+      }
+    }
+    Cmd::Launch(path) => emit(Ev::Launched(path, desktop::launch(path)))
+    Cmd::Wait(ms, tag) => {
+      sleep_ms(world, ms)
+      emit(Ev::Waited(tag))
+    }
+    Cmd::FetchUpdateFeed(url, manual) =>
+      match fetch_feed_text(url) {
+        Ok(text) => emit(Ev::UpdateFeed(true, text, manual))
+        Err(err) => emit(Ev::UpdateFeed(false, err, manual))
+      }
+    Cmd::WaitUpdate(ms, tag) | Cmd::WaitUpdateSchedule(ms, tag) => {
+      sleep_ms(world, ms)
+      emit(Ev::UpdateTick(tag))
+    }
+  }
+}

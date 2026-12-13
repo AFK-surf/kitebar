@@ -1,0 +1,564 @@
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <compressapi.h>
+#include <assert.h>
+
+static int fail_compress;
+static double decompress_ms;
+static BOOL timed_decompress(DECOMPRESSOR_HANDLE d, void *src, SIZE_T n, void *out, SIZE_T cap, SIZE_T *used) {
+  LARGE_INTEGER start, end, freq;
+  assert(QueryPerformanceFrequency(&freq) && QueryPerformanceCounter(&start));
+  BOOL ok = Decompress(d, src, n, out, cap, used);
+  assert(QueryPerformanceCounter(&end));
+  decompress_ms = 1000.0 * (end.QuadPart - start.QuadPart) / freq.QuadPart;
+  return ok;
+}
+#define Compress(...) (!fail_compress && Compress(__VA_ARGS__))
+#define Decompress timed_decompress
+static BOOL fake_open(HWND w);
+static void fake_wait(DWORD ms);
+static DWORD fake_sequence;
+static HWND fake_owner;
+static HGLOBAL board[32];
+static BOOL empty_board(void);
+static BOOL fake_close(void) { return TRUE; }
+#define CloseClipboard fake_close
+#define EmptyClipboard empty_board
+#define GetClipboardData(i) board[i]
+#define IsClipboardFormatAvailable(i) (board[i] != NULL)
+#define SetClipboardData(i, h) (board[i] = (h))
+#define OpenClipboard fake_open
+#define Sleep fake_wait
+#define GetClipboardSequenceNumber() fake_sequence
+#define GetClipboardOwner() fake_owner
+#include "../native/win.c"
+#undef Compress
+#undef Decompress
+#undef CloseClipboard
+#undef EmptyClipboard
+#undef GetClipboardData
+#undef IsClipboardFormatAvailable
+#undef SetClipboardData
+#undef OpenClipboard
+#undef Sleep
+#undef GetClipboardSequenceNumber
+#undef GetClipboardOwner
+#include "history.h"
+
+static int opens, available, waited, change;
+static BOOL empty_board(void) {
+  for (size_t i = 0; i < sizeof(board) / sizeof(board[0]); ++i)
+    if (board[i]) board[i] = GlobalFree(board[i]);
+  return TRUE;
+}
+static BOOL fake_open(HWND w) {
+  if (w) {
+    assert(w == listener);
+    fake_owner = w;
+    ++fake_sequence;
+    return TRUE;
+  }
+  return ++opens == available;
+}
+static void fake_wait(DWORD ms) {
+  assert(ms && ms <= 32);
+  waited += ms;
+  if (change == 1) reset_monitor(0, 0);
+  if (change == 2) kb_clear();
+  if (change == 3) ++fake_sequence;
+}
+static void test_read_lock(void) {
+  subscribed = 1;
+  fake_sequence = 42;
+  fake_owner = listener = (HWND)(uintptr_t)1;
+  assert(owns_write(42) && !owns_write(41) && !owns_write(0));
+  fake_owner = NULL;
+  assert(!owns_write(42));
+  listener = NULL;
+  reset_monitor(1, 41);
+  available = 3;
+  assert(open_for_read(ticket(), 42) && opens == 3 && waited == 6);
+  opens = waited = available = 0;
+  assert(!open_for_read(ticket(), 42) && opens == 6 && waited == 62 && seen == 41);
+  for (change = 1; change <= 3; ++change) {
+    opens = waited = 0;
+    available = 2;
+    reset_monitor(1, 41);
+    assert(!open_for_read(ticket(), 42) && opens == 1 && waited == 2);
+    if (change == 2) assert(!open_for_read(ticket(), 42) && opens == 1);
+    if (change == 3) assert(open_for_read(ticket(), 43));
+  }
+  subscribed = 0;
+  reset_monitor(0, 0);
+  puts("worker lock retry, bounded wait, pause, clear and newer copy passed");
+}
+
+// Simulated WinEvent order and GUI thread snapshots only, with no hooks,
+// real windows, clipboard access or input injection.
+static void test_focus_transitions(void) {
+  Target t = {(HWND)(uintptr_t)1, (HWND)(uintptr_t)2, 3, 4};
+  HWND other = (HWND)(uintptr_t)5;
+  original = t;
+  attempt = begin_paste(7, 100);
+  note_front(t.window, 0);
+  enum FocusState parent = control_focus(t, t.window, t.window);
+  assert(parent == KB_ARRIVING);
+  note_focus(t.window, OBJID_CLIENT, CHILDID_SELF, parent);
+  assert(attempt.reached && !field_confirmed);
+  assert(paste_step(&attempt, 101, 7, 1, 1, 1, parent) == 3);
+  enum FocusState ready = control_focus(t, t.window, t.field);
+  note_focus(t.field, OBJID_CLIENT, CHILDID_SELF, ready);
+  assert(field_confirmed && ready == KB_READY);
+  note_focus(t.window, OBJID_CLIENT, 1, ready);
+  note_focus(other, OBJID_CARET, CHILDID_SELF, ready);
+  assert(paste_step(&attempt, 120, 7, 1, 1, 1, ready) == 2);
+  cancel_paste();
+
+  for (int conflict = 0; conflict < 6; ++conflict) {
+    original = t;
+    attempt = begin_paste(7, 100);
+    note_front(t.window, 0);
+    note_focus(t.window, OBJID_WINDOW, CHILDID_SELF, parent);
+    assert(attempt.written);
+    switch (conflict) {
+      case 0: // Real focus changed, even though the event is a subobject.
+        note_focus(t.window, OBJID_CLIENT, 2, control_focus(t, t.window, other));
+        break;
+      case 1: // An edit gained focus and lost it again before dispatch.
+        note_focus(other, OBJID_CLIENT, CHILDID_SELF, ready);
+        break;
+      case 2: // Parent focus ceases to be transitional after confirmation.
+        note_focus(t.field, OBJID_CLIENT, CHILDID_SELF, ready);
+        assert(control_focus(t, t.window, t.window) == KB_OTHER);
+        note_focus(t.window, OBJID_CLIENT, CHILDID_SELF, ready);
+        break;
+      case 3: note_front(other, 0); break;
+      case 4: note_front(other, 1); break;
+      case 5: assert(paste_step(&attempt, 275, 7, 1, 1, 1, parent) == 1); break;
+    }
+    assert(!attempt.written);
+    assert(paste_step(&attempt, 276, 7, 1, 1, 1, ready) == 1);
+    cancel_paste();
+  }
+  puts("parent-to-edit handoff, accessibility events, changed control, lost foreground and timeout passed");
+}
+
+static void test_labels(void) {
+  Clip *c = new_clip(NULL);
+  set_source(c, L"C:\\Fixture.EXE", L"Fixture Editor");
+  assert(!strcmp(c->source, "Fixture Editor"));
+  set_source(c, L"C:\\Fixture.EXE", NULL);
+  assert(!strcmp(c->source, "Fixture"));
+  drop(c);
+  Rows *r = new_rows();
+  add_app(r, L"Kitebar", L"own.lnk");
+  add_app(r, L"Uninstall Fixture", L"remove.lnk");
+  add_app(r, L"Fixture Uninstall", L"remove2.lnk");
+  add_app(r, L"\x5378\x8f7d Fixture", L"remove3.lnk");
+  assert(!kb_count(r));
+  add_app(r, L"Editor", L"a.lnk");
+  add_app(r, L"Editor", L"b.lnk");
+  add_app(r, L"Editor", L"a.lnk");
+  add_app(r, L"Uninstaller Pro", L"c.lnk");
+  assert(kb_count(r) == 3);
+  kb_release(r);
+}
+
+static Blob *fixture_png(Blob *dib, UINT side) {
+  IWICImagingFactory *wic = factory();
+  assert(wic);
+  IWICBitmapFrameDecode *frame = decode(wic, dib, 1);
+  assert(frame);
+  Blob *png = encode(wic, (IWICBitmapSource *)frame, side);
+  IWICBitmapFrameDecode_Release(frame);
+  IWICImagingFactory_Release(wic);
+  assert(png && complete_png(png));
+  return png;
+}
+
+// Capture and restore through the actual format loop, with memory handles
+// standing in for every clipboard read and write. Never create a window.
+static void restore_fixture(UINT format, const void *bytes, size_t size) {
+  empty_board();
+  board[format] = transferable(bytes, size);
+  assert(board[format]);
+  listener = (HWND)(uintptr_t)1;
+  fake_owner = NULL;
+  change = opens = 0;
+  available = 1;
+  reset_monitor(1, fake_sequence++);
+  observe();
+  size_t total = 0;
+  for (int i = 0; i < length; ++i) total += history[i]->cost;
+  assert(length && used == total && used <= KB_MAX_HISTORY);
+  assert(history[0]->thumb && kb_put(history[0]->id, 0, 0) == 1);
+  assert(board[own] && board[CF_DIB] && GlobalSize(board[format]) >= size);
+  void *restored = GlobalLock(board[format]);
+  assert(restored && !memcmp(restored, bytes, size));
+  GlobalUnlock(board[format]);
+  listener = fake_owner = NULL;
+  reset_monitor(0, 0);
+}
+
+static void check_cost(Clip *c, int w, int h) {
+  Blob *packed = c->parts[KB_FMT_BITMAP];
+  assert(c->dib_bytes > kb_size(packed) && packed && c->cost <= KB_MAX_BITMAP_ENTRY);
+  size_t before = c->cost - packed->size + c->dib_bytes;
+  printf("%dx%d png=%d cost_before=%zu cost_after=%zu saved=%.1f%% decompress_ms=%.3f\n",
+         w, h, !!c->parts[KB_FMT_PNG], before, c->cost, 100.0 * (before - c->cost) / before, decompress_ms);
+}
+
+static void test_bitmap_limits(BITMAPINFOHEADER *raw, size_t size, Blob *png) {
+  fail_compress = 1;
+  Clip *c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_TEXT, L"keep", sizeof(L"keep")));
+  assert(copy_part(c, KB_FMT_PNG, png->bytes, png->size));
+  assert(copy_part(c, KB_FMT_BITMAP, raw, size));
+  prepare_image(c);
+  assert(c->thumb && c->parts[KB_FMT_TEXT] && c->parts[KB_FMT_PNG] && !c->parts[KB_FMT_BITMAP] && !c->dib_bytes);
+  drop(c);
+
+  // A valid uncompressed 3840 x 1200 image fits with almost 7 MiB of HTML.
+  raw->biHeight = -1200;
+  size = sizeof(*raw) + raw->biWidth * 1200 * 4;
+  c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_BITMAP, raw, size));
+  prepare_image(c);
+  assert(c->thumb && !c->dib_bytes && c->parts[KB_FMT_BITMAP]);
+  size_t preview = sizeof(Blob) + c->thumb->size;
+  drop(c);
+  for (int over = 0; over <= 1; ++over) {
+    Clip *mixed = new_clip(NULL);
+    assert(copy_part(mixed, KB_FMT_TEXT, L"keep", sizeof(L"keep")));
+    size_t fill = KB_MAX_BITMAP_ENTRY - mixed->cost - size - 2 * sizeof(Blob) - preview + over;
+    Blob *html = reserve_part(mixed, KB_FMT_HTML, fill);
+    assert(html);
+    memset(html->bytes, 'A', fill);
+    assert(copy_part(mixed, KB_FMT_BITMAP, raw, size));
+    assert(!part_room(mixed, KB_FMT_URL));
+    prepare_image(mixed);
+    insert(mixed);
+    assert(length == 1 && history[0] == mixed && !strcmp(mixed->text, "keep"));
+    assert(mixed->parts[KB_FMT_TEXT] && mixed->parts[KB_FMT_HTML] == html);
+    if (over) assert(!mixed->thumb && !mixed->parts[KB_FMT_BITMAP] && used <= KB_MAX_ENTRY);
+    else assert(mixed->thumb && mixed->parts[KB_FMT_BITMAP] && used == KB_MAX_BITMAP_ENTRY);
+    kb_clear();
+  }
+  fail_compress = 0;
+
+  // High entropy pixels exercise real XPRESS with no useful size reduction.
+  DWORD *pixels = (DWORD *)(raw + 1);
+  uint32_t x = 1234567;
+  for (int i = 0; i < raw->biWidth * 1200; ++i) {
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    pixels[i] = x;
+  }
+  restore_fixture(CF_DIB, raw, size);
+  assert(!history[0]->dib_bytes && history[0]->cost <= KB_MAX_BITMAP_ENTRY);
+  empty_board();
+  kb_clear();
+}
+
+static void test_compact_bitmap(BITMAPINFOHEADER *raw, size_t size) {
+  Clip *c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_BITMAP, raw, size));
+  Blob *png = fixture_png(c->parts[KB_FMT_BITMAP], raw->biWidth);
+  drop(c);
+  c = new_clip(NULL);
+  size_t room = part_room(c, KB_FMT_PNG) - sizeof(Blob);
+  assert(!copy_part(c, KB_FMT_PNG, png->bytes, room + 1));
+  Blob *part = reserve_part(c, KB_FMT_PNG, room);
+  assert(part && c->cost == KB_MAX_ENTRY);
+  memcpy(part->bytes, png->bytes, png->size);
+  memset(part->bytes + png->size, 0, room - png->size);
+  assert(!copy_part(c, KB_FMT_BITMAP, raw, size));
+  prepare_image(c);
+  assert(c->thumb && c->parts[KB_FMT_PNG] == part && c->dib_bytes == (int)sizeof(*raw) + 3 * 3840 * 2160);
+  insert(c);
+  assert(length == 1 && used <= KB_MAX_BITMAP_ENTRY);
+  listener = (HWND)(uintptr_t)1;
+  assert(kb_put(c->id, 0, 0) == 1 && board[formats[KB_FMT_PNG]] && board[CF_DIB]);
+  check_cost(c, 3840, 2160);
+  void *restored = GlobalLock(board[formats[KB_FMT_PNG]]);
+  assert(restored && GlobalSize(board[formats[KB_FMT_PNG]]) >= room && !memcmp(restored, part->bytes, room));
+  GlobalUnlock(board[formats[KB_FMT_PNG]]);
+  BYTE *compact = GlobalLock(board[CF_DIB]);
+  assert(compact && GlobalSize(board[CF_DIB]) >= (size_t)c->dib_bytes);
+  assert(!memcmp(compact + sizeof(*raw), "\x33\x22\x11", 3));
+  assert(!memcmp(compact + c->dib_bytes - 3, "\xef\xcd\xab", 3));
+  GlobalUnlock(board[CF_DIB]);
+  listener = fake_owner = NULL;
+  empty_board();
+  kb_clear();
+  test_bitmap_limits(raw, size, png);
+  free(png);
+}
+
+static void test_large_images(void) {
+  formats[KB_FMT_TEXT] = CF_UNICODETEXT;
+  formats[KB_FMT_PNG] = 20;
+  formats[KB_FMT_BITMAP] = CF_DIB;
+  own = 21; exclude = 22; history_flag = 23; cloud_flag = 24;
+  Clip *a = new_clip(NULL);
+  Blob *text = reserve_part(a, KB_FMT_TEXT, 1 << 20);
+  assert(text);
+  wmemset((wchar_t *)text->bytes, L'A', text->size / sizeof(wchar_t) - 1);
+  ((wchar_t *)text->bytes)[text->size / sizeof(wchar_t) - 1] = 0;
+  insert(a);
+  int first = a->id;
+  for (int i = 0; i < 2; ++i) {
+    int w = i ? 3840 : 2560, h = i ? 2160 : 1440;
+    size_t size = sizeof(BITMAPINFOHEADER) + 4 * w * h;
+    BITMAPINFOHEADER *raw = calloc(1, size);
+    assert(raw);
+    raw->biSize = sizeof(*raw);
+    raw->biWidth = w;
+    raw->biHeight = i ? -h : h;
+    raw->biPlanes = 1;
+    raw->biBitCount = 32;
+    DWORD *pixels = (DWORD *)(raw + 1);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x)
+        pixels[y * w + x] = x < 320 ? 0xffdfeeff : y % 40 < 2 ? 0xff888888 : 0xffffffff;
+    pixels[0] = 0xff112233;
+    pixels[w * h - 1] = 0xffabcdef;
+    restore_fixture(CF_DIB, raw, size);
+    assert(length == i + 2 && history[i + 1]->id == first);
+    Clip *saved = history[0];
+    assert(!saved->parts[KB_FMT_PNG] && saved->dib_bytes >= (int)size);
+    check_cost(saved, w, h);
+    IWICImagingFactory *wic = factory();
+    assert(wic);
+    IWICBitmapFrameDecode *preview = decode(wic, saved->thumb, 0);
+    UINT pw, ph;
+    assert(preview && SUCCEEDED(IWICBitmapFrameDecode_GetSize(preview, &pw, &ph)));
+    assert(pw == 256 && ph == 144);
+    IWICBitmapFrameDecode_Release(preview);
+    IWICImagingFactory_Release(wic);
+    if (!i) {
+      int id = saved->id;
+      restore_fixture(CF_DIB, raw, size);
+      assert(length == 2 && history[0]->id == id);
+    } else {
+      listener = (HWND)(uintptr_t)1;
+      assert(kb_put(history[1]->id, 0, 0) == 1);
+      BITMAPINFOHEADER *previous = GlobalLock(board[CF_DIB]);
+      assert(previous && previous->biWidth == 2560 && previous->biHeight == 1440);
+      GlobalUnlock(board[CF_DIB]);
+      assert(kb_put(first, 1, 0) == 1);
+      void *restored = GlobalLock(board[CF_UNICODETEXT]);
+      assert(restored && !memcmp(restored, text->bytes, text->size));
+      GlobalUnlock(board[CF_UNICODETEXT]);
+      DWORD sequence = fake_sequence;
+      Clip different = *saved;
+      different.dib_bytes = 0;
+      assert(!duplicate(saved, &different));
+      ++saved->dib_bytes; // decoder must reject a short result before opening
+      assert(!kb_put(saved->id, 0, 0) && fake_sequence == sequence && board[CF_UNICODETEXT]);
+      saved->dib_bytes = KB_MAX_HISTORY + 1;
+      assert(!kb_put(saved->id, 0, 0) && fake_sequence == sequence && board[CF_UNICODETEXT]);
+      listener = fake_owner = NULL;
+      kb_clear();
+      empty_board();
+      test_compact_bitmap(raw, size);
+    }
+    free(raw);
+  }
+  puts("1440p and 4K DIB restore, 1 MiB text retention, 4K PNG plus compact bitmap passed");
+}
+
+// No listener, real clipboard, foreground changes or keyboard input here.
+static void test_parts(void) {
+  Clip *c = new_clip("Fixture");
+  wchar_t words[] = L"\x4e2d\x6587 \xd83c\xdf0f\0padding";
+  assert(!copy_part(c, KB_FMT_TEXT, words, sizeof(wchar_t)));
+  assert(copy_part(c, KB_FMT_TEXT, words, sizeof(words)));
+  assert(c->parts[KB_FMT_TEXT]->size == (int)((wcslen(words) + 1) * sizeof(wchar_t)));
+  assert(!strcmp(c->text, "\xe4\xb8\xad\xe6\x96\x87 \xf0\x9f\x8c\x8f"));
+  assert(copy_part(c, KB_FMT_HTML, "<b>A</b>", 9));
+  drop(c);
+  c = new_clip("Fixture");
+  const wchar_t url[] = L"https://example.com/path";
+  assert(copy_part(c, KB_FMT_URL, url, sizeof(url)));
+  assert(c->parts[KB_FMT_TEXT] && c->parts[KB_FMT_URL] && !strcmp(c->text, "https://example.com/path"));
+  drop(c);
+  struct { BITMAPINFOHEADER header; DWORD bits[4]; } pixels = {0};
+  pixels.header.biSize = sizeof(BITMAPINFOHEADER);
+  pixels.header.biWidth = 2;
+  pixels.header.biHeight = 2;
+  pixels.header.biBitCount = 32;
+  pixels.header.biPlanes = 1;
+  pixels.bits[0] = 0xff112233;
+  pixels.bits[3] = 0xffaabbcc;
+  Blob *dib = blob(&pixels, sizeof(pixels));
+  Blob *png = fixture_png(dib, 256);
+  assert(kb_size(png) > 8 && !memcmp(png->bytes, "\x89PNG\r\n\x1a\n", 8));
+  restore_fixture(formats[KB_FMT_PNG], png->bytes, png->size);
+  BITMAPINFOHEADER *result = GlobalLock(board[CF_DIB]);
+  assert(result && result->biSize == sizeof(*result) && result->biWidth == 2 && result->biHeight == -2);
+  assert(result->biBitCount == 24 && result->biCompression == BI_RGB && result->biSizeImage == 16);
+  const BYTE expected[] = {0,0,0, 0xcc,0xbb,0xaa, 0,0, 0x33,0x22,0x11, 0,0,0, 0,0};
+  assert(!memcmp(result + 1, expected, sizeof(expected)));
+  GlobalUnlock(board[CF_DIB]);
+  empty_board();
+  kb_clear();
+  c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_PNG, png->bytes, png->size));
+  assert(copy_part(c, KB_FMT_BITMAP, dib->bytes, dib->size));
+  prepare_image(c);
+  assert(c->thumb && c->parts[KB_FMT_PNG] && c->parts[KB_FMT_BITMAP]);
+  assert(!memcmp(c->parts[KB_FMT_BITMAP]->bytes, dib->bytes, dib->size));
+  drop(c);
+
+  // Fill the last bytes with the compatibility format. The preview must
+  // displace that format, never the entire PNG entry.
+  c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_PNG, png->bytes, png->size));
+  size_t spare = part_room(c, KB_FMT_BITMAP) - sizeof(Blob);
+  unsigned char *padded = calloc(1, spare);
+  assert(padded);
+  memcpy(padded, dib->bytes, dib->size);
+  assert(copy_part(c, KB_FMT_BITMAP, padded, spare));
+  free(padded);
+  assert(c->cost == KB_MAX_HISTORY);
+  prepare_image(c);
+  assert(c->thumb && c->parts[KB_FMT_PNG] && kb_size(c->parts[KB_FMT_BITMAP]) == (int)sizeof(pixels));
+  insert(c);
+  assert(length == 1 && used <= KB_MAX_ENTRY);
+  kb_clear();
+
+  c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_PNG, "bad", 3));
+  assert(copy_part(c, KB_FMT_BITMAP, dib->bytes, dib->size));
+  prepare_image(c);
+  assert(c->thumb && !c->parts[KB_FMT_PNG] && c->parts[KB_FMT_BITMAP]);
+  drop(c);
+  for (int mismatch = 0; mismatch < 2; ++mismatch) {
+    c = new_clip(NULL);
+    pixels.header.biWidth = mismatch ? 1 : 2;
+    assert(copy_part(c, KB_FMT_PNG, png->bytes, png->size));
+    assert(copy_part(c, KB_FMT_BITMAP, &pixels, sizeof(pixels) - 1));
+    prepare_image(c);
+    BITMAPINFOHEADER header;
+    assert(c->thumb && c->parts[KB_FMT_BITMAP] && dib_offset(c->parts[KB_FMT_BITMAP], &header));
+    assert(header.biWidth == 2 && header.biBitCount == 24);
+    drop(c);
+  }
+  c = new_clip(NULL);
+  assert(copy_part(c, KB_FMT_TEXT, words, sizeof(words)));
+  assert(copy_part(c, KB_FMT_PNG, png->bytes, png->size - 1));
+  assert(!copy_part(c, KB_FMT_BITMAP, dib->bytes, SIZE_MAX));
+  assert(copy_part(c, KB_FMT_BITMAP, dib->bytes, dib->size - 1));
+  prepare_image(c);
+  insert(c);
+  assert(length == 1 && history[0] == c && c->parts[KB_FMT_TEXT] && !c->thumb);
+  assert(!c->parts[KB_FMT_BITMAP] && !c->parts[KB_FMT_PNG]);
+  kb_clear();
+  kb_free(png);
+  kb_free(dib);
+  pixels.header.biHeight = INT32_MAX;
+  dib = blob(&pixels, sizeof(pixels));
+  assert(!dib_stream(dib));
+  kb_free(dib);
+
+  Target window = {(HWND)(uintptr_t)1, (HWND)(uintptr_t)2, 3, 4};
+  Target other = window;
+  assert(same_target(window, other));
+  other.pid++;
+  assert(!same_target(window, other));
+  other = window;
+  other.field = NULL;
+  assert(!same_target(window, other));
+  other = window;
+  other.window = NULL;
+  assert(!same_target(window, other));
+  puts("Win32 native Unicode, rich text, WIC clipboard images and focus identity passed");
+}
+
+static void test_join(void) {
+  static const struct { const wchar_t *base, *file, *expected; } cases[] = {
+    {L"C:\\Temp\\", L"Fixture", L"C:\\Temp\\Fixture"},
+    {L"C:\\Apps", L"Test.lnk", L"C:\\Apps\\Test.lnk"},
+    {L"C:\\", L"Test.lnk", L"C:\\Test.lnk"},
+    {L"C:\\Apps\\\\", L"*", L"C:\\Apps\\*"},
+    {L"C:\\Apps/", L"*", L"C:\\Apps\\*"},
+    {L"\\\\server\\share\\", L"Test.lnk", L"\\\\server\\share\\Test.lnk"},
+    {L"shell:AppsFolder", L"Fixture!App", L"shell:AppsFolder\\Fixture!App"}
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    wchar_t *path = join(cases[i].base, cases[i].file);
+    assert(path && !wcscmp(path, cases[i].expected));
+    free(path);
+  }
+  wchar_t *file = calloc(32765, sizeof(wchar_t));
+  assert(file);
+  wmemset(file, L'x', 32764);
+  assert(!join(L"C:\\", file));
+  file[32763] = 0;
+  wchar_t *path = join(L"C:\\", file);
+  assert(path && wcslen(path) == 32766 && !wcscmp(path + 3, file));
+  free(path);
+  free(file);
+  puts("join: temp, directory, root, trailing separators, UNC, AppsFolder and NUL limit passed");
+}
+
+static void test_local_files(void) {
+  GUID guid;
+  wchar_t temp[MAX_PATH], name[40];
+  DWORD n = GetTempPathW(MAX_PATH, temp);
+  assert(n && n < MAX_PATH && temp[n - 1] == L'\\');
+  assert(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(&guid, name, 40));
+  wchar_t *dir = join(temp, name);
+  assert(dir && !wcsncmp(dir, temp, n) && !wcscmp(dir + n, name));
+  assert(dir && write_settings(dir, "{}", 2));
+  assert(write_settings(dir, "{\"ok\":1}", 8));
+  assert(!write_settings(dir, "", KB_MAX_SETTINGS + 1));
+  Blob *b = read_settings(dir);
+  assert(kb_size(b) == 8 && !memcmp(b->bytes, "{\"ok\":1}", 8));
+  kb_free(b);
+  wchar_t *path = join(dir, L"settings.json");
+  assert(DeleteFileW(path));
+  free(path);
+  path = join(dir, L"Test & Mock.lnk");
+  HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  assert(f != INVALID_HANDLE_VALUE && CloseHandle(f));
+  Rows *r = new_rows();
+  shortcuts(r, dir, 0);
+  assert(kb_count(r) == 1 && !strcmp(kb_first(r, 0), "Test & Mock"));
+  kb_release(r);
+  char *unlisted = utf8(path);
+  assert(unlisted && !kb_icon(unlisted, (int)strlen(unlisted)));
+  free(unlisted);
+  IWICImagingFactory *wic = factory();
+  assert(wic && !shortcut_icon(wic, path)); // empty shortcut
+  assert(!shortcut_icon(wic, L"shell:AppsFolder\\Fixture!App"));
+  assert(!shortcut_icon(wic, L"relative.lnk"));
+  assert(DeleteFileW(path) && CreateDirectoryW(path, NULL));
+  assert(!shortcut_icon(wic, path)); // directory named *.lnk
+  IWICImagingFactory_Release(wic);
+  assert(RemoveDirectoryW(path) && RemoveDirectoryW(dir));
+  free(path);
+  free(dir);
+  puts("temporary settings and synthetic shortcut passed");
+}
+int main(void) {
+  assert(SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)));
+  test_history();
+  assert(kb_retry_paste() == 1);
+  assert(!kb_copy_text("", 0));
+  attempt = begin_paste(17, GetTickCount64());
+  assert(!kb_put(-1, 0, 1) && !attempt.written && kb_retry_paste() == 1);
+  test_read_lock();
+  test_focus_transitions();
+  test_labels();
+  test_large_images();
+  test_parts();
+  test_join();
+  test_local_files();
+  CoUninitialize();
+  return 0;
+}

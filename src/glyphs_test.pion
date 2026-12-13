@@ -1,0 +1,86 @@
+import "signals"
+import "svg"
+import "ui"
+import "view"
+
+test "brand mark keeps the command cutout visible at small sizes" {
+  for side in [15, 45, 54, 66] {
+    guard svg::rasterize_premul(brand_svg.to_bytes(), side) is Some((w, h, rgba)) else {
+      debug_assert(false, "unable to rasterize the K")
+      return
+    }
+    debug_assert(w == side && h == side, "square mark")
+    // Sample the stem, the cutout's tip and the solid bridge to its right.
+    let alpha = fn(x : Int, y : Int) {
+      rgba[((y * h / 564) * w + x * w / 564) * 4 + 3].to_int()
+    }
+    debug_assert(alpha(100, 282) > 220 && alpha(330, 282) > 220, "K stem and bridge at \{side}px")
+    debug_assert(alpha(250, 282) < 100 && alpha(450, 282) < 100, "command tip and K notch at \{side}px")
+    if side >= 45 {
+      debug_assert(alpha(190, 220) < 64 && alpha(190, 344) < 64, "both arms of the chevron")
+    }
+  }
+}
+
+test "brand mark keeps its dimensions and reuses the SVG after a theme change and remount" {
+  for size in [15.0, 18.0, 22.0] {
+    let visible = signals::signal(true)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      root.show(fn() { visible.get() }, fn(row : view::View) {
+        row.row(true)
+        brand_mark(row, size, mono=size == 22.0)
+      }, at_once=true)
+    }, w=64.0, h=32.0, scale=3.0, dark=false, theme=app_theme)
+    t.frame(ms=16.0)
+    t.finish_all()
+    t.frame(ms=16.0)
+    let images = t.drawn_images()
+    debug_assert(images.length() == 1 && images[0][2] == size && images[0][3] == size, "original brand slot")
+    let light = t.frame_hash()
+    t.set_dark(true)
+    t.frame(ms=16.0)
+    debug_assert(t.frame_hash() != light && t.drawn_images().length() == 1, "brand ink follows the theme")
+    visible.set(false)
+    t.frame(ms=16.0)
+    debug_assert(t.drawn_images().is_empty(), "unmounted")
+    visible.set(true)
+    t.frame(ms=16.0)
+    debug_assert(t.drawn_images().length() == 1 && t.image_loads().length() == 1, "warm brand texture")
+    t.dispose()
+  }
+}
+
+test "all 29 MIT vector glyphs produce non-empty paint shapes" {
+  let names = [
+    "arrow-left", "arrow-up-right", "chevron-down", "chevron-up", "close", "command", "copy",
+    "edit", "enter", "eraser", "external-link", "file", "file-text", "folder", "globe", "image",
+    "key", "layout-grid", "link", "more-vertical", "pause", "play", "plus", "refresh", "search",
+    "settings", "star", "trash", "zap",
+  ]
+  debug_assert(names.length() == 29, "all 29 launcher glyph names")
+  for name in names {
+    let shapes = glyph_shapes(name, 16.0)
+    debug_assert(shapes.length() > 0, "non-empty vector shapes for \{name}")
+  }
+  debug_assert(glyph_shapes("missing", 16.0).is_empty(), "unknown glyph returns empty")
+  debug_assert(glyph_shapes("copy", 0.0).is_empty(), "zero size returns empty")
+}
+
+test "vector glyph nodes render without image textures and redraw on ink changes" {
+  let dark = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(row : view::View) {
+      let _ = row.row(true)
+      for _i in 0..<2 {
+        let _ = glyph_node(row, "copy", size=16.0, ink=fn() { if dark.get() { 0xFFFFFFFFL } else { 0x111111FFL } })
+      }
+    })
+  }, w=100.0, h=60.0, scale=3.0)
+  t.frame(ms=16.0)
+  debug_assert(t.image_loads().is_empty(), "pure vector shapes load zero textures")
+  let light = t.frame_hash()
+  dark.set(true)
+  t.frame(ms=16.0)
+  debug_assert(t.frame_hash() != light, "vector tint follows theme change")
+  t.dispose()
+}

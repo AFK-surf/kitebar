@@ -1,0 +1,139 @@
+name: Desktop
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            archive: Kitebar-macOS-arm64
+          - os: windows-2025
+            archive: Kitebar-Windows-x64
+    name: ${{ matrix.archive }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    env:
+      PION_REV: 413204a153e1511a0d34b83ef392b3a3889d9fbf
+      INVAR_REV: 8532490430be3d121f3659992db444bcfa42e908
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: kitebar
+
+      - name: Fetch pinned public Invar source
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init -q invar
+          git -C invar fetch -q --no-tags --depth=1 https://github.com/AFK-surf/invar.git "$INVAR_REV"
+          fetched=$(git -C invar rev-parse --verify FETCH_HEAD)
+          if [[ "$fetched" != "$INVAR_REV" ]]; then
+            echo "::error::Unexpected Invar revision $fetched"
+            exit 1
+          fi
+          git -C invar checkout -q --detach FETCH_HEAD
+
+      - name: Restore Pion dependencies and compilation cache
+        id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: kitebar-${{ matrix.os }}-${{ env.PION_REV }}-${{ env.INVAR_REV }}-${{ hashFiles('kitebar/pion.lock', 'kitebar/shots/pion.lock') }}-${{ github.sha }}
+          restore-keys: |
+            kitebar-${{ matrix.os }}-${{ env.PION_REV }}-
+
+      - name: Test, package and observe the Windows launcher panel
+        if: runner.os == 'Windows'
+        working-directory: kitebar
+        shell: cmd
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: python scripts/build.py --ci
+
+      - name: Test, package and observe the macOS launcher panel
+        if: runner.os == 'macOS'
+        working-directory: kitebar
+        shell: bash
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: python3 scripts/build.py --ci
+
+      # Save right after the build, before the slower hosted tests, so a cold
+      # main run that later hits the job timeout still leaves a warm cache.
+      - name: Warm Pion cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Upload native Windows panel pictures
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+          (success() || hashFiles('kitebar/out/windows-shots/*.png') != '') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Kitebar-Windows-x64-3x
+          path: kitebar/out/windows-shots/*.png
+          if-no-files-found: error
+          compression-level: 1
+
+      - name: Test panel focus and restoration on a disposable Mac
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
+        working-directory: kitebar
+        shell: bash
+        run: ./out/mac_focus_test
+
+      - name: Test native integration and packaged hotkeys on a disposable Windows runner
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        working-directory: kitebar
+        shell: pwsh
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+          KITEBAR_DISPOSABLE_WINDOWS: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./out/win_integration.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = (Resolve-Path -LiteralPath out/launcher-test/Kitebar.exe).ProviderPath
+          ./out/win_launcher.exe "$app"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ matrix.archive }}
+          path: kitebar/out/${{ matrix.archive }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Desktop job took ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::Desktop job took ${elapsed}s"
+          fi
