@@ -14,6 +14,8 @@ pub let panel_w : Double = 750.0
 
 pub let panel_h : Double = 475.0
 
+let panel_radius : Int = 12
+
 /// The panel's colours, light or dark as the system is.
 struct Pal {
   ground : Int64
@@ -224,7 +226,7 @@ fn panel_ground(mac : Bool, dark : Bool, acrylic : Bool) -> Int64 {
 
 fn panel_surface(root : view::View, k : Kite, menu : signals::Signal[Int], acrylic : () -> Bool) -> Unit {
   root
-    .radius(8.0)
+    .radius(panel_radius.to_double())
     .clips(true)
     .ground(fn() { panel_ground(k.sys.mac, ui::tree_theme().dark, acrylic()) })
     .gradient(fn() {
@@ -448,21 +450,23 @@ fn list(v : view::View, k : Kite) -> Unit {
 fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
   let r = fn() { e.get().1 }
   let on = fn() { k.selected.get() == e.get().0 }
-  rv
-    .row(true)
-    .height(38.0)
-    .rigid()
-    .padding((8.0, 0.0, 8.0, 0.0))
-    .gap(12.0)
-    .radius(6.0)
-    .align_items(view::Along::Middle)
-    .ground(fn() { if on() { pal().bar } else if rv.pointed() { pal().tile } else { 0L } })
+  // Keep the full 38-point hit target. Only the highlight is inset.
+  rv.height(38.0).rigid().padding((0.0, 1.0, 0.0, 1.0))
     .says(fn() { Some(view::said(view::Role::Button, label=r().title, selected=on())) })
     .on_press(fn() {
       k.select(e.get().0)
       k.choose("default")
     })
   rv.reacts(fn() { r().image }, fn(key : String) { k.want_picture(key) })
+  rv.box(fn(body : view::View) {
+    body.fill().row(true).padding((8.0, 0.0, 8.0, 0.0)).gap(12.0)
+      .radius(6.0).align_items(view::Along::Middle)
+      .ground(fn() { if on() { pal().bar } else if rv.pointed() { pal().tile } else { 0L } })
+    row_content(body, k, r)
+  })
+}
+
+fn row_content(rv : view::View, k : Kite, r : () -> Row) -> Unit {
   let page = signals::untracked(fn() { k.page.get() })
   if page == Page::Clips { clip_icon(rv, k, r) } else { item_icon(rv, k, r) }
   rv.box(fn(words : view::View) {
@@ -723,6 +727,22 @@ fn menu_key(k : Kite, menu : signals::Signal[Int], code : Int) -> Bool {
   true
 }
 
+// The whole 32-point button owns hover and presses, including the gap.
+fn menu_row(
+  row : view::View, title : () -> String, selected : () -> Bool,
+  press : () -> Unit, content : (view::View) -> Unit, radius~ : Double = 6.0,
+) -> Unit {
+  row.height(32.0).rigid().padding((0.0, 1.0, 0.0, 1.0))
+    .says(fn() { Some(view::said(view::Role::Button, label=title(), selected=selected())) })
+    .on_press(press)
+  row.box(fn(body : view::View) {
+    body.fill().row(true).padding((8.0, 0.0, 8.0, 0.0)).gap(8.0)
+      .align_items(view::Along::Middle).radius(radius)
+      .ground(fn() { if selected() { pal().bar } else if row.pointed() { pal().tile } else { 0L } })
+    content(body)
+  })
+}
+
 fn kite_menu(layer : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
   layer.over(true)
   layer.box(fn(outside : view::View) {
@@ -736,13 +756,10 @@ fn kite_menu(layer : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit 
       .on_drag(fn(_) { })
     for i, cmd in builtins(k.sys.mac) {
       m.box(fn(a : view::View) {
-        a.row(true).height(32.0).padding((8.0, 0.0, 8.0, 0.0)).gap(8.0)
-          .align_items(view::Along::Middle).radius(5.0)
-          .ground(fn() { if menu.get() == i { pal().bar } else if a.pointed() { pal().tile } else { 0L } })
-          .says(fn() { Some(view::said(view::Role::Button, label=cmd.title, selected=menu.get() == i)) })
-          .on_press(fn() { menu_choose(k, menu, cmd.id) })
-        glyph_node(a, cmd.icon, size=15.0, ink=fn() { pal().muted }) |> ignore
-        a.box(fn(w : view::View) { w.words(cmd.title, look=look(13.0)).ink(fn() { pal().ink }) })
+        menu_row(a, fn() { cmd.title }, fn() { menu.get() == i }, fn() { menu_choose(k, menu, cmd.id) }, fn(body : view::View) {
+          glyph_node(body, cmd.icon, size=15.0, ink=fn() { pal().muted }) |> ignore
+          body.box(fn(w : view::View) { w.words(cmd.title, look=look(13.0)).ink(fn() { pal().ink }) })
+        }, radius=5.0)
       })
     }
   })
@@ -815,27 +832,19 @@ fn action_rows(m : view::View, k : Kite) -> Unit {
 fn action_row(a : view::View, k : Kite, e : signals::Signal[(Int, Act)]) -> Unit {
   let on = fn() { k.action_sel.get() == e.get().0 }
   let act = fn() { e.get().1 }
-  a
-    .row(true)
-    .height(32.0)
-    .padding((8.0, 0.0, 8.0, 0.0))
-    .gap(8.0)
-    .radius(6.0)
-    .align_items(view::Along::Middle)
-    .ground(fn() { if on() { pal().bar } else if a.pointed() { pal().tile } else { 0L } })
-    .says(fn() { Some(view::said(view::Role::Button, label=act().title, selected=on())) })
-    .on_press(fn() { k.run_act(e.get().1.id) })
-  a.pick(fn() { act().icon }, fn(slot : view::View, icon : String) {
-    slot.fixed(16.0, 16.0)
-    glyph_node(slot, icon, size=16.0, ink=fn() {
-      if act().danger { pal().danger } else { pal().ink }
-    }) |> ignore
-  }, at_once=true)
-  a.box(fn(w : view::View) {
-    w.fill().words(fn() { act().title }, look=look(14.0, weight=500)).ink(fn() { if act().danger { pal().danger } else { pal().ink } })
+  menu_row(a, fn() { act().title }, on, fn() { k.run_act(act().id) }, fn(body : view::View) {
+    body.pick(fn() { act().icon }, fn(slot : view::View, icon : String) {
+      slot.fixed(16.0, 16.0)
+      glyph_node(slot, icon, size=16.0, ink=fn() {
+        if act().danger { pal().danger } else { pal().ink }
+      }) |> ignore
+    }, at_once=true)
+    body.box(fn(w : view::View) {
+      w.fill().words(fn() { act().title }, look=look(14.0, weight=500)).ink(fn() { if act().danger { pal().danger } else { pal().ink } })
+    })
+    body.show(fn() { act().keys != "" }, fn(c : view::View) {
+      c.row(true).rigid().gap(3.0)
+      keycaps(c, fn() { shortcut_caps(act().keys, k.sys.mac) })
+    }, at_once=true)
   })
-  a.show(fn() { act().keys != "" }, fn(c : view::View) {
-    c.row(true).rigid().gap(3.0)
-    keycaps(c, fn() { shortcut_caps(act().keys, k.sys.mac) })
-  }, at_once=true)
 }

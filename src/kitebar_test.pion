@@ -1,5 +1,6 @@
 // The panel's main paths on the fixture system (demo.pion): nothing of the machine touched.
 
+import "codec"
 import "hostapi"
 import "signals"
 import "ui"
@@ -305,6 +306,43 @@ test "many long quick links scroll in the settings and stay in the panel" {
   t.dispose()
 }
 
+fn row_bands(t : ui::Tester, button : ui::SemNode, color : Int64, radius~ : Double = 6.0) -> Array[(Double, Double)] {
+  let bands : Array[(Double, Double)] = []
+  let rect = button.rect
+  for r in t.drawn_rect_corners() {
+    if r.0 == rect.0 && r.2 == rect.2 && r.4 == color {
+      debug_assert(r.5 == (radius, radius, radius, radius), "rounded row highlight")
+      bands.push((r.1, r.1 + r.3))
+    }
+  }
+  bands
+}
+
+fn assert_highlight_gap(
+  t : ui::Tester, dark : Bool, first : ui::SemNode, second : ui::SemNode,
+  height : Double, radius~ : Double = 6.0,
+) -> Unit {
+  let a = first.rect
+  let b = second.rect
+  debug_assert(a.3 == height && b == (a.0, a.1 + height, a.2, height), "contiguous full-height buttons")
+  t.move_to(b.0 + b.2 / 2.0, b.1 + 0.5)
+  t.frame(ms=16.0)
+  let p = if dark { dark_pal } else { light_pal }
+  let selected = row_bands(t, first, p.bar, radius=radius)
+  let hovered = row_bands(t, second, p.tile, radius=radius)
+  debug_assert(selected.length() == 1 && hovered.length() == 1, "one selection and one hover")
+  let gap = hovered[0].0 - selected[0].1
+  debug_assert(gap == 2.0, "\{first.label} / \{second.label}: expected 2 DIP, got \{gap} DIP")
+  debug_assert(selected[0] == (a.1 + 1.0, a.1 + height - 1.0), "selection inset on both sides")
+  debug_assert(hovered[0] == (b.1 + 1.0, b.1 + height - 1.0), "hover inset even at the button edge")
+  t.assert_ui_craft()
+}
+
+fn tap_row_edge(t : ui::Tester, second : ui::SemNode, upper : Bool) -> Unit {
+  let b = second.rect
+  t.tap(b.0 + b.2 / 2.0, b.1 + (if upper { -0.5 } else { 0.5 }))
+}
+
 test "a wheel moves the rows shown and hover marks a row" {
   let calls = Calls::new([])
   let (k, w) = demo_kite(calls)
@@ -322,6 +360,119 @@ test "a wheel moves the rows shown and hover marks a row" {
   t.frame(ms=16.0)
   w.close()
   t.dispose()
+}
+
+test "highlight gap in launcher results" {
+  for dark in [false, true] {
+    for upper in [false, true] {
+      let (app, worker) = demo_kite(Calls::new([]), mac=false)
+      let chrome = "C:\\Test\\Google Chrome.lnk"
+      let edge = "C:\\Test\\Microsoft Edge.lnk"
+      app.apps.set([("Google Chrome", chrome), ("Microsoft Edge", edge), ("记事本", "C:\\Test\\Notepad.lnk")])
+      let panel = panel_tester(app, dark=dark)
+      let p = if dark { dark_pal } else { light_pal }
+      let first = panel.get(view::Role::Button, label="Google Chrome", selected=true)
+      let second = panel.get(view::Role::Button, label="Microsoft Edge")
+      debug_assert(first.rect == (8.0, 97.0, 734.0, 38.0) && second.rect == (8.0, 135.0, 734.0, 38.0), "contiguous buttons")
+      assert_highlight_gap(panel, dark, first, second, 38.0)
+      let selected = row_bands(panel, first, p.bar)
+      panel.move_to(300.0, second.rect.1 + second.rect.3 + 10.0)
+      panel.frame(ms=16.0)
+      debug_assert(row_bands(panel, first, p.tile) == [(174.0, 210.0)], "hover moves to the next row")
+      panel.move_to(300.0, 80.0)
+      panel.frame(ms=16.0)
+      debug_assert(row_bands(panel, first, p.tile).is_empty() && row_bands(panel, first, p.bar) == selected, "leaving clears only hover")
+      tap_row_edge(panel, second, upper)
+      let uses = app.settings.get().uses
+      debug_assert(uses.length() == 1 && uses[0].id == "app:" + (if upper { chrome } else { edge }), "edge clicks reach the right app")
+      worker.close()
+      panel.dispose()
+    }
+  }
+}
+
+test "highlight gap in clipboard and quicklink results" {
+  for dark in [false, true] {
+    for upper in [false, true] {
+      for page in [Page::Clips, Page::Links] {
+        let calls = Calls::new(demo_clips(mac=false))
+        let (k, w) = demo_kite(calls, mac=false)
+        let t = panel_tester(k, dark=dark)
+        k.enable_clips()
+        k.open_page(page)
+        t.frame(ms=16.0)
+        let rows = k.rows.get()
+        let first = t.get(view::Role::Button, label=rows[0].title, selected=true)
+        let second = t.get(view::Role::Button, label=rows[1].title)
+        assert_highlight_gap(t, dark, first, second, 38.0)
+        tap_row_edge(t, second, upper)
+        if page == Page::Clips {
+          let id = if upper { 9 } else { 8 }
+          debug_assert(has(calls.log, "put \{id} plain=false paste=true"), "clicked clip pasted")
+        } else {
+          debug_assert(k.query.get() == (if upper { "g " } else { "bd " }), "clicked link trigger")
+        }
+        w.close()
+        t.dispose()
+      }
+    }
+  }
+}
+
+fn check_menu_gap(t : ui::Tester, dark : Bool, upper : Bool, menu : String, a : String, b : String, radius~ : Double = 6.0) -> Unit {
+  t.frame(ms=16.0)
+  let popup = t.get(view::Role::Menu, label=menu)
+  let first = t.get(view::Role::Button, label=a, selected=true, within=popup)
+  let second = t.get(view::Role::Button, label=b, within=popup)
+  assert_highlight_gap(t, dark, first, second, 32.0, radius=radius)
+  tap_row_edge(t, second, upper)
+}
+
+test "highlight gap in the action menu" {
+  for dark in [false, true] {
+    for upper in [false, true] {
+      let calls = Calls::new(demo_clips(mac=false))
+      let (k, w) = demo_kite(calls, mac=false)
+      let t = panel_tester(k, dark=dark)
+      k.enable_clips()
+      k.open_page(Page::Clips)
+      t.frame(ms=16.0)
+      t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+      check_menu_gap(t, dark, upper, "操作菜单", "粘贴", "仅复制")
+      debug_assert(has(calls.log, "put 9 plain=false paste=\{upper}"), "paste or copy")
+      w.close()
+      t.dispose()
+    }
+  }
+}
+
+test "highlight gap in the Kitebar menu" {
+  for dark in [false, true] {
+    for upper in [false, true] {
+      let k = demo_state("01-suggestions", windows=true)
+      let t = panel_tester(k, dark=dark)
+      t.click(view::Role::Button, label="Kitebar 菜单")
+      check_menu_gap(t, dark, upper, "Kitebar", "剪贴板历史", "新建快捷链接", radius=5.0)
+      debug_assert(k.page.get() == (if upper { Page::Clips } else { Page::LinkForm }), "clicked command opened")
+      t.dispose()
+    }
+  }
+}
+
+test "highlight gap in the type menu" {
+  for dark in [false, true] {
+    for upper in [false, true] {
+      let k = demo_state("05-clips", windows=true)
+      let t = panel_tester(k, dark=dark)
+      t.click(view::Role::Button, label="全部类型")
+      t.frame(ms=16.0)
+      // Skip the separator below All and compare consecutive types.
+      t.key(ui::key_code_down)
+      check_menu_gap(t, dark, upper, "筛选类型", "文本", "图片")
+      debug_assert(k.clip_type.get() == (if upper { "text" } else { "image" }), "clicked type applied")
+      t.dispose()
+    }
+  }
 }
 
 test "startup ignores early writes and explicit reopen never toggles the panel" {
@@ -741,7 +892,8 @@ fn assert_panel_surface(t : ui::Tester, color : Int64, gradient : Bool) -> Unit 
   let mut surface = false
   for rect in t.drawn_rect_corners() {
     if rect.2 == panel_w && rect.3 == panel_h && rect.4 == color {
-      debug_assert(rect.5 == (8.0, 8.0, 8.0, 8.0), "panel keeps its corners")
+      let r = panel_radius.to_double()
+      debug_assert(rect.5 == (r, r, r, r), "panel keeps its corners")
       surface = true
     }
   }
@@ -754,7 +906,18 @@ fn assert_panel_surface(t : ui::Tester, color : Int64, gradient : Bool) -> Unit 
 }
 
 test "panel backdrop keeps opaque defaults and selects a tint only for Acrylic" {
-  debug_assert(panel_spec(false).contains("\"clear\":true") && panel_spec(true) == panel_spec(false).replace("\"clear\":true", "\"clear\":false"), "only clear changes")
+  let spec = panel_spec()
+  for key in ["\"panel\":true", "\"borderless\":true", "\"clear\":true", "\"cornerRadius\":12", "\"keepWarm\":true", "\"visible\":false"] {
+    debug_assert(spec.contains(key), "the panel window asks Invar for " + key)
+  }
+  debug_assert(panel_radius == 12 && !spec.contains("acrylic") && !spec.contains("\"clear\":false"), "one spec for every material")
+  match codec::parse_json(spec) {
+    Ok(codec::Json::Object(o)) => {
+      debug_assert(o.get("cornerRadius") is Some(codec::Json::Number(r, _)) && r == 12.0, "the radius is a number in points")
+      debug_assert(o.get("keepWarm") is Some(codec::Json::True), "hidden panels keep their surfaces")
+    }
+    _ => panic("the panel spec is a JSON object")
+  }
   debug_assert(panel_ground(false, false, false) == 0xFAFAFAFFL && panel_ground(false, true, false) == 0x191919FFL, "opaque fallback")
   debug_assert(panel_ground(false, true, true) == 0x171717B8L && panel_ground(false, false, true) == 0xFAFAFAD9L, "live tint")
   for mac in [true, false] {
@@ -768,31 +931,69 @@ test "panel backdrop keeps opaque defaults and selects a tint only for Acrylic" 
     w.close()
     t.dispose()
   }
+
+  // Check the material before the first draw, even when the panel is already current.
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=3)
+  t.set_window_backdrop_supported(true)
+  ui::set_window_tree(fn(wid : Int, _what : String) {
+    fn(root : view::View) {
+      let active = panel_material(root, wid)
+      debug_assert(!active() && panel_ground(false, true, active()) == 0x191919FFL, "no tint before the first frame")
+    }
+  })
+  let wid = ui::window_open_here(panel_spec())
+  t.in_window(wid, fn() { debug_assert(wid > 0 && hostapi::window_current() == wid, "panel is current") })
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "construction never sets the material")
+  t.dispose()
+}
+
+// Count the panel's requests and refuse them when asked to.
+fn watch_backdrop(wid : Int, refuse : Bool, calls : Array[Int]) -> () -> Unit {
+  let host = hostapi::host()
+  let set = host.set_window_backdrop
+  host.set_window_backdrop = Some(fn(kind : Int) {
+    calls.push(hostapi::window_current())
+    debug_assert(ui::current_window_id() == wid && kind == hostapi::WindowBackdrop::Acrylic.to_code(), "only the panel requests Acrylic")
+    match set {
+      Some(f) => !refuse && f(kind)
+      None => false
+    }
+  })
+  fn() { host.set_window_backdrop = set }
+}
+
+fn assert_panel_preferences(t : ui::Tester, wid : Int, calls : Array[Int], dark : Bool) -> Unit {
+  let solid = if dark { 0x191919FFL } else { 0xFAFAFAFFL }
+  let tint = if dark { 0x171717B8L } else { 0xFAFAFAD9L }
+  let toggle = fn(change : (Bool) -> Unit) {
+    for on in [true, false] {
+      change(on)
+      t.frame(ms=16.0)
+      t.in_window(wid, fn() { assert_panel_surface(t, if on { solid } else { tint }, on && dark) })
+      debug_assert(calls == [wid], "preference changes never request the material again")
+      debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::Acrylic, "the panel keeps its material")
+    }
+  }
+  toggle(fn(on : Bool) { t.set_reduce_transparency(on) })
+  toggle(fn(on : Bool) { t.set_increase_contrast(on) })
+  toggle(fn(on : Bool) { t.set_thermal_throttled(on) })
+  // Invar takes the material off while it cannot show and restores it later.
+  toggle(fn(on : Bool) { t.set_window_backdrop_supported(!on) })
 }
 
 test "panel backdrop applies on the panel's first frame alone and rechecks support" {
-  for mode in ["lost support", "rejected", "enabled", "clear"] {
-    let supported = mode != "lost support"
-    let enabled = mode == "enabled"
+  for mode in ["lost support", "rejected", "enabled", "clear", "gained support"] {
+    let supported = mode != "lost support" && mode != "clear"
+    let enabled = mode == "enabled" || mode == "gained support"
     let (k, w) = demo_kite(Calls::new([]), mac=false)
     k.shown.set(true)
     let t = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=3, dark=true)
     install_window_tree(k)
     debug_assert(!panel_acrylic_supported(), "old Windows keeps clear")
-    t.set_window_backdrop_supported(mode != "clear")
-    let spec = panel_spec(panel_acrylic_supported())
-    let wid = ui::window_open_here(spec)
+    t.set_window_backdrop_supported(mode != "clear" && mode != "gained support")
+    let wid = ui::window_open_here(panel_spec())
     let calls : Array[Int] = []
-    let host = hostapi::host()
-    let set = host.set_window_backdrop
-    host.set_window_backdrop = Some(fn(kind : Int) {
-      calls.push(hostapi::window_current())
-      debug_assert(ui::current_window_id() == wid && kind == hostapi::WindowBackdrop::Acrylic.to_code(), "only the panel requests Acrylic")
-      match set {
-        Some(f) => mode != "rejected" && f(kind)
-        None => false
-      }
-    })
+    let restore = watch_backdrop(wid, mode == "rejected", calls)
     // Build the panel tree while the native window is still the first.
     ui::as_window(wid, fn() { debug_assert(wid > 0 && hostapi::window_current() == 0, "different windows") })
     debug_assert(calls.is_empty() && t.window_backdrop() == hostapi::WindowBackdrop::None, "never set the first window")
@@ -800,15 +1001,23 @@ test "panel backdrop applies on the panel's first frame alone and rechecks suppo
     t.set_window_backdrop_supported(supported)
     t.frame(ms=16.0)
     let expected = if enabled { hostapi::WindowBackdrop::Acrylic } else { hostapi::WindowBackdrop::None }
+    let requested : Array[Int] = if supported { [wid] } else { [] }
     debug_assert(t.window_backdrop() == expected, "check support on the first panel frame: " + mode)
+    debug_assert(calls == requested, "request once, only in an eligible window: " + mode)
     t.in_window(wid, fn() {
       assert_panel_surface(t, if enabled { 0x171717B8L } else { 0x191919FFL }, !enabled)
       k.field.focus()
     })
-    t.frame(ms=16.0)
+    if enabled { assert_panel_preferences(t, wid, calls, true) }
     t.in_window(wid, fn() { t.type_text("计算") })
     t.set_dark(false)
-    t.set_window_backdrop_supported(!supported)
+    t.frame(ms=16.0)
+    t.in_window(wid, fn() {
+      assert_panel_surface(t, if enabled { 0xFAFAFAD9L } else { 0xFAFAFAFFL }, false)
+    })
+    if enabled { assert_panel_preferences(t, wid, calls, false) }
+    // Support arriving later never makes a refused or skipped panel ask again.
+    t.set_window_backdrop_supported(true)
     t.frame(ms=16.0)
     t.in_window(wid, fn() {
       assert_panel_surface(t, if enabled { 0xFAFAFAD9L } else { 0xFAFAFAFFL }, false)
@@ -817,8 +1026,8 @@ test "panel backdrop applies on the panel's first frame alone and rechecks suppo
       debug_assert(k.actions_open.get(), "shortcut still works")
     })
     debug_assert(t.window_backdrop() == expected, "theme changes do not reapply the backdrop")
-    debug_assert(calls == (if enabled || mode == "rejected" { [wid] } else { [] }), "request once, only in an eligible window")
-    host.set_window_backdrop = set
+    debug_assert(calls == requested, "request once, only in an eligible window")
+    restore()
     w.close()
     t.dispose()
   }
@@ -829,12 +1038,17 @@ test "panel backdrop never touches a toast or a panel closed before its first fr
   let t = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=3)
   install_window_tree(k)
   t.set_window_backdrop_supported(true)
-  let wid = ui::window_open_here(panel_spec(true))
+  let wid = ui::window_open_here(panel_spec())
+  let calls : Array[Int] = []
+  let restore = watch_backdrop(wid, false, calls)
   t.in_window(wid, fn() { debug_assert(hostapi::window_current() == wid, "panel is current during construction") })
+  debug_assert(calls.is_empty() && t.window_backdrop() == hostapi::WindowBackdrop::None, "construction never sets the material")
   ui::window_close_here(wid)
   let toast = ui::window_open_here(toast_spec)
   t.frame(ms=16.0)
-  debug_assert(toast > 0 && t.window_backdrop() == hostapi::WindowBackdrop::None, "no stale request")
+  t.frame(ms=16.0)
+  debug_assert(toast > 0 && calls.is_empty() && t.window_backdrop() == hostapi::WindowBackdrop::None, "no stale request")
+  restore()
   w.close()
   t.dispose()
 }

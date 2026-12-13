@@ -5,7 +5,7 @@
 
 #define CHECK(x) do { if (!(x)) { \
   fprintf(stderr, "Windows fixture line %d failed: %s (last error %lu)\n", __LINE__, #x, GetLastError()); \
-  if (handoff) report_handoff(); \
+  if (handoff || (editor && GetWindowThreadProcessId(coordinator, NULL) == GetCurrentThreadId())) report_handoff(); \
   exit(1); } } while (0)
 #define CHECK_HR(call) do { if (FAILED(ICON_HR(call))) exit(1); } while (0)
 enum { READY = WM_APP + 1, WRITE_SAMPLE, PASTED, CHANGE_FIELD, ALLOW_PANEL };
@@ -199,9 +199,21 @@ static void open_panel(void) {
   AWAIT(GetForegroundWindow() == coordinator);
 }
 
-static void check_clipboard(void) {
+static int editor_focused(void) {
+  Target active = foreground();
+  return active.window == editor && active.field == field;
+}
+
+// Setup only. The handoffs below must restore focus without assistance.
+static void prepare_editor(void) {
+  CHECK(same_executable(editor));
+  CHECK(IsChild(editor, field) && GetWindowThreadProcessId(field, NULL) == GetWindowThreadProcessId(editor, NULL));
   if (GetForegroundWindow() != editor) SetForegroundWindow(editor);
-  AWAIT(foreground().field == field);
+  AWAIT(editor_focused());
+}
+
+static void check_clipboard(void) {
+  prepare_editor();
   CHECK(SendMessageW(editor, WRITE_SAMPLE, 0, (LPARAM)coordinator));
   CHECK(kb_monitor(1) && kb_monitor(1));
   CHECK(!entries());
@@ -215,8 +227,11 @@ static void check_clipboard(void) {
   CHECK(*source && (strlen(source) < 4 || _stricmp(source + strlen(source) - 4, ".exe")));
   int id = kb_id(r, 0);
   kb_release(r);
+  prepare_editor();
   kb_capture();
-  CHECK(target.window == editor && target.field == field && same_executable(target.window));
+  CHECK(target.window == editor);
+  CHECK(target.field == field);
+  CHECK(same_executable(target.window));
   open_panel();
   // Hold our own foreground through the write to force the asynchronous
   // branch. A fresh external copy invalidates it permanently, even once
