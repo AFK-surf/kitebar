@@ -635,6 +635,36 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
           })
         }
       }, at_once=true)
+      left.show(fn() {
+        k.page.get() == Page::Search && match k.update.get() {
+          UpdateUiState::Ready(_) => true
+          _ => false
+        }
+      }, fn(upd : view::View) {
+        upd.row(true).rigid().height(24.0).padding((8.0, 0.0, 8.0, 0.0)).gap(6.0)
+          .radius(12.0).align_items(view::Along::Middle)
+          .ground(fn() { if upd.pointed() { pal().bar } else { pal().tile } })
+          .says(fn() {
+            let ver = match k.update.get() {
+              UpdateUiState::Ready(u) => u.version
+              _ => ""
+            }
+            Some(view::said(view::Role::Button, label="更新至 v\{ver}"))
+          })
+          .focusable(true).focus_ring_theme()
+          .on_press(fn() { k.apply_update() })
+        upd.box(fn(dot : view::View) {
+          dot.fixed(6.0, 6.0).radius(3.0).ground(fn() { pal().accent })
+        })
+        upd.box(fn(lbl : view::View) {
+          lbl.words(fn() {
+            match k.update.get() {
+              UpdateUiState::Ready(u) => "更新至 v\{u.version}"
+              _ => ""
+            }
+          }, look=look(12.0, weight=500)).ink(fn() { pal().ink })
+        })
+      }, at_once=true)
       left.box(fn(w : view::View) {
         w.shrink(1.0).min_width(0.0)
           .words(fn() {

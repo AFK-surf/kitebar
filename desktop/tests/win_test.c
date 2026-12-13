@@ -545,6 +545,49 @@ static void test_local_files(void) {
   free(dir);
   puts("temporary settings and synthetic shortcut passed");
 }
+static void test_launch_at_login_and_version(void) {
+  wchar_t subkey[128];
+  _snwprintf(subkey, sizeof(subkey) / sizeof(subkey[0]), L"Software\\KitebarTest\\Run-%lu",
+             (unsigned long)GetCurrentProcessId());
+  RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
+
+  const wchar_t *path_a = L"C:\\Program Files\\Kitebar\\Kitebar.exe";
+  const wchar_t *path_b = L"D:\\Apps\\Kitebar\\Kitebar.exe";
+  assert(launch_at_login_get_key(subkey) == 0);
+  // Never write when disabled.
+  assert(launch_at_login_sync_key(subkey, path_a) == 0);
+  assert(launch_at_login_get_key(subkey) == 0);
+
+  assert(launch_at_login_set_key(subkey, path_a, 1) == 1);
+  assert(launch_at_login_get_key(subkey) == 1);
+  wchar_t *raw = launch_at_login_read_key(subkey);
+  assert(raw && !wcscmp(raw, L"\"C:\\Program Files\\Kitebar\\Kitebar.exe\""));
+  free(raw);
+
+  // Sync updates moved executable path while enabled.
+  assert(launch_at_login_sync_key(subkey, path_b) == 1);
+  assert(launch_at_login_get_key(subkey) == 1);
+  raw = launch_at_login_read_key(subkey);
+  assert(raw && !wcscmp(raw, L"\"D:\\Apps\\Kitebar\\Kitebar.exe\""));
+  free(raw);
+
+  // Disable deletes value; disabling again when absent still succeeds.
+  assert(launch_at_login_set_key(subkey, NULL, 0) == 1);
+  assert(launch_at_login_get_key(subkey) == 0);
+  assert(launch_at_login_set_key(subkey, NULL, 0) == 1);
+
+  RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
+  RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\KitebarTest");
+
+  const char *env_sample = "MBUI_APP_ID=surf.afk.kitebar\r\nMBUI_VERSION=0.1.5\r\nMBUI_BUILD=1005\r\n";
+  Blob *ver = parse_env_value(env_sample, strlen(env_sample), "MBUI_VERSION");
+  assert(kb_size(ver) == 5 && !memcmp(ver->bytes, "0.1.5", 5));
+  kb_free(ver);
+  assert(!parse_env_value(env_sample, strlen(env_sample), "MISSING_KEY"));
+  assert(!parse_env_value("MBUI_VERSION=\n", 14, "MBUI_VERSION"));
+  puts("isolated registry launch-at-login and embedded MBUI_VERSION parsing passed");
+}
+
 int main(void) {
   assert(SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)));
   test_history();
@@ -559,6 +602,7 @@ int main(void) {
   test_parts();
   test_join();
   test_local_files();
+  test_launch_at_login_and_version();
   CoUninitialize();
   return 0;
 }

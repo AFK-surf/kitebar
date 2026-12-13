@@ -69,8 +69,14 @@ pub fn app_theme() -> ui::Theme {
   ui::Theme::{ ..base, bg: 0L }
 }
 
-fn tray_menu(mac : Bool) -> String {
-  let items = "[{\"title\":\"打开 Kitebar\",\"action\":\"open\"},{\"title\":\"剪贴板历史\",\"action\":\"clips\"},{\"title\":\"设置…\",\"action\":\"settings\"},{\"title\":\"检查更新…\",\"action\":\"check-update\"},{\"separator\":true},{\"title\":\"退出 Kitebar\",\"role\":\"quit\"}]"
+fn tray_menu(mac : Bool, ready_version~ : String = "") -> String {
+  let update_item = if ready_version != "" {
+    let title = codec::Json::string("重启并更新至 v\{ready_version}").stringify()
+    "{\"title\":\{title},\"action\":\"apply-update\"}"
+  } else {
+    "{\"title\":\"检查更新…\",\"action\":\"check-update\"}"
+  }
+  let items = "[{\"title\":\"打开 Kitebar\",\"action\":\"open\"},{\"title\":\"剪贴板历史\",\"action\":\"clips\"},{\"title\":\"设置…\",\"action\":\"settings\"},\{update_item},{\"separator\":true},{\"title\":\"退出 Kitebar\",\"role\":\"quit\"}]"
   if mac {
     "[{\"role\":\"tray\",\"macos\":true,\"symbol\":\"k.square.fill\",\"title\":\"\",\"tooltip\":\"Kitebar\",\"items\":\{items}}]"
   } else {
@@ -104,6 +110,10 @@ fn native_sys() -> Sys {
     quit: fn() { hostapi::exit(0) },
     log: fn(text) { hostapi::log(text) },
     app_version: fn() { hostapi::app_version() },
+    app_version_string: fn() { desktop::app_version_string() },
+    launch_at_login_get: fn() { desktop::launch_at_login_get() },
+    launch_at_login_set: fn(on) { desktop::launch_at_login_set(on) },
+    update_tray_menu: fn(ver) { hostapi::menu_setup(tray_menu(mac, ready_version=ver)) },
     update_fetch: fn(url, sha256, size, name, now, delta) {
       hostapi::update_fetch(url, sha256, size, name, now, delta)
     },
@@ -205,6 +215,7 @@ fn run_app(
             "clips" => k.summon(Page::Clips, toggle=false)
             "settings" => k.summon(Page::Settings, toggle=false)
             "check-update" => k.open_updates(check=true)
+            "apply-update" => k.apply_update()
             _ => ()
           }
         _ => ()
@@ -222,6 +233,7 @@ fn run_app(
   hostapi::set_dock_visible(false)
   hostapi::menu_setup(tray_menu(k.sys.mac))
   worker.send(Cmd::LoadSettings) |> ignore
+  k.apps_loading.v = true
   worker.send(Cmd::LoadApps) |> ignore
   // Launch once after the first host window exists. show_panel also creates
   // the panel again on demand after the OS closes it.

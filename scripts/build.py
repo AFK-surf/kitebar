@@ -29,7 +29,7 @@ ARCHIVES = {
     "win32": ("windows-x86_64.zip", "827db6df14fb1b73113f058de37ab925c4c98529f2c54c7b6faf56315b2f95a4"),
 }
 WIN_LIBS = ["user32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "uuid.lib",
-            "windowscodecs.lib", "shlwapi.lib", "cabinet.lib"]
+            "windowscodecs.lib", "shlwapi.lib", "cabinet.lib", "advapi32.lib"]
 
 
 def run(*args, **options):
@@ -324,7 +324,7 @@ def native_tests(windows):
         for name in ("mac_test", "mac_focus_test"):
             run("clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", f"desktop/tests/{name}.m",
                 "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ImageIO",
-                "-o", OUT / name)
+                "-framework", "ServiceManagement", "-o", OUT / name)
         run(OUT / "mac_test")
 
 
@@ -396,8 +396,8 @@ def verify_windows_zip(archive, expected_build):
             raise SystemExit(f"Unexpected .invar-build-id in {archive}: {build_id!r} != {expected_build!r}")
 
 
-def temporary_windows_build_env(stack, build):
-    if build == 1:
+def temporary_windows_build_env(stack, build, version):
+    if build == 1 and version == "0.1.0":
         return
     env_file = ROOT / "packaging" / "windows" / "Kitebar.env"
     rc_file = ROOT / "packaging" / "windows" / "Kitebar.rc"
@@ -407,7 +407,9 @@ def temporary_windows_build_env(stack, build):
         env_file.write_bytes(original)
         os.utime(rc_file, (rc_stat.st_atime, rc_stat.st_mtime))
     stack.callback(restore)
-    lines = [line for line in original.decode("utf-8").splitlines() if not line.startswith("MBUI_BUILD=")]
+    lines = [line for line in original.decode("utf-8").splitlines()
+             if not line.startswith("MBUI_BUILD=") and not line.startswith("MBUI_VERSION=")]
+    lines.append(f"MBUI_VERSION={version}")
     lines.append(f"MBUI_BUILD={build}")
     env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # Touch Kitebar.rc so resource compilation never reuses a stale .res cached for build=1.
@@ -425,7 +427,7 @@ def verify_launcher(exe):
         raise SystemExit(f"Expected the Kitebar launcher entry point: {exe}")
 
 
-def verify_windows(exe, expected_build):
+def verify_windows(exe, expected_build, expected_version):
     data = exe.read_bytes()
     pe = struct.unpack_from("<I", data, 60)[0]
     if data[pe:pe + 6] != b"PE\0\0\x64\x86" or struct.unpack_from("<H", data, pe + 24 + 68)[0] != 2:
@@ -435,6 +437,9 @@ def verify_windows(exe, expected_build):
     expected_marker = f"MBUI_BUILD={expected_build}".encode("utf-8")
     if expected_marker not in data:
         raise SystemExit(f"Missing embedded {expected_marker.decode('utf-8')} in {exe}")
+    expected_ver_marker = f"MBUI_VERSION={expected_version}".encode("utf-8")
+    if expected_ver_marker not in data:
+        raise SystemExit(f"Missing embedded {expected_ver_marker.decode('utf-8')} in {exe}")
     imports = subprocess.check_output(["dumpbin", "/nologo", "/dependents", exe], text=True, errors="replace")
     libraries = [line.strip().lower() for line in imports.splitlines() if line.strip().lower().endswith(".dll")]
     if not libraries:
@@ -541,7 +546,7 @@ def main():
         helper = bundle / ("invar-updater.exe" if windows else "Contents/Helpers/invar-updater")
         helper.parent.mkdir(parents=True, exist_ok=True)
         if windows:
-            temporary_windows_build_env(stack, build)
+            temporary_windows_build_env(stack, build, version)
         release = (pionc, "build", "--release", ".", "-o", exe)
         updater_cmd = (pionc, "build", "--release", str(UPDATER_CLI), "-o", helper)
         if ci and windows:
@@ -566,7 +571,7 @@ def main():
         if ccache:
             run(ccache, "--show-stats", env=env)
         if windows:
-            verify_windows(exe, build)
+            verify_windows(exe, build, version)
             (bundle / ".invar-build-id").write_text(f"{build}\n", encoding="utf-8")
             licenses(home, bundle / "Licenses")
             archive_name = os.environ.get("KITEBAR_ARCHIVE_NAME", "Kitebar-Windows-x64.zip")

@@ -222,6 +222,23 @@ fn settings_hotkeys(group : view::View, k : Kite) -> Unit {
   })
 }
 
+fn settings_launch_at_login(group : view::View, k : Kite) -> Unit {
+  group.row(true).rigid().padding((12.0, 9.0, 12.0, 9.0)).gap(12.0)
+    .radius(5.0).ground(fn() { pal().tile }).align_items(view::Along::Start)
+  group.box(fn(text : view::View) {
+    text.fill().min_width(0.0).gap(4.0)
+    text.box(fn(t : view::View) {
+      t.words("登录时自动启动", look=look(13.0)).ink(fn() { pal().ink })
+    })
+    text.box(fn(t : view::View) {
+      t.words("开机登录后自动在后台驻留，随时可用快捷键唤起。", look=look(12.0)).ink(fn() { pal().faint })
+    })
+  })
+  switch(group, "登录时自动启动", fn() { k.launch_at_login.get() }, fn() {
+    k.toggle_launch_at_login()
+  })
+}
+
 fn settings_history(group : view::View, k : Kite) -> Unit {
   group.row(true).rigid().padding((12.0, 9.0, 12.0, 9.0)).gap(12.0)
     .radius(5.0).ground(fn() { pal().tile }).align_items(view::Along::Start)
@@ -284,11 +301,13 @@ fn settings_links(group : view::View, k : Kite) -> Unit {
 }
 
 fn update_version_title(k : Kite) -> String {
+  let raw = (k.sys.app_version_string)().trim()
+  let ver = if raw != "" { raw } else { KITEBAR_APP_VERSION }
   let b = (k.sys.app_version)()
   if b > 0 {
-    "Kitebar v\{KITEBAR_APP_VERSION} (Build \{b})"
+    "Kitebar v\{ver} (Build \{b})"
   } else {
-    "Kitebar v\{KITEBAR_APP_VERSION}（开发构建）"
+    "Kitebar v\{ver}（开发构建）"
   }
 }
 
@@ -402,6 +421,7 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
       ui::scroll_box(main, scroll=scroll, fn(content : view::View) {
         content.padding((22.0, 16.0, 22.0, 16.0)).gap(14.0)
         keys_ref.v = Some(content.box(fn(panel : view::View) { settings_hotkeys(panel, k) }))
+        content.box(fn(panel : view::View) { settings_launch_at_login(panel, k) })
         history_ref.v = Some(content.box(fn(panel : view::View) { settings_history(panel, k) }))
         links_ref.v = Some(content.box(fn(panel : view::View) { settings_links(panel, k) }))
         update_ref.v = Some(content.box(fn(panel : view::View) { settings_update(panel, k) }))

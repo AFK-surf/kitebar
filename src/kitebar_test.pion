@@ -294,7 +294,7 @@ test "many long quick links scroll in the settings and stay in the panel" {
   k.open_page(Page::Settings)
   t.frame(ms=16.0)
   debug_assert(t.scroll_faults().length() == 0, "no scroll faults")
-  for _ in 0..<(k.settings.get().links.length() + 4) {
+  for _ in 0..<(k.settings.get().links.length() + 5) {
     t.tab()
     t.frame(ms=16.0)
   }
@@ -1511,6 +1511,9 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   }
   t.tab()
   t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "登录时自动启动" && !k.launch_at_login.get(), "Tab reaches launch at login without toggling")
+  t.tab()
+  t.frame(ms=16.0)
   debug_assert(focused_label(t) == "记录剪贴板历史" && !k.watching.get(), "Tab alone does not opt in")
   t.key(ui::key_code_enter)
   debug_assert(k.watching.get() && calls.log.contains("monitor true"), "consent activated by Enter")
@@ -1525,7 +1528,7 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   t.key(ui::key_escape)
   t.key(ui::key_of_char(','), mods=ui::mod_ctrl)
   t.frame(ms=16.0)
-  for _ in 0..<8 {
+  for _ in 0..<9 {
     t.tab()
     t.frame(ms=16.0)
   }

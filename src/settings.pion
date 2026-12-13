@@ -270,5 +270,5 @@ pub fn settings_without_link(s : Settings, id : String) -> Settings {
 // Only catalog entries have persistent identities. A typed path, a clip and a link invocation do not.
 fn stable_id(id : String) -> Bool {
   (id.starts_with("app:") && id.length() > 4) || (id.starts_with("link:") && id.length() > 5) ||
-    ["cmd:clips", "cmd:new-link", "cmd:links", "cmd:settings", "cmd:reload", "cmd:quit"].contains(id)
+    ["cmd:clips", "cmd:new-link", "cmd:links", "cmd:settings", "cmd:check-update", "cmd:reload", "cmd:quit"].contains(id)
 }

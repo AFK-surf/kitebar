@@ -1,12 +1,18 @@
+import "codec"
 import "ui"
+import "updater"
 import "view"
 
-// Cross-language Ed25519 test vectors signed by `scripts/sign_release.py` with RFC 8032 seed 1 (expires=2000000000).
+// Cross-language Ed25519 test vectors signed by `scripts/sign_release.py` with RFC 8032 seed 1 & seed 2 (expires=2000000000).
 let test_pubkey_b64 : String = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+
+let test_pubkey2_b64 : String = "PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="
 
 let test_now_unix : Int64 = 1900000000L
 
 let test_signed_mac_feed : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsIm5vdGVzX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9BRkstc3VyZi9raXRlYmFyL3JlbGVhc2VzL3RhZy92MC4xLjEyIiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEyMzQ1Njc4LCJ2ZXJzaW9uIjoiMC4xLjEyIn0=\",\"signature\":\"IK1lHfy2WXyzmAiu8idlvuTmSERSoIZiJ3NxlJ7CFjlTrXY3EJtKdMboP0wf0HhTzOL/FtNmuBKRMgzv5L9PCg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
+
+let test_signed_mac_feed_key2 : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"39f713d0a644253f\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsIm5vdGVzX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9BRkstc3VyZi9raXRlYmFyL3JlbGVhc2VzL3RhZy92MC4xLjEyIiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEyMzQ1Njc4LCJ2ZXJzaW9uIjoiMC4xLjEyIn0=\",\"signature\":\"3J5mSAsynnJB1+kUOYezxPiWxTfmIcHfYSqelzQRcaos1SxQ4gjwZvVxWBWhDp+//vHKMyC0vqurVBfbbYgvDg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
 
 // Signed payload omits `notes_url`, while unsigned outer JSON injects an attacker URL.
 let test_outer_notes_spoof_feed : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://evil.example/phish\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsInNoYTI1NiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzaXplIjoxMjM0NTY3OCwidmVyc2lvbiI6IjAuMS4xMiJ9\",\"signature\":\"ekgLxLCyUnrZ8zcTRIJCkxppk6lLqfU6gORtLZ0hILsvDvmnruSnNFvHtbP2M928pBkBi6kr6jYKrzY5zHthDg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
@@ -224,4 +230,113 @@ test "updater fetch_feed_text rejects empty or malformed URL immediately without
     Ok(_) => debug_assert(false, "expected empty URL to fail")
     Err(e) => debug_assert(e.length() > 0, "returns descriptive error")
   }
+}
+
+test "updater dual-pubkey keyring parses both pinned keys and verifies primary/backup independently" {
+  debug_assert(KITEBAR_UPDATE_PUBKEYS.length() == 2, "two pinned production pubkeys")
+  match codec::from_base64_exact(KITEBAR_UPDATE_PUBKEY) {
+    Some(raw) => debug_assert(raw.length() == 32 && updater::key_id(raw) == KITEBAR_UPDATE_KEY_ID, "primary key_id matches")
+    None => debug_assert(false, "primary pubkey valid base64")
+  }
+  match codec::from_base64_exact(KITEBAR_UPDATE_BACKUP_PUBKEY) {
+    Some(raw) => debug_assert(raw.length() == 32 && updater::key_id(raw) == KITEBAR_UPDATE_BACKUP_KEY_ID, "backup key_id matches")
+    None => debug_assert(false, "backup pubkey valid base64")
+  }
+
+  let ring = [test_pubkey_b64, test_pubkey2_b64]
+  debug_assert(
+    verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=ring, now_unix=test_now_unix).is_ok(),
+    "primary key verifies in dual keyring",
+  )
+  debug_assert(
+    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true, pubkeys=ring, now_unix=test_now_unix).is_ok(),
+    "backup key verifies in dual keyring",
+  )
+  debug_assert(
+    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
+    "unlisted key rejected when not in keyring",
+  )
+  debug_assert(
+    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true, now_unix=test_now_unix).is_err(),
+    "test key rejected by production keyring",
+  )
+}
+
+test "dynamic app version, cmd:check-update, tray menu sync, footer ready button, and 5-min app refresh" {
+  let calls = Calls::new([])
+  calls.app_version.v = 1001
+  calls.app_version_string.v = "0.1.1"
+  let (k, w) = demo_kite(calls, mac=true)
+
+  // Dynamic app version title shown in settings; fallback when empty.
+  debug_assert(update_version_title(k) == "Kitebar v0.1.1 (Build 1001)", "dynamic version title")
+  calls.app_version_string.v = ""
+  debug_assert(update_version_title(k) == "Kitebar v\{KITEBAR_APP_VERSION} (Build 1001)", "fallback version title")
+
+  // Builtin command cmd:check-update is searchable and opens updates section.
+  k.set_query("检查更新")
+  let rows = k.rows.get()
+  let mut found_cmd = false
+  for r in rows {
+    if r.id == "cmd:check-update" { found_cmd = true }
+  }
+  debug_assert(found_cmd, "cmd:check-update searchable by Chinese title")
+  k.set_query("update")
+  let mut found_en = false
+  for r in k.rows.get() {
+    if r.id == "cmd:check-update" { found_en = true }
+  }
+  debug_assert(found_en, "cmd:check-update searchable by English keyword")
+  k.set_query("")
+
+  // Transitioning into/out of Ready syncs tray menu and footer button.
+  let ready = VerifiedUpdate::{
+    version: "0.1.1",
+    build: 1001,
+    file: "Kitebar-0.1.1-1001-arm64-mac.zip",
+    url: "https://github.com/AFK-surf/kitebar/releases/download/v0.1.1/Kitebar-0.1.1-1001-arm64-mac.zip",
+    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    size: 12345678L,
+    notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.1",
+  }
+  k.update_candidate.v = Some(ready)
+  k.set_update_state(UpdateUiState::Ready(ready))
+  debug_assert(calls.log.contains("tray_menu 0.1.1"), "tray menu updated on Ready")
+
+  let t = panel_tester(k)
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Button, label="更新至 v0.1.1").is_some(), "footer ready button visible on Search")
+  t.assert_ui_craft()
+  calls.update_state.v = "{\"phase\":\"failed\",\"error\":\"apply test\"}"
+  t.click(view::Role::Button, label="更新至 v0.1.1")
+  t.frame(ms=16.0)
+  debug_assert(calls.log.contains("update_apply 已更新至最新版"), "clicking footer button triggers apply_update")
+  debug_assert(calls.log.contains("tray_menu "), "leaving Ready restores default tray menu")
+  debug_assert(t.query(view::Role::Button, label="更新至 v0.1.1").is_none(), "footer button hidden when not Ready")
+  t.dispose()
+  w.close()
+
+  // 5-minute background app refresh throttle on summon.
+  let load_count = signals::ref_new(0)
+  let c2 = Calls::new([])
+  let k2 = Kite::new(fixture_sys(c2, mac=true), fn(cmd : Cmd) {
+    match cmd {
+      Cmd::LoadApps => load_count.v = load_count.v + 1
+      _ => ()
+    }
+  })
+  // Before initial load, maybe_refresh_apps does nothing.
+  debug_assert(!k2.maybe_refresh_apps(999999.0), "no refresh before first apps load")
+  k2.event(Ev::Apps(apps_text(demo_apps(mac=true))))
+  let t0 = match k2.apps_loaded_at_ms.v {
+    Some(ms) => ms
+    None => { debug_assert(false, "apps_loaded_at_ms recorded on Ev::Apps"); 0.0 }
+  }
+  debug_assert(!k2.maybe_refresh_apps(t0 + apps_refresh_interval_ms - 1.0), "throttled before 5 minutes")
+  debug_assert(load_count.v == 0, "no LoadApps dispatched under 5 min")
+  debug_assert(k2.maybe_refresh_apps(t0 + apps_refresh_interval_ms), "dispatches at 5 minutes")
+  debug_assert(load_count.v == 1 && k2.apps_loading.v, "one LoadApps dispatched and marked loading")
+  debug_assert(!k2.maybe_refresh_apps(t0 + apps_refresh_interval_ms + 60000.0), "suppressed while already loading")
+  k2.event(Ev::Apps(apps_text(demo_apps(mac=true))))
+  debug_assert(!k2.apps_loading.v, "loading cleared after Ev::Apps")
 }

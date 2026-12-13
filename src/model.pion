@@ -67,6 +67,10 @@ pub struct Sys {
   quit : () -> Unit
   log : (String) -> Unit
   app_version : () -> Int
+  app_version_string : () -> String
+  launch_at_login_get : () -> Bool
+  launch_at_login_set : (Bool) -> Bool
+  update_tray_menu : (String) -> Unit
   update_fetch : (String, String, Double, String, Bool, String) -> Unit
   update_apply : (String) -> Unit
   update_state : () -> String
@@ -138,6 +142,9 @@ pub struct Kite {
   update_polling : signals::Ref[Bool]
   update_poll_seq : signals::Ref[Int]
   update_installing_since_ms : signals::Ref[Double]
+  launch_at_login : signals::Signal[Bool]
+  apps_loaded_at_ms : signals::Ref[Option[Double]]
+  apps_loading : signals::Ref[Bool]
   settings_section : signals::Signal[String]
   catalog : signals::Computed[Catalog]
   rows : signals::Computed[Array[Row]]
@@ -227,6 +234,9 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     update_polling: signals::ref_new(false),
     update_poll_seq: signals::ref_new(0),
     update_installing_since_ms: signals::ref_new(0.0),
+    launch_at_login: signals::signal((sys.launch_at_login_get)()),
+    apps_loaded_at_ms: signals::ref_new(None),
+    apps_loading: signals::ref_new(false),
     settings_section: signals::signal("快捷键"),
     catalog,
     rows,
@@ -275,6 +285,13 @@ fn builtins(mac : Bool) -> Array[Builtin] {
       subtitle: "快捷键、快捷链接与剪贴板",
       icon: "settings",
       keywords: ["settings", "preferences", "hotkey", "偏好"],
+    },
+    Builtin::{
+      id: "cmd:check-update",
+      title: "检查更新",
+      subtitle: "查看并安装 Kitebar 新版本",
+      icon: "refresh",
+      keywords: ["update", "check update", "upgrade", "更新", "升级", "版本"],
     },
     Builtin::{
       id: "cmd:reload",
@@ -798,6 +815,20 @@ fn Kite::apply_hotkey(self : Kite, id : String, accel : String) -> Bool {
 // ---------------------------------------------------------------------------------------------------------------
 // The panel shown and put away
 
+/// Minimum interval before summoning the panel triggers a silent background app-list refresh (5 minutes).
+pub let apps_refresh_interval_ms : Double = 300000.0
+
+pub fn Kite::maybe_refresh_apps(self : Kite, now_ms : Double) -> Bool {
+  match self.apps_loaded_at_ms.v {
+    Some(last_ms) if !self.apps_loading.v && now_ms - last_ms >= apps_refresh_interval_ms => {
+      self.apps_loading.v = true
+      (self.send)(Cmd::LoadApps)
+      true
+    }
+    _ => false
+  }
+}
+
 /// The panel opened on `page` (the launcher's hotkey: Search; the clipboard's: Clips), or put away when it already shows
 /// that page.
 pub fn Kite::summon(self : Kite, page : Page, toggle~ : Bool = true, section~ : String = "快捷键") -> Unit {
@@ -809,6 +840,7 @@ pub fn Kite::summon(self : Kite, page : Page, toggle~ : Bool = true, section~ : 
   if !self.shown.get() {
     (self.sys.capture_target)()
   }
+  self.maybe_refresh_apps(hostapi::now()) |> ignore
   if page == Page::Settings {
     self.settings_section.set(section)
   }
@@ -864,7 +896,7 @@ pub fn Kite::open_page(self : Kite, page : Page, direct~ : Bool = false) -> Unit
       self.field.focus()
     }
     Page::Search | Page::Links | Page::LinkForm => self.field.focus()
-    Page::Settings => ()
+    Page::Settings => self.launch_at_login.set((self.sys.launch_at_login_get)())
   }
 }
 
@@ -1096,7 +1128,9 @@ fn Kite::command(self : Kite, id : String) -> Unit {
     "cmd:links" => self.open_page(Page::Links)
     "cmd:new-link" => self.edit_link(Link::{ id: "", name: "", trigger: "", url: "https://" })
     "cmd:settings" => self.open_page(Page::Settings)
+    "cmd:check-update" => self.open_updates(check=true)
     "cmd:reload" => {
+      self.apps_loading.v = true
       (self.send)(Cmd::LoadApps)
       self.notice.set("正在重新载入应用…")
     }
@@ -1237,6 +1271,33 @@ pub fn Kite::handle_update_tick(self : Kite, tag : String) -> Unit {
   }
 }
 
+fn update_ready_version(st : UpdateUiState) -> String {
+  match st {
+    UpdateUiState::Ready(u) => u.version
+    _ => ""
+  }
+}
+
+pub fn Kite::set_update_state(self : Kite, next : UpdateUiState) -> Unit {
+  let prev_ready = update_ready_version(self.update.get())
+  let next_ready = update_ready_version(next)
+  self.update.set(next)
+  if prev_ready != next_ready {
+    (self.sys.update_tray_menu)(next_ready)
+  }
+}
+
+pub fn Kite::toggle_launch_at_login(self : Kite) -> Unit {
+  let want = !self.launch_at_login.get()
+  if (self.sys.launch_at_login_set)(want) {
+    self.launch_at_login.set((self.sys.launch_at_login_get)())
+    self.notice.set(if want { "已开启登录时自动启动" } else { "已关闭登录时自动启动" })
+  } else {
+    self.launch_at_login.set((self.sys.launch_at_login_get)())
+    self.notice.set("未能更改登录时自动启动设置")
+  }
+}
+
 pub fn Kite::toggle_auto_update(self : Kite) -> Unit {
   let s = self.settings.get()
   self.save(Settings::{ ..s, auto_update: !s.auto_update })
@@ -1258,7 +1319,7 @@ pub fn Kite::check_for_updates(self : Kite, manual~ : Bool = true, feed_url~ : S
     _ => ()
   }
   if manual {
-    self.update.set(UpdateUiState::Checking)
+    self.set_update_state(UpdateUiState::Checking)
   }
   let url = if feed_url != "" { feed_url } else { update_feed_url(self.sys.mac) }
   (self.send)(Cmd::FetchUpdateFeed(url, manual))
@@ -1269,13 +1330,13 @@ pub fn Kite::handle_update_feed(
   ok : Bool,
   body : String,
   manual : Bool,
-  pubkeys~ : Array[String] = [KITEBAR_UPDATE_PUBKEY],
+  pubkeys~ : Array[String] = KITEBAR_UPDATE_PUBKEYS,
   base_url~ : String = "",
   now_unix~ : Int64 = updater_sys::wall_unix(),
 ) -> Unit {
   if !ok {
     if manual {
-      self.update.set(UpdateUiState::Failed(update_error_label(body), self.update_candidate.v))
+      self.set_update_state(UpdateUiState::Failed(update_error_label(body), self.update_candidate.v))
     }
     return
   }
@@ -1283,18 +1344,18 @@ pub fn Kite::handle_update_feed(
   match verify_kitebar_feed(body, cur_build, self.sys.mac, pubkeys=pubkeys, base_url=base_url, now_unix=now_unix) {
     Ok(None) =>
       if manual {
-        self.update.set(UpdateUiState::UpToDate)
+        self.set_update_state(UpdateUiState::UpToDate)
       }
     Err(err) =>
       if manual {
-        self.update.set(UpdateUiState::Failed(update_error_label(err), self.update_candidate.v))
+        self.set_update_state(UpdateUiState::Failed(update_error_label(err), self.update_candidate.v))
       }
     Ok(Some(u)) => {
       self.update_candidate.v = Some(u)
       if cur_build >= UPDATE_MIN_AUTO_BUILD && (self.settings.get().auto_update || !manual) {
         self.download_update(u, now=false)
       } else {
-        self.update.set(UpdateUiState::Available(u))
+        self.set_update_state(UpdateUiState::Available(u))
       }
     }
   }
@@ -1304,10 +1365,10 @@ pub fn Kite::download_update(self : Kite, u : VerifiedUpdate, now~ : Bool = true
   self.update_candidate.v = Some(u)
   if (self.sys.app_version)() <= 0 {
     self.update_polling.v = false
-    self.update.set(UpdateUiState::Failed("当前为开发构建，不支持自动更新，请使用正式安装包", Some(u)))
+    self.set_update_state(UpdateUiState::Failed("当前为开发构建，不支持自动更新，请使用正式安装包", Some(u)))
     return
   }
-  self.update.set(UpdateUiState::Downloading(u, 0))
+  self.set_update_state(UpdateUiState::Downloading(u, 0))
   (self.sys.update_fetch)(u.url, u.sha256, u.size.to_double(), u.file, now, "")
   self.start_update_polling()
 }
@@ -1319,19 +1380,19 @@ pub fn Kite::sync_update_state(self : Kite) -> Unit {
       match st.phase {
         updater::UpdatePhase::Failed => {
           self.update_polling.v = false
-          self.update.set(UpdateUiState::Failed(update_error_label(st.error), Some(u)))
+          self.set_update_state(UpdateUiState::Failed(update_error_label(st.error), Some(u)))
         }
         updater::UpdatePhase::Installing => {
           if hostapi::now() - self.update_installing_since_ms.v >= UPDATE_INSTALL_TIMEOUT_MS {
             self.update_polling.v = false
-            self.update.set(UpdateUiState::Failed("安装未完成，请重试或手动下载更新", Some(u)))
+            self.set_update_state(UpdateUiState::Failed("安装未完成，请重试或手动下载更新", Some(u)))
           }
         }
         _ => {
           if st.phase == updater::UpdatePhase::Idle ||
              hostapi::now() - self.update_installing_since_ms.v >= UPDATE_INSTALL_TIMEOUT_MS {
             self.update_polling.v = false
-            self.update.set(UpdateUiState::Failed("安装未完成，请重试或手动下载更新", Some(u)))
+            self.set_update_state(UpdateUiState::Failed("安装未完成，请重试或手动下载更新", Some(u)))
           }
         }
       }
@@ -1342,24 +1403,24 @@ pub fn Kite::sync_update_state(self : Kite) -> Unit {
   match st.phase {
     updater::UpdatePhase::Waiting | updater::UpdatePhase::Downloading | updater::UpdatePhase::Retrying =>
       match self.update_candidate.v {
-        Some(u) => self.update.set(UpdateUiState::Downloading(u, st.percent))
+        Some(u) => self.set_update_state(UpdateUiState::Downloading(u, st.percent))
         None => ()
       }
     updater::UpdatePhase::Ready => {
       self.update_polling.v = false
       match self.update_candidate.v {
-        Some(u) => self.update.set(UpdateUiState::Ready(u))
+        Some(u) => self.set_update_state(UpdateUiState::Ready(u))
         None => ()
       }
     }
     updater::UpdatePhase::Installing =>
       match self.update_candidate.v {
-        Some(u) => self.update.set(UpdateUiState::Installing(u))
+        Some(u) => self.set_update_state(UpdateUiState::Installing(u))
         None => ()
       }
     updater::UpdatePhase::Failed => {
       self.update_polling.v = false
-      self.update.set(UpdateUiState::Failed(update_error_label(st.error), self.update_candidate.v))
+      self.set_update_state(UpdateUiState::Failed(update_error_label(st.error), self.update_candidate.v))
     }
     updater::UpdatePhase::Idle | updater::UpdatePhase::Asking =>
       self.update_polling.v = false
@@ -1369,7 +1430,7 @@ pub fn Kite::sync_update_state(self : Kite) -> Unit {
 pub fn Kite::apply_update(self : Kite) -> Unit {
   match self.update.get() {
     UpdateUiState::Ready(u) => {
-      self.update.set(UpdateUiState::Installing(u))
+      self.set_update_state(UpdateUiState::Installing(u))
       self.update_installing_since_ms.v = hostapi::now()
       (self.sys.update_apply)("已更新至最新版")
       self.sync_update_state()
@@ -1922,6 +1983,8 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
     Ev::Apps(text) => {
       let apps = apps_of_text(text)
       self.apps.set(apps)
+      self.apps_loaded_at_ms.v = Some(hostapi::now())
+      self.apps_loading.v = false
       if self.notice.get() == "正在重新载入应用…" {
         self.notice.set("已载入 \{apps.length()} 个应用")
       }
