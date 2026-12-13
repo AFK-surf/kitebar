@@ -19,6 +19,14 @@ on:
         description: Sign, notarize, generate signed manifests, and publish GitHub Release
         default: false
         type: boolean
+      platforms:
+        description: Platforms to build and publish
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
 
 permissions:
   contents: read
@@ -40,6 +48,8 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       build: ${{ steps.resolve.outputs.build }}
       publish: ${{ steps.resolve.outputs.publish }}
+      build_mac: ${{ steps.resolve.outputs.build_mac }}
+      build_win: ${{ steps.resolve.outputs.build_win }}
       mac_archive: ${{ steps.resolve.outputs.mac_archive }}
       win_archive: ${{ steps.resolve.outputs.win_archive }}
     steps:
@@ -54,6 +64,7 @@ jobs:
           IN_VERSION: ${{ inputs.version }}
           IN_BUILD: ${{ inputs.build }}
           IN_PUBLISH: ${{ inputs.publish }}
+          IN_PLATFORMS: ${{ inputs.platforms }}
         run: |
           import json, os, re, subprocess
 
@@ -65,10 +76,17 @@ jobs:
               version = tag[1:]
               raw_build = ""
               publish = "true"
+              build_mac = "true"
+              build_win = "true"
           else:
               version = os.environ["IN_VERSION"].strip()
               raw_build = os.environ.get("IN_BUILD", "").strip()
               publish = "true" if os.environ.get("IN_PUBLISH", "").lower() == "true" else "false"
+              platforms = (os.environ.get("IN_PLATFORMS") or "all").strip().lower()
+              if platforms not in ("all", "windows", "macos"):
+                  raise SystemExit(f"Unsupported platforms input: {platforms!r}")
+              build_mac = "true" if platforms in ("all", "macos") else "false"
+              build_win = "true" if platforms in ("all", "windows") else "false"
 
           m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
           if not m:
@@ -87,8 +105,15 @@ jobs:
               if build < 1000:
                   raise SystemExit(f"Computed build must be >= 1000: {build}")
 
-          # Enforce strict monotonicity against the latest published GitHub Release (if any).
+          # Enforce strict monotonicity against the latest published GitHub Release (if any)
+          # for only the platform manifest(s) targeted by this run.
           # Authenticate with GH_TOKEN so private repos are readable; only HTTP 404 (no prior release) skips.
+          target_manifests = []
+          if build_mac == "true":
+              target_manifests.append("latest-macos-arm64.json")
+          if build_win == "true":
+              target_manifests.append("latest-windows-x64.json")
+
           repo = os.environ["GITHUB_REPOSITORY"]
           latest_proc = subprocess.run(
               ["gh", "api", f"repos/{repo}/releases/latest"],
@@ -99,7 +124,7 @@ jobs:
           if latest_proc.returncode == 0:
               rel = json.loads(latest_proc.stdout)
               checked = []
-              for target_name in ("latest-macos-arm64.json", "latest-windows-x64.json"):
+              for target_name in target_manifests:
                   for asset in rel.get("assets", []):
                       if asset.get("name") == target_name:
                           asset_api = asset.get("url", "")
@@ -119,7 +144,7 @@ jobs:
                                   )
                               checked.append(f"{target_name}={prev_build}")
                           break
-              print(f"Verified monotonic build {build} > previous ({', '.join(checked) or 'no manifests'})")
+              print(f"Verified monotonic build {build} > previous ({', '.join(checked) or 'no matching manifests'})")
           elif "404" in latest_proc.stderr or "Not Found" in latest_proc.stderr:
               print("No prior published release found (HTTP 404); skipping previous build comparison")
           else:
@@ -132,11 +157,14 @@ jobs:
               fh.write(f"version={version}\n")
               fh.write(f"build={build}\n")
               fh.write(f"publish={publish}\n")
+              fh.write(f"build_mac={build_mac}\n")
+              fh.write(f"build_win={build_win}\n")
               fh.write(f"mac_archive={mac_archive}\n")
               fh.write(f"win_archive={win_archive}\n")
 
   build-mac:
     needs: meta
+    if: needs.meta.outputs.build_mac == 'true'
     runs-on: macos-15
     environment: ios-testflight
     timeout-minutes: 15
@@ -264,6 +292,7 @@ jobs:
 
   build-win:
     needs: meta
+    if: needs.meta.outputs.build_win == 'true'
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
@@ -312,13 +341,16 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-win
-          path: kitebar/out/${{ needs.meta.outputs.win_archive }}
+          path: |
+            kitebar/out/${{ needs.meta.outputs.win_archive }}
+            kitebar/out/windows/invar-updater.exe
           if-no-files-found: error
           compression-level: 0
 
   publish:
     needs: [meta, build-mac, build-win]
-    runs-on: macos-15
+    if: ${{ !cancelled() && needs.meta.result == 'success' && (needs.meta.outputs.build_mac != 'true' || needs.build-mac.result == 'success') && (needs.meta.outputs.build_win != 'true' || needs.build-win.result == 'success') }}
+    runs-on: ${{ needs.meta.outputs.build_mac == 'true' && 'macos-15' || 'windows-2025' }}
     environment: ios-testflight
     permissions:
       contents: write
@@ -329,11 +361,13 @@ jobs:
           persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: needs.meta.outputs.build_mac == 'true'
         with:
           name: release-mac
           path: dist/mac
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: needs.meta.outputs.build_win == 'true'
         with:
           name: release-win
           path: dist/win
@@ -344,17 +378,37 @@ jobs:
           PUBLISH: ${{ needs.meta.outputs.publish }}
           VERSION: ${{ needs.meta.outputs.version }}
           BUILD: ${{ needs.meta.outputs.build }}
+          BUILD_MAC: ${{ needs.meta.outputs.build_mac }}
+          BUILD_WIN: ${{ needs.meta.outputs.build_win }}
           MAC_ARCHIVE: ${{ needs.meta.outputs.mac_archive }}
           WIN_ARCHIVE: ${{ needs.meta.outputs.win_archive }}
           KITEBAR_SIGN_KEY: ${{ secrets.KITEBAR_SIGN_KEY }}
         run: |
           set -euo pipefail
-          helper=$(find dist/mac -name invar-updater -type f | head -n 1)
-          chmod +x "$helper"
-          mac_zip=$(find dist/mac -name "$MAC_ARCHIVE" -type f | head -n 1)
-          win_zip=$(find dist/win -name "$WIN_ARCHIVE" -type f | head -n 1)
-          test -f "$mac_zip"
-          test -f "$win_zip"
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PY=python3
+          elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "::error::Python interpreter not found"
+            exit 1
+          fi
+
+          if [ "$BUILD_MAC" = "true" ]; then
+            helper=$(find dist/mac -name invar-updater -type f | head -n 1)
+            test -n "$helper" && test -f "$helper"
+            chmod +x "$helper"
+            mac_zip=$(find dist/mac -name "$MAC_ARCHIVE" -type f | head -n 1)
+            test -n "$mac_zip" && test -f "$mac_zip"
+          else
+            helper=$(find dist/win -name invar-updater.exe -type f | head -n 1)
+            test -n "$helper" && test -f "$helper"
+          fi
+
+          if [ "$BUILD_WIN" = "true" ]; then
+            win_zip=$(find dist/win -name "$WIN_ARCHIVE" -type f | head -n 1)
+            test -n "$win_zip" && test -f "$win_zip"
+          fi
 
           if [ -z "${KITEBAR_SIGN_KEY:-}" ]; then
             if [ "$PUBLISH" = "true" ]; then
@@ -368,39 +422,44 @@ jobs:
           fi
 
           mkdir -p dist/release
-          cp "$mac_zip" "dist/release/$MAC_ARCHIVE"
-          cp "$win_zip" "dist/release/$WIN_ARCHIVE"
-
-          python3 scripts/sign_release.py \
-            --kind macos-arm64 --version "$VERSION" --build "$BUILD" \
-            --artifact "dist/release/$MAC_ARCHIVE" \
-            --out dist/release/latest-macos-arm64.json
-
-          python3 scripts/sign_release.py \
-            --kind windows-x64 --version "$VERSION" --build "$BUILD" \
-            --artifact "dist/release/$WIN_ARCHIVE" \
-            --out dist/release/latest-windows-x64.json
+          if [ "$BUILD_MAC" = "true" ]; then
+            cp "$mac_zip" "dist/release/$MAC_ARCHIVE"
+            "$PY" scripts/sign_release.py \
+              --kind macos-arm64 --version "$VERSION" --build "$BUILD" \
+              --artifact "dist/release/$MAC_ARCHIVE" \
+              --out dist/release/latest-macos-arm64.json
+          fi
+          if [ "$BUILD_WIN" = "true" ]; then
+            cp "$win_zip" "dist/release/$WIN_ARCHIVE"
+            "$PY" scripts/sign_release.py \
+              --kind windows-x64 --version "$VERSION" --build "$BUILD" \
+              --artifact "dist/release/$WIN_ARCHIVE" \
+              --out dist/release/latest-windows-x64.json
+          fi
 
           # Drop signing key from environment before invoking external verifiers.
           unset KITEBAR_SIGN_KEY
           "$helper" --version
 
           # Cross-verify with both Python verifier and native invar-updater binary (expiry enforced).
-          python3 scripts/sign_release.py --verify \
-            --manifest dist/release/latest-macos-arm64.json \
-            --pubkey "$KITEBAR_UPDATE_PUBKEY" --kind macos-arm64
-          python3 scripts/sign_release.py --verify \
-            --manifest dist/release/latest-windows-x64.json \
-            --pubkey "$KITEBAR_UPDATE_PUBKEY" --kind windows-x64
-
-          "$helper" verify-manifest \
-            --manifest dist/release/latest-macos-arm64.json \
-            --kind macos-arm64 --keys "$KITEBAR_UPDATE_PUBKEY" \
-            --current-build 0 --current-version 0.0.0
-          "$helper" verify-manifest \
-            --manifest dist/release/latest-windows-x64.json \
-            --kind windows-x64 --keys "$KITEBAR_UPDATE_PUBKEY" \
-            --current-build 0 --current-version 0.0.0
+          if [ "$BUILD_MAC" = "true" ]; then
+            "$PY" scripts/sign_release.py --verify \
+              --manifest dist/release/latest-macos-arm64.json \
+              --pubkey "$KITEBAR_UPDATE_PUBKEY" --kind macos-arm64
+            "$helper" verify-manifest \
+              --manifest dist/release/latest-macos-arm64.json \
+              --kind macos-arm64 --keys "$KITEBAR_UPDATE_PUBKEY" \
+              --current-build 0 --current-version 0.0.0
+          fi
+          if [ "$BUILD_WIN" = "true" ]; then
+            "$PY" scripts/sign_release.py --verify \
+              --manifest dist/release/latest-windows-x64.json \
+              --pubkey "$KITEBAR_UPDATE_PUBKEY" --kind windows-x64
+            "$helper" verify-manifest \
+              --manifest dist/release/latest-windows-x64.json \
+              --kind windows-x64 --keys "$KITEBAR_UPDATE_PUBKEY" \
+              --current-build 0 --current-version 0.0.0
+          fi
 
       - name: Publish GitHub Release
         if: needs.meta.outputs.publish == 'true'
@@ -408,24 +467,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.meta.outputs.version }}
-          MAC_ARCHIVE: ${{ needs.meta.outputs.mac_archive }}
-          WIN_ARCHIVE: ${{ needs.meta.outputs.win_archive }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/release/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::No release assets found in dist/release/"
+            exit 1
+          fi
           tag="v$VERSION"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" --clobber \
-              "dist/release/$MAC_ARCHIVE" \
-              "dist/release/$WIN_ARCHIVE" \
-              dist/release/latest-macos-arm64.json \
-              dist/release/latest-windows-x64.json
+            gh release upload "$tag" --clobber "${assets[@]}"
           else
             gh release create "$tag" \
               --target "${{ github.sha }}" \
               --title "Kitebar $tag" \
               --generate-notes \
-              "dist/release/$MAC_ARCHIVE" \
-              "dist/release/$WIN_ARCHIVE" \
-              dist/release/latest-macos-arm64.json \
-              dist/release/latest-windows-x64.json
+              "${assets[@]}"
           fi
