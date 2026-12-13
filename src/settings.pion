@@ -1,5 +1,6 @@
-// Kitebar's settings: what is kept between runs (hotkeys, web quick links, use history, the clipboard switch), as the
-// UTF-8 JSON text `desktop::load_settings` / `save_settings` keep. Never any clipboard content.
+// Kitebar's settings: what is kept between runs (hotkeys, web quick links, use history, theme, explicitly pinned
+// plain-text clips, and the clipboard switch), as the UTF-8 JSON text `desktop::load_settings` / `save_settings` keep.
+// Regular clipboard history stays in memory only and is never written to disk.
 
 import "codec"
 import "collections"
@@ -22,6 +23,14 @@ pub struct Use {
   last : Int
 }
 
+/// A pinned clipboard entry explicitly saved by the user (plain text only, bounded).
+#derive(Eq)
+pub struct PinnedClip {
+  pub id : String
+  pub text : String
+  pub source : String
+}
+
 #derive(Eq)
 pub struct Settings {
   launcher_key : String
@@ -29,10 +38,38 @@ pub struct Settings {
   links : Array[Link]
   favorites : Array[String]
   uses : Array[Use]
+  pinned_clips : Array[PinnedClip]
+  theme : String
   clip_on : Bool
   auto_update : Bool
   seq : Int
   next_link : Int
+}
+
+pub let pinned_clips_cap : Int = 30
+
+pub let pinned_clip_text_cap : Int = 4096
+
+pub fn normalize_theme(mode : String) -> String {
+  match mode {
+    "light" => "light"
+    "dark" => "dark"
+    _ => "system"
+  }
+}
+
+pub fn truncate_utf8(s : String, max_bytes : Int) -> String {
+  if max_bytes <= 0 {
+    return ""
+  }
+  if s.length() <= max_bytes {
+    return s
+  }
+  let mut end = max_bytes
+  while end > 0 && (s.code_unit_at(end) & 0xC0) == 0x80 {
+    end -= 1
+  }
+  s.slice(0, end)
 }
 
 pub let default_launcher_key : String = "Ctrl+Alt+Space"
@@ -58,6 +95,8 @@ pub fn default_settings() -> Settings {
     links: default_links(),
     favorites: [],
     uses: [],
+    pinned_clips: [],
+    theme: "system",
     clip_on: false,
     auto_update: true,
     seq: 0,
@@ -152,12 +191,45 @@ pub fn parse_settings(text : String) -> Settings {
     }
     _ => ()
   }
+  let pinned_clips : Array[PinnedClip] = []
+  match o.get("pinned_clips") {
+    Some(codec::Json::Array(xs)) => {
+      let seen_text : Map[String, Bool] = Map::new()
+      let seen_id : Map[String, Bool] = Map::new()
+      for x in xs {
+        if pinned_clips.length() >= pinned_clips_cap {
+          break
+        }
+        match x {
+          codec::Json::Object(p) => {
+            let text = truncate_utf8(jstr(p, "text", ""), pinned_clip_text_cap)
+            if text != "" && !seen_text.contains(text) {
+              let mut id = jstr(p, "id", "")
+              if id == "" || seen_id.contains(id) {
+                id = "p\{pinned_clips.length() + 1}"
+                while seen_id.contains(id) {
+                  id = id + "_"
+                }
+              }
+              seen_text.set(text, true)
+              seen_id.set(id, true)
+              pinned_clips.push(PinnedClip::{ id, text, source: jstr(p, "source", "") })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
   Settings::{
     favorites,
     launcher_key: jstr(o, "launcher_key", d.launcher_key),
     clip_key: jstr(o, "clip_key", d.clip_key),
     links,
     uses,
+    pinned_clips,
+    theme: normalize_theme(jstr(o, "theme", "system")),
     clip_on: jbool(o, "clip_on", false),
     auto_update: jbool(o, "auto_update", true),
     seq: jint(o, "seq", 0),
@@ -177,6 +249,7 @@ pub fn settings_text(s : Settings) -> String {
   m.set("clip_key", codec::Json::string(s.clip_key))
   m.set("clip_on", codec::Json::boolean(s.clip_on))
   m.set("auto_update", codec::Json::boolean(s.auto_update))
+  m.set("theme", codec::Json::string(normalize_theme(s.theme)))
   m.set("seq", num(s.seq))
   m.set("next_link", num(s.next_link))
   let links : Array[codec::Json] = []
@@ -203,6 +276,21 @@ pub fn settings_text(s : Settings) -> String {
     uses.push(codec::Json::object(um))
   }
   m.set("uses", codec::Json::array(uses))
+  let pinned : Array[codec::Json] = []
+  for p in s.pinned_clips {
+    if pinned.length() >= pinned_clips_cap {
+      break
+    }
+    let text = truncate_utf8(p.text, pinned_clip_text_cap)
+    if text != "" {
+      let pm : collections::OrderedMap[String, codec::Json] = collections::ordered_map_new()
+      pm.set("id", codec::Json::string(p.id))
+      pm.set("text", codec::Json::string(text))
+      pm.set("source", codec::Json::string(p.source))
+      pinned.push(codec::Json::object(pm))
+    }
+  }
+  m.set("pinned_clips", codec::Json::array(pinned))
   codec::Json::object(m).stringify()
 }
 
@@ -267,8 +355,57 @@ pub fn settings_without_link(s : Settings, id : String) -> Settings {
   Settings::{ ..s, links, uses, favorites: remove_word(s.favorites, "link:" + id) }
 }
 
+pub fn settings_pin_clip(s : Settings, text : String, source : String) -> Settings {
+  let clean = truncate_utf8(text, pinned_clip_text_cap)
+  if clean == "" {
+    return s
+  }
+  let mut keep_id = ""
+  let rest : Array[PinnedClip] = []
+  let used_ids : Map[String, Bool] = Map::new()
+  for p in s.pinned_clips {
+    if p.text == clean {
+      if keep_id == "" {
+        keep_id = p.id
+      }
+    } else {
+      used_ids.set(p.id, true)
+      rest.push(p)
+    }
+  }
+  if keep_id == "" {
+    let mut n = s.pinned_clips.length() + 1
+    keep_id = "p\{n}"
+    while used_ids.contains(keep_id) {
+      n += 1
+      keep_id = "p\{n}"
+    }
+  }
+  let pinned_clips : Array[PinnedClip] = [PinnedClip::{ id: keep_id, text: clean, source }]
+  for p in rest {
+    if pinned_clips.length() >= pinned_clips_cap {
+      break
+    }
+    pinned_clips.push(p)
+  }
+  Settings::{ ..s, pinned_clips }
+}
+
+pub fn settings_unpin_clip(s : Settings, id : String) -> Settings {
+  let pinned_clips : Array[PinnedClip] = []
+  for p in s.pinned_clips {
+    if p.id != id {
+      pinned_clips.push(p)
+    }
+  }
+  Settings::{ ..s, pinned_clips }
+}
+
 // Only catalog entries have persistent identities. A typed path, a clip and a link invocation do not.
 fn stable_id(id : String) -> Bool {
   (id.starts_with("app:") && id.length() > 4) || (id.starts_with("link:") && id.length() > 5) ||
-    ["cmd:clips", "cmd:new-link", "cmd:links", "cmd:settings", "cmd:check-update", "cmd:reload", "cmd:quit"].contains(id)
+    [
+      "cmd:clips", "cmd:new-link", "cmd:links", "cmd:settings", "cmd:check-update", "cmd:reload", "cmd:quit",
+      "cmd:lock-screen", "cmd:sleep", "cmd:empty-trash", "cmd:open-downloads", "cmd:open-desktop",
+    ].contains(id)
 }

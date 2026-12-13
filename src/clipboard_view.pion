@@ -47,7 +47,13 @@ fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
     slot.fixed(22.0, 22.0)
     slot.pick(fn() {
       let row = r()
-      if row.tag == clip_type_label("color") { "color" } else { row.icon }
+      if row.hint == "color" || row.tag == clip_type_label("color") {
+        "color"
+      } else if row.id.starts_with("pin:") {
+        "pin"
+      } else {
+        row.icon
+      }
     }, fn(tile : view::View, kind : String) {
       tile.fixed(22.0, 22.0).radius(4.0).clips(true)
         .align_items(view::Along::Middle).lies_along(view::Lies::Middle)
@@ -57,6 +63,10 @@ fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
             .edge(fn() { (1.0, if ui::tree_theme().dark { 0xFFFFFFAAL } else { 0x00000033L }) })
         }
         "image" => clip_picture(tile, k, fn() { r().image }, small=true)
+        "pin" => {
+          tile.ground(fn() { pal().cap })
+          glyph_node(tile, "pin", size=14.0, ink=fn() { pal().accent }) |> ignore
+        }
         _ => {
           tile.ground(fn() { pal().cap })
           glyph_node(tile, if kind == "link" { "link" } else { "file" }, size=16.0, ink=fn() { pal().ink }) |> ignore
@@ -87,11 +97,41 @@ fn clip_picture(v : view::View, k : Kite, key : () -> String, small~ : Bool = fa
   }, at_once=true)
 }
 
+fn clip_filter_bar(parent : view::View, k : Kite) -> Unit {
+  parent.box(fn(bar : view::View) {
+    bar.row(true).rigid().padding((8.0, 4.0, 8.0, 0.0)).gap(4.0).align_items(view::Along::Middle)
+    for kind in clip_types() {
+      let label = clip_filter_pill_label(kind)
+      bar.box(fn(pill : view::View) {
+        let active = fn() { k.clip_type.get() == kind }
+        pill.fill().min_width(0.0).height(24.0).radius(6.0)
+          .lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+          .ground(fn() {
+            if active() { pal().bar } else if pill.pointed() { pal().tile } else { 0L }
+          })
+          .edge(fn() {
+            (1.0, if active() { pal().cap_edge } else { 0L })
+          })
+          .says(fn() { Some(view::said(view::Role::Button, label="筛选：" + label, selected=active())) })
+          .on_press(fn() { k.set_clip_type(kind) })
+        pill.box(fn(w : view::View) {
+          w.words(label, look=look(11.0, weight=500))
+            .ink(fn() { if active() { pal().ink } else { pal().muted } })
+        })
+      })
+    }
+  })
+}
+
 fn clip_split(v : view::View, k : Kite) -> Unit {
   v.row(true)
   v.box(fn(left : view::View) {
     left.width(284.0).rigid().clips(true)
-    list(left, k)
+    clip_filter_bar(left, k)
+    left.pick(fn() { k.rows.get().length() == 0 }, fn(body : view::View, is_empty : Bool) {
+      body.fill()
+      if is_empty { empty(body, k) } else { list(body, k) }
+    }, at_once=true)
   })
   v.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
   // Native deduplication preserves the id but replaces the source. The
@@ -99,6 +139,17 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
   v.pick(fn() { k.preview_row() }, fn(right : view::View, selection : Option[Row]) {
     right.fill().clips(true)
     let key = match selection { Some(row) => row.id, None => "" }
+    if key.starts_with("pin:") {
+      let pid = key.slice(4, key.length())
+      for p in signals::untracked(fn() { k.settings.get().pinned_clips }) {
+        if p.id == pid {
+          let c = desktop::Clip::{ id: 0, text: p.text, source: p.source, image: false }
+          clip_detail(right, k, key, c, pinned=true)
+          break
+        }
+      }
+      return
+    }
     if !key.starts_with("clip:") { return }
     let id = digits(key.slice(5, key.length()))
     for c in signals::untracked(fn() { k.clips.get() }) {
@@ -110,11 +161,12 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
   }, at_once=true)
 }
 
-fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip) -> Unit {
+fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pinned~ : Bool = false) -> Unit {
   let kind = clip_kind(c)
+  let type_val = if pinned { "置顶（\{clip_type_label(kind)}）" } else { clip_type_label(kind) }
   let info : Array[(String, String)] = [
     ("来源", if c.source == "" { "未知" } else { c.source }),
-    ("类型", clip_type_label(kind)),
+    ("类型", type_val),
   ]
   right.box(fn(preview : view::View) {
     preview.fill().clips(true)

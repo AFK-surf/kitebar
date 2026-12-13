@@ -35,7 +35,7 @@ test "clipboard view changes the detail by clip identity and clears it with empt
   k.open_page(Page::Clips)
   let t = panel_tester(k, dark=true)
   let first = t.get(view::Role::Button, label="首行").rect
-  debug_assert(first == (8.0, 97.0, 268.0, 38.0), "left list at \{first.0},\{first.1} \{first.2}x\{first.3}")
+  debug_assert(first == (8.0, 119.0, 268.0, 38.0), "left list at \{first.0},\{first.1} \{first.2}x\{first.3}")
   debug_assert(t.find("记事本").is_some() && t.find("字符数").is_some(), "source and counts")
   t.assert_ui_craft()
   let info = t.find("信息")

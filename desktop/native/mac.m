@@ -2,6 +2,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <ImageIO/ImageIO.h>
 #import <ServiceManagement/ServiceManagement.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
@@ -559,6 +560,97 @@ static int copy_text(NSPasteboard *pb, const char *s, int n) {
 int kb_copy_text(const char *s, int n) {
   if (n <= 0) { cancel_paste(); return 0; }
   return copy_text(NSPasteboard.generalPasteboard, s, n);
+}
+
+int kb_put_text(const char *s, int n, int paste) {
+  @autoreleasepool {
+    if (attempt.written) cancel_paste();
+    if (!s || n <= 0 || n > KB_MAX_ENTRY || memchr(s, 0, n) || !utf8(s, n)) {
+      cancel_paste();
+      return 0;
+    }
+    Clip *c = new_clip(NULL);
+    int result = c && add_part(c, KB_FMT_TEXT, s, n) ? restore(NSPasteboard.generalPasteboard, c, 1, paste) : 0;
+    drop(c);
+    if (result != 3) cancel_paste();
+    return result;
+  }
+}
+
+Blob *kb_format_unix_local(int64_t secs) {
+  if (secs < 0 || secs > 253402300799LL) return NULL;
+  time_t t = (time_t)secs;
+  struct tm lt;
+  if (!localtime_r(&t, &lt)) return NULL;
+  long off = lt.tm_gmtoff;
+  char sign = off < 0 ? '-' : '+';
+  long aoff = off < 0 ? -off : off;
+  long oh = aoff / 3600;
+  long om = (aoff % 3600) / 60;
+  char buf[64];
+  int n = snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d (UTC%c%02ld:%02ld)",
+                   lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                   lt.tm_hour, lt.tm_min, lt.tm_sec, sign, oh, om);
+  return (n > 0 && n < (int)sizeof(buf)) ? blob(buf, (size_t)n) : NULL;
+}
+
+static NSString *kb_known_folder_path(int which) {
+  NSSearchPathDirectory dir = which == 0 ? NSDownloadsDirectory : NSDesktopDirectory;
+  return NSSearchPathForDirectoriesInDomains(dir, NSUserDomainMask, YES).firstObject;
+}
+
+static void kb_spawn_async(NSString *launchPath, NSArray<NSString *> *args) {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @autoreleasepool {
+      NSTask *task = [NSTask new];
+      task.executableURL = [NSURL fileURLWithPath:launchPath];
+      task.arguments = args;
+      [task launchAndReturnError:nil];
+    }
+  });
+}
+
+int kb_system_action(const char *action, int n) {
+  @autoreleasepool {
+    if (!action || n <= 0 || n > 64 || memchr(action, 0, n)) return 0;
+    if (n == 4 && !memcmp(action, "lock", 4)) {
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+          void *h = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
+          typedef void (*sac_lock_fn)(void);
+          sac_lock_fn fn = h ? (sac_lock_fn)dlsym(h, "SACLockScreenImmediate") : NULL;
+          if (fn) {
+            fn();
+          } else {
+            NSTask *task = [NSTask new];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pmset"];
+            task.arguments = @[@"displaysleepnow"];
+            [task launchAndReturnError:nil];
+          }
+        }
+      });
+      return 1;
+    }
+    if (n == 5 && !memcmp(action, "sleep", 5)) {
+      kb_spawn_async(@"/usr/bin/pmset", @[@"sleepnow"]);
+      return 1;
+    }
+    if (n == 11 && !memcmp(action, "empty-trash", 11)) {
+      NSURL *trash = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@".Trash"] isDirectory:YES];
+      return [NSWorkspace.sharedWorkspace openURL:trash] ? 1 : 0;
+    }
+    if (n == 14 && !memcmp(action, "open-downloads", 14)) {
+      NSString *p = kb_known_folder_path(0);
+      if (!p.length) return 0;
+      return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:p isDirectory:YES]] ? 1 : 0;
+    }
+    if (n == 12 && !memcmp(action, "open-desktop", 12)) {
+      NSString *p = kb_known_folder_path(1);
+      if (!p.length) return 0;
+      return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:p isDirectory:YES]] ? 1 : 0;
+    }
+    return 0;
+  }
 }
 
 static BOOL kb_in_app_bundle(void) {

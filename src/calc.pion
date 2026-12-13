@@ -1,0 +1,901 @@
+// Pure-Pion inline calculator, radix converter, and Unix timestamp converter.
+// Zero external dependencies, bounded input length (256) and recursion depth (32).
+
+import "utf16"
+
+#derive(Eq)
+pub struct CalcResult {
+  pub display : String
+  pub copy_value : String
+  pub equation : String
+  pub subtitle : String
+  pub tag : String
+  pub icon : String
+}
+
+let calc_max_len : Int = 256
+
+let calc_max_depth : Int = 32
+
+let calc_pi : Double = 3.141592653589793
+
+let calc_e : Double = 2.718281828459045
+
+let calc_max_safe_double : Double = 1.0e15
+
+fn is_finite(x : Double) -> Bool {
+  x == x && x >= -calc_max_safe_double && x <= calc_max_safe_double
+}
+
+fn pad2(n : Int64) -> String {
+  if n < 10L { "0\{n}" } else { "\{n}" }
+}
+
+fn pad4(n : Int64) -> String {
+  if n < 10L {
+    "000\{n}"
+  } else if n < 100L {
+    "00\{n}"
+  } else if n < 1000L {
+    "0\{n}"
+  } else {
+    "\{n}"
+  }
+}
+
+/// Pure-Pion UTC formatter for deterministic tests and fallback.
+pub fn format_unix_utc(secs : Int64) -> String {
+  if secs < 0L || secs > 253402300799L {
+    return ""
+  }
+  let days = secs / 86400L
+  let rem = secs % 86400L
+  let hour = rem / 3600L
+  let min = (rem % 3600L) / 60L
+  let sec = rem % 60L
+  // Howard Hinnant's civil_from_days algorithm.
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = mp + (if mp < 10L { 3L } else { -9L })
+  let year = y + (if m <= 2L { 1L } else { 0L })
+  "\{pad4(year)}-\{pad2(m)}-\{pad2(d)} \{pad2(hour)}:\{pad2(min)}:\{pad2(sec)} (UTC+00:00)"
+}
+
+fn to_hex_upper(v : Int64) -> String {
+  if v == 0L {
+    return "0"
+  }
+  let digits = "0123456789ABCDEF"
+  let rev : Array[String] = []
+  let mut n = v
+  while n > 0L {
+    let d = (n & 15L).to_int()
+    rev.push(digits.slice(d, d + 1))
+    n = n >> 4
+  }
+  let sb = StringBuilder::new()
+  let mut i = rev.length() - 1
+  while i >= 0 {
+    sb.write_string(rev[i])
+    i -= 1
+  }
+  sb.to_string()
+}
+
+fn to_bin_str(v : Int64) -> String {
+  if v == 0L {
+    return "0"
+  }
+  let rev : Array[String] = []
+  let mut n = v
+  while n > 0L {
+    rev.push(if (n & 1L) != 0L { "1" } else { "0" })
+    n = n >> 1
+  }
+  let sb = StringBuilder::new()
+  let mut i = rev.length() - 1
+  while i >= 0 {
+    sb.write_string(rev[i])
+    i -= 1
+  }
+  sb.to_string()
+}
+
+fn parse_uint64_dec(s : String) -> Option[Int64] {
+  if s.length() == 0 || s.length() > 18 {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+  }
+  Some(v)
+}
+
+fn parse_uint64_hex(s : String) -> Option[Int64] {
+  if s.length() == 0 || s.length() > 15 {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return None
+    }
+    v = (v << 4) | d.to_int64()
+  }
+  Some(v)
+}
+
+fn parse_uint64_bin(s : String) -> Option[Int64] {
+  if s.length() == 0 || s.length() > 62 {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 48 {
+      v = v << 1
+    } else if c == 49 {
+      v = (v << 1) | 1L
+    } else {
+      return None
+    }
+  }
+  Some(v)
+}
+
+fn parse_any_uint(s : String) -> Option[Int64] {
+  let low = utf16::to_lower(s.trim())
+  if low.starts_with("0x") {
+    parse_uint64_hex(low.slice(2, low.length()))
+  } else if low.starts_with("0b") {
+    parse_uint64_bin(low.slice(2, low.length()))
+  } else {
+    parse_uint64_dec(low)
+  }
+}
+
+fn eval_unix_ts(t : String, format_ts : (Int64) -> String) -> Option[CalcResult] {
+  if t.length() != 10 && t.length() != 13 {
+    return None
+  }
+  let v = match parse_uint64_dec(t) {
+    Some(n) => n
+    None => return None
+  }
+  if t.length() == 10 {
+    if v < 1000000000L || v > 4102444800L {
+      return None
+    }
+    let raw = format_ts(v)
+    let formatted = if raw != "" { raw } else { format_unix_utc(v) }
+    if formatted == "" {
+      return None
+    }
+    return Some(CalcResult::{
+      display: formatted,
+      copy_value: formatted,
+      equation: "\{t} = \{formatted}",
+      subtitle: "Unix 时间戳（秒）",
+      tag: "换算",
+      icon: "clock",
+    })
+  }
+  if v < 1000000000000L || v > 4102444800000L {
+    return None
+  }
+  let secs = v / 1000L
+  let ms = v % 1000L
+  let raw = format_ts(secs)
+  let formatted = if raw != "" { raw } else { format_unix_utc(secs) }
+  if formatted == "" {
+    return None
+  }
+  let sub = if ms > 0L { "Unix 时间戳（毫秒，+\{ms}ms）" } else { "Unix 时间戳（毫秒）" }
+  Some(CalcResult::{
+    display: formatted,
+    copy_value: formatted,
+    equation: "\{t} = \{formatted}",
+    subtitle: sub,
+    tag: "换算",
+    icon: "clock",
+  })
+}
+
+fn split_words(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = -1
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ws = c == 32 || c == 9 || c == 10 || c == 13
+    if ws {
+      if start >= 0 {
+        out.push(s.slice(start, i))
+        start = -1
+      }
+    } else if start < 0 {
+      start = i
+    }
+  }
+  if start >= 0 {
+    out.push(s.slice(start, s.length()))
+  }
+  out
+}
+
+fn eval_radix(t : String) -> Option[CalcResult] {
+  let low = utf16::to_lower(t)
+  // Direct 0x... hex literal
+  if low.starts_with("0x") {
+    match parse_uint64_hex(low.slice(2, low.length())) {
+      Some(v) => {
+        let dec = "\{v}"
+        let bin = "0b" + to_bin_str(v)
+        return Some(CalcResult::{
+          display: dec,
+          copy_value: dec,
+          equation: "\{t} = \{dec}",
+          subtitle: "十六进制 → 十进制 · 二进制 \{bin}",
+          tag: "换算",
+          icon: "hash",
+        })
+      }
+      None => ()
+    }
+  }
+  // Direct 0b... binary literal
+  if low.starts_with("0b") {
+    match parse_uint64_bin(low.slice(2, low.length())) {
+      Some(v) => {
+        let dec = "\{v}"
+        let hex = "0x" + to_hex_upper(v)
+        return Some(CalcResult::{
+          display: dec,
+          copy_value: dec,
+          equation: "\{t} = \{dec}",
+          subtitle: "二进制 → 十进制 · 十六进制 \{hex}",
+          tag: "换算",
+          icon: "hash",
+        })
+      }
+      None => ()
+    }
+  }
+  let words = split_words(low)
+  // "hex 255" / "bin 42" / "dec 0xff"
+  if words.length() == 2 {
+    let cmd = words[0]
+    let arg = words[1]
+    if cmd == "hex" {
+      match parse_any_uint(arg) {
+        Some(v) => {
+          let hex = "0x" + to_hex_upper(v)
+          return Some(CalcResult::{
+            display: hex,
+            copy_value: hex,
+            equation: "\{t} = \{hex}",
+            subtitle: "十进制 \{v} → 十六进制",
+            tag: "换算",
+            icon: "hash",
+          })
+        }
+        None => ()
+      }
+    } else if cmd == "bin" {
+      match parse_any_uint(arg) {
+        Some(v) => {
+          let bin = "0b" + to_bin_str(v)
+          return Some(CalcResult::{
+            display: bin,
+            copy_value: bin,
+            equation: "\{t} = \{bin}",
+            subtitle: "十进制 \{v} → 二进制",
+            tag: "换算",
+            icon: "hash",
+          })
+        }
+        None => ()
+      }
+    }
+  }
+  // "255 to hex" / "42 to bin"
+  if words.length() == 3 && words[1] == "to" {
+    let arg = words[0]
+    let dst = words[2]
+    if dst == "hex" {
+      match parse_any_uint(arg) {
+        Some(v) => {
+          let hex = "0x" + to_hex_upper(v)
+          return Some(CalcResult::{
+            display: hex,
+            copy_value: hex,
+            equation: "\{t} = \{hex}",
+            subtitle: "十进制 \{v} → 十六进制",
+            tag: "换算",
+            icon: "hash",
+          })
+        }
+        None => ()
+      }
+    } else if dst == "bin" {
+      match parse_any_uint(arg) {
+        Some(v) => {
+          let bin = "0b" + to_bin_str(v)
+          return Some(CalcResult::{
+            display: bin,
+            copy_value: bin,
+            equation: "\{t} = \{bin}",
+            subtitle: "十进制 \{v} → 二进制",
+            tag: "换算",
+            icon: "hash",
+          })
+        }
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+// ---------------------------------------------------------------------------
+// Safe pure-Pion math helpers
+
+fn calc_sqrt(x : Double) -> Option[Double] {
+  if !(x == x) || x < 0.0 {
+    return None
+  }
+  if x == 0.0 {
+    return Some(0.0)
+  }
+  let mut g = if x > 1.0 { x * 0.5 } else { 1.0 }
+  for _i in 0..<64 {
+    let next = 0.5 * (g + x / g)
+    if (next - g).abs() <= 1.0e-15 * next.abs() {
+      g = next
+      break
+    }
+    g = next
+  }
+  if is_finite(g) { Some(g) } else { None }
+}
+
+fn calc_floor(x : Double) -> Double {
+  let i = x.to_int64().to_double()
+  if x < i { i - 1.0 } else { i }
+}
+
+fn calc_ceil(x : Double) -> Double {
+  let i = x.to_int64().to_double()
+  if x > i { i + 1.0 } else { i }
+}
+
+fn calc_round(x : Double) -> Double {
+  if x >= 0.0 { calc_floor(x + 0.5) } else { calc_ceil(x - 0.5) }
+}
+
+fn calc_trunc(x : Double) -> Double {
+  x.to_int64().to_double()
+}
+
+fn calc_ln(x : Double) -> Option[Double] {
+  if !(x > 0.0) {
+    return None
+  }
+  let mut m = x
+  let mut k = 0
+  while m >= 2.0 {
+    m = m * 0.5
+    k += 1
+  }
+  while m < 0.5 {
+    m = m * 2.0
+    k -= 1
+  }
+  let y = (m - 1.0) / (m + 1.0)
+  let y2 = y * y
+  let mut term = y
+  let mut sum = y
+  for i in 1..<32 {
+    term = term * y2
+    let add = term / (2 * i + 1).to_double()
+    sum = sum + add
+    if add.abs() < 1.0e-16 {
+      break
+    }
+  }
+  let ln2 = 0.6931471805599453
+  Some(2.0 * sum + k.to_double() * ln2)
+}
+
+fn calc_exp(x : Double) -> Option[Double] {
+  if x > 35.0 || x < -35.0 {
+    return None
+  }
+  let ln2 = 0.6931471805599453
+  let k = calc_round(x / ln2).to_int()
+  let r = x - k.to_double() * ln2
+  let mut term = 1.0
+  let mut sum = 1.0
+  for i in 1..<40 {
+    term = term * r / i.to_double()
+    sum = sum + term
+    if term.abs() < 1.0e-16 {
+      break
+    }
+  }
+  let mut scale = 1.0
+  let mut steps = if k >= 0 { k } else { -k }
+  while steps > 0 {
+    scale = if k >= 0 { scale * 2.0 } else { scale * 0.5 }
+    steps -= 1
+  }
+  let res = sum * scale
+  if is_finite(res) { Some(res) } else { None }
+}
+
+fn calc_pow(base : Double, exp : Double) -> Option[Double] {
+  if !is_finite(base) || !is_finite(exp) {
+    return None
+  }
+  if exp == 0.0 {
+    return Some(1.0)
+  }
+  if base == 0.0 {
+    return if exp > 0.0 { Some(0.0) } else { None }
+  }
+  let rounded = calc_round(exp)
+  if (exp - rounded).abs() < 1.0e-12 && rounded.abs() <= 1024.0 {
+    let mut n = rounded.to_int()
+    let neg = n < 0
+    if neg {
+      n = -n
+    }
+    let mut acc = 1.0
+    let mut b = base
+    while n > 0 {
+      if (n & 1) != 0 {
+        acc = acc * b
+        if !is_finite(acc) {
+          return None
+        }
+      }
+      n = n >> 1
+      if n > 0 {
+        b = b * b
+        if !is_finite(b) {
+          return None
+        }
+      }
+    }
+    let res = if neg { 1.0 / acc } else { acc }
+    return if is_finite(res) { Some(res) } else { None }
+  }
+  if base < 0.0 {
+    return None
+  }
+  match calc_ln(base) {
+    Some(l) => calc_exp(exp * l)
+    None => None
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive descent expression parser
+
+struct Parser {
+  src : String
+  mut pos : Int
+  mut depth : Int
+  mut has_op : Bool
+  mut failed : Bool
+}
+
+fn Parser::skip_ws(self : Parser) -> Unit {
+  while self.pos < self.src.length() {
+    let c = self.src.code_unit_at(self.pos)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      self.pos += 1
+    } else {
+      break
+    }
+  }
+}
+
+fn Parser::peek(self : Parser) -> Int {
+  self.skip_ws()
+  if self.pos < self.src.length() { self.src.code_unit_at(self.pos) } else { -1 }
+}
+
+fn Parser::enter(self : Parser) -> Bool {
+  self.depth += 1
+  if self.depth > calc_max_depth {
+    self.failed = true
+    return false
+  }
+  true
+}
+
+fn Parser::leave(self : Parser) -> Unit {
+  self.depth -= 1
+}
+
+fn Parser::parse_expr(self : Parser) -> (Double, Bool) {
+  if self.failed || !self.enter() {
+    return (0.0, false)
+  }
+  let (lhs0, lhs_pct0) = self.parse_term()
+  let mut lhs = lhs0
+  let mut lhs_pct = lhs_pct0
+  while !self.failed {
+    let c = self.peek()
+    if c != 43 && c != 45 {
+      break
+    }
+    self.pos += 1
+    self.has_op = true
+    let (rhs, rhs_pct) = self.parse_term()
+    if self.failed {
+      break
+    }
+    let delta = if rhs_pct { lhs * rhs } else { rhs }
+    lhs = if c == 43 { lhs + delta } else { lhs - delta }
+    lhs_pct = false
+    if !is_finite(lhs) {
+      self.failed = true
+      break
+    }
+  }
+  self.leave()
+  (lhs, lhs_pct)
+}
+
+fn Parser::parse_term(self : Parser) -> (Double, Bool) {
+  if self.failed || !self.enter() {
+    return (0.0, false)
+  }
+  let (lhs0, lhs_pct0) = self.parse_unary()
+  let mut lhs = lhs0
+  let mut lhs_pct = lhs_pct0
+  while !self.failed {
+    let c = self.peek()
+    if c != 42 && c != 47 && c != 37 {
+      break
+    }
+    self.pos += 1
+    self.has_op = true
+    let (rhs, _rhs_pct) = self.parse_unary()
+    if self.failed {
+      break
+    }
+    if c == 42 {
+      lhs = lhs * rhs
+    } else if c == 47 {
+      if rhs == 0.0 {
+        self.failed = true
+        break
+      }
+      lhs = lhs / rhs
+    } else {
+      if rhs == 0.0 {
+        self.failed = true
+        break
+      }
+      let q = lhs / rhs
+      if !is_finite(q) {
+        self.failed = true
+        break
+      }
+      lhs = lhs - calc_trunc(q) * rhs
+    }
+    lhs_pct = false
+    if !is_finite(lhs) {
+      self.failed = true
+      break
+    }
+  }
+  self.leave()
+  (lhs, lhs_pct)
+}
+
+fn Parser::parse_unary(self : Parser) -> (Double, Bool) {
+  if self.failed || !self.enter() {
+    return (0.0, false)
+  }
+  let c = self.peek()
+  if c == 43 || c == 45 {
+    self.pos += 1
+    let (v, pct) = self.parse_unary()
+    self.leave()
+    let out = if c == 45 { -v } else { v }
+    return (out, pct)
+  }
+  let res = self.parse_power()
+  self.leave()
+  res
+}
+
+fn Parser::parse_power(self : Parser) -> (Double, Bool) {
+  if self.failed || !self.enter() {
+    return (0.0, false)
+  }
+  let (base, base_pct) = self.parse_postfix()
+  if !self.failed && self.peek() == 94 {
+    self.pos += 1
+    self.has_op = true
+    let (exp, _exp_pct) = self.parse_unary()
+    if !self.failed {
+      match calc_pow(base, exp) {
+        Some(v) => {
+          self.leave()
+          return (v, false)
+        }
+        None => self.failed = true
+      }
+    }
+    self.leave()
+    return (0.0, false)
+  }
+  self.leave()
+  (base, base_pct)
+}
+
+fn Parser::parse_postfix(self : Parser) -> (Double, Bool) {
+  if self.failed || !self.enter() {
+    return (0.0, false)
+  }
+  let mut v = self.parse_primary()
+  let mut is_pct = false
+  if !self.failed && self.peek() == 37 {
+    // Disambiguate postfix % from binary modulo %:
+    // If followed by another operand (digit, '.', '(', or letter), treat % as binary modulo!
+    let save = self.pos
+    self.pos += 1
+    let next = self.peek()
+    let starts_operand = (next >= 48 && next <= 57) || next == 46 || next == 40 ||
+      (next >= 65 && next <= 90) || (next >= 97 && next <= 122)
+    if starts_operand {
+      self.pos = save
+    } else {
+      self.has_op = true
+      v = v / 100.0
+      is_pct = true
+    }
+  }
+  self.leave()
+  (v, is_pct)
+}
+
+fn Parser::parse_primary(self : Parser) -> Double {
+  if self.failed || !self.enter() {
+    return 0.0
+  }
+  let c = self.peek()
+  if c == 40 {
+    self.pos += 1
+    let (v, _pct) = self.parse_expr()
+    if !self.failed && self.peek() == 41 {
+      self.pos += 1
+      self.leave()
+      return v
+    }
+    self.failed = true
+    self.leave()
+    return 0.0
+  }
+  if (c >= 48 && c <= 57) || c == 46 {
+    let v = self.parse_number()
+    self.leave()
+    return v
+  }
+  if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+    let start = self.pos
+    while self.pos < self.src.length() {
+      let ch = self.src.code_unit_at(self.pos)
+      if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) {
+        self.pos += 1
+      } else {
+        break
+      }
+    }
+    let name = utf16::to_lower(self.src.slice(start, self.pos))
+    if self.peek() == 40 {
+      self.pos += 1
+      let (arg, _pct) = self.parse_expr()
+      if self.failed || self.peek() != 41 {
+        self.failed = true
+        self.leave()
+        return 0.0
+      }
+      self.pos += 1
+      self.has_op = true
+      let out = match name {
+        "sqrt" =>
+          match calc_sqrt(arg) {
+            Some(v) => v
+            None => {
+              self.failed = true
+              0.0
+            }
+          }
+        "abs" => arg.abs()
+        "round" => calc_round(arg)
+        "floor" => calc_floor(arg)
+        "ceil" => calc_ceil(arg)
+        _ => {
+          self.failed = true
+          0.0
+        }
+      }
+      self.leave()
+      return out
+    }
+    let out = match name {
+      "pi" => calc_pi
+      "e" => calc_e
+      _ => {
+        self.failed = true
+        0.0
+      }
+    }
+    self.leave()
+    return out
+  }
+  self.failed = true
+  self.leave()
+  0.0
+}
+
+fn Parser::parse_number(self : Parser) -> Double {
+  let mut int_part = 0.0
+  let mut digits = 0
+  while self.pos < self.src.length() {
+    let c = self.src.code_unit_at(self.pos)
+    if c >= 48 && c <= 57 {
+      int_part = int_part * 10.0 + (c - 48).to_double()
+      digits += 1
+      self.pos += 1
+      if !is_finite(int_part) {
+        self.failed = true
+        return 0.0
+      }
+    } else {
+      break
+    }
+  }
+  let mut frac_part = 0.0
+  let mut scale = 0.1
+  if self.pos < self.src.length() && self.src.code_unit_at(self.pos) == 46 {
+    self.pos += 1
+    while self.pos < self.src.length() {
+      let c = self.src.code_unit_at(self.pos)
+      if c >= 48 && c <= 57 {
+        frac_part = frac_part + (c - 48).to_double() * scale
+        scale = scale * 0.1
+        digits += 1
+        self.pos += 1
+      } else {
+        break
+      }
+    }
+  }
+  if digits == 0 {
+    self.failed = true
+    return 0.0
+  }
+  let total = int_part + frac_part
+  if !is_finite(total) {
+    self.failed = true
+    return 0.0
+  }
+  total
+}
+
+fn format_calc_number(v : Double) -> Option[String] {
+  if !is_finite(v) {
+    return None
+  }
+  let neg = v < 0.0
+  let av = v.abs()
+  // Clean near-zero and near-integer floating-point noise (e.g. 0.1 + 0.2).
+  let rounded_int = calc_round(av)
+  if (av - rounded_int).abs() < 1.0e-10 {
+    let iv = rounded_int.to_int64()
+    if iv == 0L {
+      return Some("0")
+    }
+    return Some(if neg { "-\{iv}" } else { "\{iv}" })
+  }
+  let ip_d = calc_floor(av)
+  let mut ip = ip_d.to_int64()
+  let frac_d = (av - ip_d) * 1.0e10
+  let mut frac = calc_round(frac_d).to_int64()
+  if frac >= 10000000000L {
+    ip = ip + 1L
+    frac = 0L
+  }
+  if frac == 0L {
+    if ip == 0L {
+      return Some("0")
+    }
+    return Some(if neg { "-\{ip}" } else { "\{ip}" })
+  }
+  // Format 10-digit fractional part and strip trailing zeros.
+  let raw_frac = "\{frac}"
+  let sb = StringBuilder::new()
+  for _i in 0..<(10 - raw_frac.length()) {
+    sb.write_string("0")
+  }
+  sb.write_string(raw_frac)
+  let padded = sb.to_string()
+  let mut end = padded.length()
+  while end > 0 && padded.code_unit_at(end - 1) == 48 {
+    end -= 1
+  }
+  let sign = if neg { "-" } else { "" }
+  Some("\{sign}\{ip}.\{padded.slice(0, end)}")
+}
+
+fn normalize_math(s : String) -> String {
+  s
+    .replace("×", "*")
+    .replace("÷", "/")
+    .replace("（", "(")
+    .replace("）", ")")
+    .replace("＋", "+")
+    .replace("－", "-")
+}
+
+fn eval_math(t : String) -> Option[CalcResult] {
+  let norm = normalize_math(t)
+  let p = Parser::{ src: norm, pos: 0, depth: 0, has_op: false, failed: false }
+  let (v, _pct) = p.parse_expr()
+  if p.failed || !p.has_op || p.peek() != -1 {
+    return None
+  }
+  match format_calc_number(v) {
+    Some(formatted) =>
+      Some(CalcResult::{
+        display: formatted,
+        copy_value: formatted,
+        equation: "\{t} = \{formatted}",
+        subtitle: "\{t} =",
+        tag: "计算",
+        icon: "hash",
+      })
+    None => None
+  }
+}
+
+/// Evaluate a search query as a Unix timestamp, radix conversion, or math expression.
+pub fn eval_query(q : String, format_ts~ : (Int64) -> String = format_unix_utc) -> Option[CalcResult] {
+  let t = q.trim()
+  if t.length() == 0 || t.length() > calc_max_len {
+    return None
+  }
+  match eval_unix_ts(t, format_ts) {
+    Some(r) => return Some(r)
+    None => ()
+  }
+  match eval_radix(t) {
+    Some(r) => return Some(r)
+    None => ()
+  }
+  eval_math(t)
+}

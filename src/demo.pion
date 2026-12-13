@@ -16,6 +16,7 @@ pub struct Calls {
   app_version_string : signals::Ref[String]
   launch_at_login : signals::Ref[Bool]
   update_state : signals::Ref[String]
+  copied : signals::Ref[String]
 }
 
 pub fn Calls::new(clips : Array[desktop::Clip]) -> Calls {
@@ -27,6 +28,7 @@ pub fn Calls::new(clips : Array[desktop::Clip]) -> Calls {
     app_version_string: signals::ref_new(""),
     launch_at_login: signals::ref_new(false),
     update_state: signals::ref_new(""),
+    copied: signals::ref_new(""),
   }
 }
 
@@ -70,9 +72,19 @@ pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
       calls.log.push("reveal " + path)
       true
     },
-    copy_text: fn(_text) {
+    copy_text: fn(text) {
+      calls.copied.v = text
       calls.log.push("copy")
       true
+    },
+    put_text: fn(text, paste) {
+      calls.log.push("put_text paste=\{paste} " + text)
+      if paste { 2 } else { 1 }
+    },
+    format_unix: fn(secs) { format_unix_utc(secs) },
+    system_action: fn(action) {
+      calls.log.push("sys " + action)
+      ["lock", "sleep", "empty-trash", "open-downloads", "open-desktop"].contains(action)
     },
     retry_paste: fn() {
       calls.log.push("retry")
@@ -184,7 +196,7 @@ fn demo_icon(path : String) -> Bytes {
 
 /// The pages the pictures show (shots/: one picture each, light and dark).
 pub fn demo_pages() -> Array[String] {
-  ["01-suggestions", "01-suggestions-update-ready", "02-search", "03-link", "04-actions", "05-clips", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update"]
+  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update"]
 }
 
 /// The panel's state for one picture, on the synthetic data (`real_icons`: the system's own icons of the apps shown,
@@ -252,6 +264,10 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
         k.set_update_state(UpdateUiState::Ready(ready))
       }
     }
+    "02-calc" => {
+      k.field.set("(128 + 32) * 1.5")
+      k.set_query("(128 + 32) * 1.5")
+    }
     "02-search" => {
       k.field.set("bwl")
       k.set_query("bwl")
@@ -272,9 +288,19 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
     }
     "05-clips" | "11-windows-simulated-actions" | "17-clip-color" | "18-clip-types" |
     "19-action-filter" | "21-color-actions" => {
+      if page == "05-clips" {
+        k.save(Settings::{
+          ..k.settings.get(),
+          pinned_clips: [PinnedClip::{
+            id: "p1",
+            text: "ssh deploy@prod.example.com -p 2222",
+            source: if mac { "终端" } else { "Windows 终端" },
+          }],
+        })
+      }
       k.enable_clips()
       k.open_page(Page::Clips)
-      k.select(if color_scene { 6 } else { 1 })
+      k.select(if color_scene { 6 } else if page == "05-clips" { 2 } else { 1 })
       if page == "21-color-actions" { k.key(ui::key_of_char('k'), ui::mod_ctrl) |> ignore }
       if page == "18-clip-types" { k.toggle_types() }
       if page == "11-windows-simulated-actions" || page == "19-action-filter" {

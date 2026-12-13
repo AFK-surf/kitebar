@@ -368,6 +368,8 @@ fn results(v : view::View, k : Kite) -> Unit {
     fn() {
       if k.page.get() == Page::Clips && !k.settings.get().clip_on {
         1
+      } else if k.page.get() == Page::Clips {
+        0
       } else if k.rows.get().length() == 0 {
         2
       } else {
@@ -418,9 +420,9 @@ fn list(v : view::View, k : Kite) -> Unit {
       fn() {
         let all = k.rows.get()
         let top = k.top.get()
-        // A second heading consumes the space for the partial ninth row.
+        // A second heading or the clips filter bar consumes the space for the partial ninth row.
         let split = k.favorite_count()
-        let slots = if split > top && split <= top + visible_rows { visible_rows } else { visible_rows + 1 }
+        let slots = if k.page.get() == Page::Clips || (split > top && split <= top + visible_rows) { visible_rows } else { visible_rows + 1 }
         let out : Array[(Int, Row)] = []
         for i in top..<all.length() {
           if i >= top + slots {
@@ -434,8 +436,9 @@ fn list(v : view::View, k : Kite) -> Unit {
       fn(group : view::View, e : signals::Signal[(Int, Row)]) {
         group.rigid()
         group.show(fn() { e.get().0 == k.top.get() || e.get().0 == k.favorite_count() }, fn(head : view::View) {
-          head.height(32.0)
-            .rigid().padding((8.0, 4.0, 8.0, 0.0)).lies_along(view::Lies::Middle)
+          let clips_page = signals::untracked(fn() { k.page.get() == Page::Clips })
+          head.height(if clips_page { 26.0 } else { 32.0 })
+            .rigid().padding((8.0, if clips_page { 2.0 } else { 4.0 }, 8.0, 0.0)).lies_along(view::Lies::Middle)
           head.box(fn(w : view::View) {
             w.words(fn() { heading(e.get().0) }, look=look(12.0, weight=500)).ink(fn() { pal().faint })
           })
@@ -473,11 +476,11 @@ fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
     body.fill().row(true).padding((8.0, 0.0, 8.0, 0.0)).gap(12.0)
       .radius(6.0).align_items(view::Along::Middle)
       .ground(fn() { if on() { pal().bar } else if rv.pointed() { pal().tile } else { 0L } })
-    row_content(body, k, r)
+    row_content(body, k, r, fn() { e.get().0 })
   })
 }
 
-fn row_content(rv : view::View, k : Kite, r : () -> Row) -> Unit {
+fn row_content(rv : view::View, k : Kite, r : () -> Row, idx : () -> Int) -> Unit {
   let page = signals::untracked(fn() { k.page.get() })
   if page == Page::Clips { clip_icon(rv, k, r) } else { item_icon(rv, k, r) }
   rv.box(fn(words : view::View) {
@@ -508,6 +511,21 @@ fn row_content(rv : view::View, k : Kite, r : () -> Row) -> Unit {
     rv.box(fn(tag : view::View) {
       tag.rigid().words(fn() { r().tag }, look=look(13.0)).ink(fn() { pal().muted })
     })
+  } else if page == Page::Clips {
+    rv.box(fn(meta : view::View) {
+      meta.rigid().row(true).gap(6.0).align_items(view::Along::Middle)
+      meta.show(fn() { r().id.starts_with("pin:") }, fn(pin_tag : view::View) {
+        pin_tag.rigid().words("置顶", look=look(11.0, weight=500)).ink(fn() { pal().accent })
+      }, at_once=true)
+      meta.show(fn() { idx() >= 0 && idx() < 9 }, fn(num : view::View) {
+        num.rigid().min_width(16.0).height(16.0).radius(4.0)
+          .lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+          .ground(fn() { pal().cap })
+        num.box(fn(w : view::View) {
+          w.words(fn() { "\{idx() + 1}" }, look=look(11.0, weight=500)).ink(fn() { pal().faint })
+        })
+      }, at_once=true)
+    })
   }
 }
 
@@ -515,8 +533,9 @@ fn tile_color(icon : String) -> Int64 {
   match icon {
     "copy" => 0xD97331FFL
     "link" | "globe" => 0x795BE6FFL
-    "settings" => 0x717884FFL
-    "close" => 0xB25151FFL
+    "hash" | "clock" => 0x2F855AFFL
+    "settings" | "lock" | "moon" => 0x717884FFL
+    "close" | "trash" => 0xB25151FFL
     _ => 0x3579DDFFL
   }
 }
@@ -566,12 +585,12 @@ fn initial(title : String) -> String {
 }
 
 fn empty(v : view::View, k : Kite) -> Unit {
-  v.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(6.0)
+  v.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(6.0).padding((16.0, 0.0, 16.0, 0.0))
   v.box(fn(w : view::View) {
     w.words(
       fn() { if k.page.get() == Page::Clips { if k.query.get() == "" && k.clip_type.get() == "all" { "还没有复制过的内容" } else { "没有匹配的条目" } } else if k.page.get() == Page::Links { "没有匹配的快捷链接" } else { "没有匹配的结果" } },
       look=look(14.0, weight=500),
-    ).ink(fn() { pal().muted })
+    ).words_centered(true).ink(fn() { pal().muted })
   })
   v.box(fn(w : view::View) {
     w.words(
@@ -583,8 +602,8 @@ fn empty(v : view::View, k : Kite) -> Unit {
           if k.sys.mac { "换个说法，或输入 / 开头的路径" } else { "换个说法，或输入 C:\\ 开头的路径" }
         }
       },
-      look=look(13.0),
-    ).ink(fn() { pal().faint })
+      look=view::WordsLook::of(13.0, wrap=true, line=18.0),
+    ).words_centered(true).ink(fn() { pal().faint })
   })
 }
 
@@ -600,7 +619,7 @@ fn clips_off(v : view::View, k : Kite) -> Unit {
   })
   v.box(fn(w : view::View) {
     w.words(
-      "只记录开启后复制的内容。最多保留 100 条，退出 Kitebar 时清空。",
+      "普通历史仅存内存，最多保留 100 条，关闭或退出时清空；主动置顶的文本条目会持久保存。",
       look=view::WordsLook::of(13.0, wrap=true, line=20.0),
     ).words_centered(true).ink(fn() { pal().muted })
   })
@@ -736,6 +755,8 @@ fn primary_words(k : Kite) -> String {
           match r.kind {
             "app" => "打开应用"
             "command" => "运行"
+            "calc" => "复制结果"
+            "url" => "打开网址"
             "file" => if k.sys.mac { "在访达中显示" } else { "在资源管理器中显示" }
             "clip" => "粘贴"
             _ => if r.id.starts_with("go:") { "搜索" } else { "打开" }
@@ -754,7 +775,7 @@ fn menu_choose(k : Kite, menu : signals::Signal[Int], id : String) -> Unit {
 }
 
 fn menu_key(k : Kite, menu : signals::Signal[Int], code : Int) -> Bool {
-  let cmds = builtins(k.sys.mac)
+  let cmds = core_builtins(k.sys.mac)
   let n = cmds.length()
   if code == ui::key_escape {
     menu_choose(k, menu, "")
@@ -795,7 +816,7 @@ fn kite_menu(layer : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit 
       .padding((6.0, 6.0, 6.0, 6.0)).shadow((20.0, 6.0, 0x00000038L))
       .says(Some(view::said(view::Role::Menu, label="Kitebar")))
       .on_drag(fn(_) { })
-    for i, cmd in builtins(k.sys.mac) {
+    for i, cmd in core_builtins(k.sys.mac) {
       m.box(fn(a : view::View) {
         menu_row(a, fn() { cmd.title }, fn() { menu.get() == i }, fn() { menu_choose(k, menu, cmd.id) }, fn(body : view::View) {
           glyph_node(body, cmd.icon, size=15.0, ink=fn() { pal().muted }) |> ignore
@@ -813,7 +834,7 @@ fn action_menu(layer : view::View, k : Kite) -> Unit {
   })
   layer.box(fn(m : view::View) {
     m.over(true, edges=(None, None, Some(8.0), Some(50.0))).width(350.0)
-      .padding((8.0, 0.0, 8.0, 0.0)).max_height(280.0).radius(8.0)
+      .padding((8.0, 0.0, 8.0, 0.0)).max_height(320.0).radius(8.0)
       .ground(fn() { pal().menu }).edge(fn() { (1.0, pal().menu_edge) })
       .shadow((24.0, 8.0, 0x00000038L))
       .says(Some(view::said(view::Role::Menu, label="操作菜单")))

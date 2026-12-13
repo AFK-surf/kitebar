@@ -1,0 +1,91 @@
+import "utf16"
+
+test "calc evaluates arithmetic, precedence, power, percent, functions and fullwidth symbols" {
+  let check = fn(q : String, expected : String) {
+    match eval_query(q) {
+      Some(r) => debug_assert(r.display == expected && r.copy_value == expected && r.tag == "计算", "\{q} => \{r.display}, expected \{expected}")
+      None => debug_assert(false, "\{q} returned None, expected \{expected}")
+    }
+  }
+  check("(128 + 32) * 1.5", "240")
+  check("0.1 + 0.2", "0.3")
+  check("2 + 3 * 4", "14")
+  check("2^3^2", "512")
+  check("2^-3", "0.125")
+  check("-2^2", "-4")
+  check("17 % 5", "2")
+  check("200 * 15%", "30")
+  check("100 + 20%", "120")
+  check("100 - 20%", "80")
+  check("sqrt(144)", "12")
+  check("abs(-42.5)", "42.5")
+  check("round(3.6)", "4")
+  check("floor(3.9)", "3")
+  check("ceil(3.1)", "4")
+  check("round(pi * 100) / 100", "3.14")
+  check("round(e * 100) / 100", "2.72")
+  check("（12 + 8）× 3 ÷ 2", "30")
+  check("1 / 3", "0.3333333333")
+  check("0 - 0", "0")
+}
+
+test "calc guards against bare numbers, app names, division by zero, overflow and deep nesting" {
+  for q in ["", "360", "1password", "safari", "pi", "e", "(42)", "-5", "1 / 0", "10 % 0", "sqrt(-1)", "2^1000", "foo(1)"] {
+    debug_assert(eval_query(q).is_none(), "must reject \{q}")
+  }
+  let deep = utf16::str_repeat("(", 40) + "1+1" + utf16::str_repeat(")", 40)
+  debug_assert(eval_query(deep).is_none(), "recursion depth limit")
+  let long = "1" + utf16::str_repeat("+1", 130)
+  debug_assert(long.length() > 256 && eval_query(long).is_none(), "input length limit")
+}
+
+test "calc converts hex and binary literals and explicit radix queries" {
+  match eval_query("0xff") {
+    Some(r) => {
+      debug_assert(r.display == "255" && r.copy_value == "255" && r.tag == "换算", "hex literal")
+      debug_assert(r.subtitle.contains("0b11111111"), "hex subtitle includes binary")
+    }
+    None => debug_assert(false, "0xff")
+  }
+  match eval_query("0b101010") {
+    Some(r) => {
+      debug_assert(r.display == "42" && r.copy_value == "42" && r.tag == "换算", "bin literal")
+      debug_assert(r.subtitle.contains("0x2A"), "bin subtitle includes hex")
+    }
+    None => debug_assert(false, "0b101010")
+  }
+  for q in ["255 to hex", "hex 255", "HEX 255"] {
+    match eval_query(q) {
+      Some(r) => debug_assert(r.display == "0xFF" && r.tag == "换算", q)
+      None => debug_assert(false, q)
+    }
+  }
+  for q in ["42 to bin", "bin 42", "BIN 42"] {
+    match eval_query(q) {
+      Some(r) => debug_assert(r.display == "0b101010" && r.tag == "换算", q)
+      None => debug_assert(false, q)
+    }
+  }
+}
+
+test "calc converts 10-digit and 13-digit unix timestamps deterministically" {
+  match eval_query("1700000000") {
+    Some(r) => {
+      debug_assert(r.display == "2023-11-14 22:13:20 (UTC+00:00)" && r.tag == "换算" && r.icon == "clock", "10-digit utc")
+    }
+    None => debug_assert(false, "10-digit ts")
+  }
+  match eval_query("1700000000500") {
+    Some(r) => {
+      debug_assert(r.display == "2023-11-14 22:13:20 (UTC+00:00)" && r.subtitle.contains("+500ms"), "13-digit ms")
+    }
+    None => debug_assert(false, "13-digit ts")
+  }
+  let custom = eval_query("1700000000", format_ts=fn(_s : Int64) { "2023-11-15 06:13:20 (UTC+08:00)" })
+  match custom {
+    Some(r) => debug_assert(r.display == "2023-11-15 06:13:20 (UTC+08:00)", "injected formatter")
+    None => debug_assert(false, "custom formatter")
+  }
+  debug_assert(eval_query("999999999").is_none(), "below 10-digit range")
+  debug_assert(eval_query("9999999999").is_none(), "above 10-digit range")
+}
