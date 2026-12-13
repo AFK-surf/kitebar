@@ -13,10 +13,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
 HOST = ROOT.parent / "invar" / "packages" / "host"
+UPDATER_CLI = ROOT.parent / "invar" / "packages" / "updater_cli"
 PIN = "413204a153e1511a0d34b83ef392b3a3889d9fbf"
 RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-4"
 RUNTIME_SHA256 = "e79a5346dc62dc1487f84ca03766a3362d8dee3212c3b2073388ea8ca55884bd"
@@ -360,16 +362,60 @@ def windows_tests(pionc, env):
         shots.rename(OUT / "windows-shots")
 
 
-def windows_ci(pionc, env, release):
+def windows_ci(pionc, env, release, updater_cmd):
     # Start everything at once. Release mode strips debug_assert, so the tests
     # keep their own development build. The two Pion commands share the cache
     # and split the runner's cores. No compiler output is read for scheduling.
     start = time.monotonic()
+    def build_both():
+        run_pion(*release, env=dict(env, PION_JOBS="2"))
+        run_pion(*updater_cmd, env=dict(env, PION_JOBS="2"))
     with ThreadPoolExecutor(max_workers=3) as pool:
         collect_tools({"Native tests": pool.submit(native_tests, True),
                        "Pion test": pool.submit(windows_tests, pionc, env),
-                       "Pion build": pool.submit(run_pion, *release, env=dict(env, PION_JOBS="2"))})
+                       "Pion build": pool.submit(build_both)})
     print(f"Windows tests and release took {time.monotonic() - start:.2f}s", flush=True)
+
+
+def verify_updater_helper(helper):
+    result = subprocess.run([str(helper), "--version"], capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise SystemExit(f"invar-updater --version failed ({result.returncode}): {result.stderr}")
+    print("Updater helper:", result.stdout.strip(), flush=True)
+
+
+def verify_windows_zip(archive, expected_build):
+    with zipfile.ZipFile(archive, "r") as zf:
+        names = set(zf.namelist())
+        required = {"Kitebar.exe", "invar-updater.exe", ".invar-build-id"}
+        missing = sorted(required - names)
+        if missing:
+            raise SystemExit(f"Windows archive {archive} missing required files: {missing}")
+        build_id = zf.read(".invar-build-id").decode("utf-8").strip()
+        if build_id != str(expected_build):
+            raise SystemExit(f"Unexpected .invar-build-id in {archive}: {build_id!r} != {expected_build!r}")
+
+
+def temporary_windows_build_env(stack, build):
+    if build == 1:
+        return
+    env_file = ROOT / "packaging" / "windows" / "Kitebar.env"
+    rc_file = ROOT / "packaging" / "windows" / "Kitebar.rc"
+    original = env_file.read_bytes()
+    rc_stat = rc_file.stat()
+    def restore():
+        env_file.write_bytes(original)
+        os.utime(rc_file, (rc_stat.st_atime, rc_stat.st_mtime))
+    stack.callback(restore)
+    lines = [line for line in original.decode("utf-8").splitlines() if not line.startswith("MBUI_BUILD=")]
+    lines.append(f"MBUI_BUILD={build}")
+    env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # Touch Kitebar.rc so resource compilation never reuses a stale .res cached for build=1.
+    os.utime(rc_file, None)
+
+
+def run_sign_release_tests():
+    run(sys.executable, "-m", "unittest", "scripts/test_sign_release.py")
 
 
 def verify_launcher(exe):
@@ -379,13 +425,16 @@ def verify_launcher(exe):
         raise SystemExit(f"Expected the Kitebar launcher entry point: {exe}")
 
 
-def verify_windows(exe):
+def verify_windows(exe, expected_build):
     data = exe.read_bytes()
     pe = struct.unpack_from("<I", data, 60)[0]
     if data[pe:pe + 6] != b"PE\0\0\x64\x86" or struct.unpack_from("<H", data, pe + 24 + 68)[0] != 2:
         raise SystemExit("Expected an x64 GUI executable")
     if b"MBUI_APP_ID=surf.afk.kitebar" not in data or "MBUI_ENV".encode("utf-16le") not in data:
         raise SystemExit("Missing application identity resource")
+    expected_marker = f"MBUI_BUILD={expected_build}".encode("utf-8")
+    if expected_marker not in data:
+        raise SystemExit(f"Missing embedded {expected_marker.decode('utf-8')} in {exe}")
     imports = subprocess.check_output(["dumpbin", "/nologo", "/dependents", exe], text=True, errors="replace")
     libraries = [line.strip().lower() for line in imports.splitlines() if line.strip().lower().endswith(".dll")]
     if not libraries:
@@ -417,9 +466,25 @@ def smoke(exe, windows):
 
 
 def main():
-    args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("--ci", action="store_true", help="test and smoke on a clean hosted CI runner")
-    ci = args.parse_args().ci
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ci", action="store_true", help="test and smoke on a clean hosted CI runner")
+    parser.add_argument("--test", action="store_true", help="run Pion and signing script tests before packaging")
+    parser.add_argument("--release-windows", action="store_true",
+                        help="use hosted VS+ccache setup on Windows without running shots/smoke")
+    parser.add_argument("--version", default=os.environ.get("KITEBAR_VERSION", "0.1.0"),
+                        help="marketing semver string (default: KITEBAR_VERSION or 0.1.0)")
+    parser.add_argument("--build", type=int, default=int(os.environ.get("KITEBAR_BUILD", "1")),
+                        help="positive monotonic build number (default: KITEBAR_BUILD or 1)")
+    parsed = parser.parse_args()
+    ci = parsed.ci
+    run_tests = parsed.test
+    release_windows = parsed.release_windows
+    version = parsed.version.strip()
+    build = parsed.build
+    if not version or any(ch.isspace() for ch in version):
+        raise SystemExit(f"Invalid --version: {version!r}")
+    if build <= 0:
+        raise SystemExit(f"--build must be positive, got {build}")
     windows = sys.platform == "win32"
     if (sys.platform, platform.machine().lower()) not in {("darwin", "arm64"), ("win32", "amd64")}:
         raise SystemExit("Supported build hosts: macOS Apple Silicon and Windows x64")
@@ -431,9 +496,28 @@ def main():
     OUT.mkdir(exist_ok=True)
     with ExitStack() as stack:
         folder = fresh_dir(stack, OUT / f"pion-{PIN}")
-        if ci and windows:
+        if (ci or release_windows) and windows:
             work = fresh_dir(stack, Path(os.environ["RUNNER_TEMP"]) / f"kitebar-{CCACHE}")
-            home, ccache, env = prepare_windows_ci(folder, work)
+            if release_windows and (ROOT.parent / "invar").exists():
+                reset_pion_env()
+                llvm, git_bash = windows_tools()
+                os.environ.pop("CPATH", None)
+                base_env = os.environ.copy()
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    tools = collect_tools({
+                        "Visual Studio": pool.submit(visual_studio),
+                        "Pion": pool.submit(compiler, folder, sys.platform),
+                        "WebView2": pool.submit(fetch_webview2, git_bash),
+                        "ccache": pool.submit(windows_pion_cache, work, base_env),
+                    })
+                home = tools["Pion"]
+                ccache, env = tools["ccache"]
+                sdk = tools["Visual Studio"]
+                sdk.update(PATH=str(llvm) + os.pathsep + sdk["PATH"], CPATH=str(home / "share/pion/runtime"))
+                os.environ.update(sdk)
+                env.update(sdk)
+            else:
+                home, ccache, env = prepare_windows_ci(folder, work)
         else:
             home = compiler(folder, sys.platform)
             reset_pion_env()
@@ -454,38 +538,60 @@ def main():
             shutil.rmtree(bundle)
         exe = bundle / ("Kitebar.exe" if windows else "Contents/MacOS/Kitebar")
         exe.parent.mkdir(parents=True)
+        helper = bundle / ("invar-updater.exe" if windows else "Contents/Helpers/invar-updater")
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        if windows:
+            temporary_windows_build_env(stack, build)
         release = (pionc, "build", "--release", ".", "-o", exe)
+        updater_cmd = (pionc, "build", "--release", str(UPDATER_CLI), "-o", helper)
         if ci and windows:
-            windows_ci(pionc, env, release)
+            run_sign_release_tests()
+            windows_ci(pionc, env, release, updater_cmd)
         else:
             if ci:
+                run_sign_release_tests()
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     native = pool.submit(native_tests, windows)
                     run_pion(pionc, "test", ".",
                              env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
                     native.result()
+            elif run_tests:
+                run_sign_release_tests()
+                run_pion(pionc, "test", ".",
+                         env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
             run_pion(*release, env=env)
+            run_pion(*updater_cmd, env=env)
         verify_launcher(exe)
+        verify_updater_helper(helper)
         if ccache:
             run(ccache, "--show-stats", env=env)
         if windows:
-            verify_windows(exe)
+            verify_windows(exe, build)
+            (bundle / ".invar-build-id").write_text(f"{build}\n", encoding="utf-8")
             licenses(home, bundle / "Licenses")
-            shutil.make_archive(str(OUT / "Kitebar-Windows-x64"), "zip", bundle)
+            archive_name = os.environ.get("KITEBAR_ARCHIVE_NAME", "Kitebar-Windows-x64.zip")
+            archive_stem = archive_name[:-4] if archive_name.endswith(".zip") else archive_name
+            archive_path = Path(shutil.make_archive(str(OUT / archive_stem), "zip", bundle))
+            verify_windows_zip(archive_path, build)
         else:
             licenses(home, bundle / "Contents/Resources/Licenses")
-            run("bash", "scripts/package-mac.sh")
+            mac_env = dict(os.environ, KITEBAR_VERSION=version, KITEBAR_BUILD=str(build))
+            run("bash", "scripts/package-mac.sh", env=mac_env)
         if ci:
             if windows:
                 # Both smoke and the later hosted hotkey test use this extraction.
                 check = OUT / "launcher-test"
                 check.mkdir()
                 shutil.unpack_archive(OUT / "Kitebar-Windows-x64.zip", check)
+                verify_updater_helper(check / "invar-updater.exe")
+                if (check / ".invar-build-id").read_text(encoding="utf-8").strip() != str(build):
+                    raise SystemExit("Extracted .invar-build-id mismatch")
                 app = check / "Kitebar.exe"
             else:
                 check = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))) / "unpacked"
                 run("ditto", "-x", "-k", OUT / "Kitebar-macOS-arm64.zip", check)
-                run("codesign", "--verify", "--strict", check / "Kitebar.app")
+                run("codesign", "--verify", "--deep", "--strict", check / "Kitebar.app")
+                verify_updater_helper(check / "Kitebar.app/Contents/Helpers/invar-updater")
                 app = check / "Kitebar.app/Contents/MacOS/Kitebar"
             smoke(app, windows)
 

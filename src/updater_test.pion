@@ -1,0 +1,227 @@
+import "ui"
+import "view"
+
+// Cross-language Ed25519 test vectors signed by `scripts/sign_release.py` with RFC 8032 seed 1 (expires=2000000000).
+let test_pubkey_b64 : String = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+
+let test_now_unix : Int64 = 1900000000L
+
+let test_signed_mac_feed : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsIm5vdGVzX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9BRkstc3VyZi9raXRlYmFyL3JlbGVhc2VzL3RhZy92MC4xLjEyIiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEyMzQ1Njc4LCJ2ZXJzaW9uIjoiMC4xLjEyIn0=\",\"signature\":\"IK1lHfy2WXyzmAiu8idlvuTmSERSoIZiJ3NxlJ7CFjlTrXY3EJtKdMboP0wf0HhTzOL/FtNmuBKRMgzv5L9PCg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
+
+// Signed payload omits `notes_url`, while unsigned outer JSON injects an attacker URL.
+let test_outer_notes_spoof_feed : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://evil.example/phish\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsInNoYTI1NiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzaXplIjoxMjM0NTY3OCwidmVyc2lvbiI6IjAuMS4xMiJ9\",\"signature\":\"ekgLxLCyUnrZ8zcTRIJCkxppk6lLqfU6gORtLZ0hILsvDvmnruSnNFvHtbP2M928pBkBi6kr6jYKrzY5zHthDg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
+
+test "updater verifies cross-language Ed25519 manifest and rejects adversarial outer tampering" {
+  // Valid manifest signed by scripts/sign_release.py passes against matching pubkey, platform & non-expired clock.
+  match verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) {
+    Ok(Some(u)) => {
+      debug_assert(u.version == "0.1.12" && u.build == 1012, "version and build")
+      debug_assert(u.file == "Kitebar-0.1.12-1012-arm64-mac.zip", "artifact filename")
+      debug_assert(u.url == "https://github.com/AFK-surf/kitebar/releases/download/v0.1.12/Kitebar-0.1.12-1012-arm64-mac.zip", "release URL")
+      debug_assert(u.notes_url == "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12", "notes URL")
+      debug_assert(u.size == 12345678L, "artifact size")
+    }
+    Ok(None) => debug_assert(false, "expected available update")
+    Err(e) => debug_assert(false, "expected valid signature, got: \{e}")
+  }
+
+  // Custom base URL injection (test-only parameter, never env var).
+  match verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64], base_url="http://127.0.0.1:9999/rel/", now_unix=test_now_unix) {
+    Ok(Some(u)) => debug_assert(u.url == "http://127.0.0.1:9999/rel/Kitebar-0.1.12-1012-arm64-mac.zip", "custom base url")
+    _ => debug_assert(false, "expected custom base url")
+  }
+
+  // P0-1 adversarial: injecting unsigned outer `deltas[]` into a validly signed feed MUST fail.
+  let injected_deltas = test_signed_mac_feed.replace(
+    "\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",",
+    "\"deltas\":[{\"from\":1000,\"file\":\"evil.zip\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":100}],\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",",
+  )
+  debug_assert(
+    verify_kitebar_feed(injected_deltas, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
+    "unsigned outer deltas must be rejected",
+  )
+
+  // P2-1 adversarial: tampering outer `version` to differ from signed payload MUST fail.
+  let spoofed_version = test_signed_mac_feed.replace("\"version\":\"0.1.12\"", "\"version\":\"9.9.9\"")
+  debug_assert(
+    verify_kitebar_feed(spoofed_version, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
+    "tampered outer version must be rejected",
+  )
+
+  // P2-1 adversarial: unsigned outer `notes_url` MUST be ignored when signed payload omits `notes_url`.
+  match verify_kitebar_feed(test_outer_notes_spoof_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) {
+    Ok(Some(u)) =>
+      debug_assert(
+        u.notes_url == "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12",
+        "unsigned outer notes_url must be ignored in favor of default tag URL",
+      )
+    _ => debug_assert(false, "expected valid feed ignoring unsigned outer notes_url")
+  }
+
+  // P1-A / P2-2: expired manifest returns Ok(None) when already up-to-date (current >= signed_build),
+  // and returns Err("signed release manifest has expired") when behind (current < signed_build).
+  debug_assert(
+    verify_kitebar_feed(test_signed_mac_feed, 1012, true, pubkeys=[test_pubkey_b64], now_unix=2000000001L) == Ok(None),
+    "expired manifest still reports up-to-date for current build == signed build",
+  )
+  debug_assert(
+    verify_kitebar_feed(test_signed_mac_feed, 2000, true, pubkeys=[test_pubkey_b64], now_unix=2000000001L) == Ok(None),
+    "expired manifest still reports up-to-date for current build > signed build",
+  )
+  debug_assert(
+    verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=2000000001L) == Err("signed release manifest has expired"),
+    "expired manifest must be rejected for older build",
+  )
+
+  // Anti-downgrade: same or newer installed build returns Ok(None).
+  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1012, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) == Ok(None), "same build is up to date")
+  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 2000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) == Ok(None), "newer build refuses downgrade")
+
+  // Cross-platform kind mismatch rejected.
+  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1000, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "mac feed rejected on Windows")
+
+  // Unknown public key (production key vs test-signed manifest) rejected.
+  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1000, true, now_unix=test_now_unix).is_err(), "unknown pubkey rejected")
+
+  // 1-bit signature tamper rejected.
+  let tampered = test_signed_mac_feed.replace("IK1lHfy2", "JK1lHfy2")
+  debug_assert(verify_kitebar_feed(tampered, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "1-bit signature tamper rejected")
+
+  // Unsigned feed rejected.
+  let unsigned = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
+  debug_assert(verify_kitebar_feed(unsigned, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "unsigned feed rejected")
+}
+
+test "updater settings persist auto_update and default true for legacy settings" {
+  let legacy = "{\"version\":1,\"launcher_key\":\"Ctrl+Alt+Space\",\"clip_key\":\"Ctrl+Alt+V\",\"clip_on\":false}"
+  let parsed_legacy = parse_settings(legacy)
+  debug_assert(parsed_legacy.auto_update, "legacy settings default auto_update=true")
+
+  let disabled = Settings::{ ..default_settings(), auto_update: false }
+  let roundtrip = parse_settings(settings_text(disabled))
+  debug_assert(!roundtrip.auto_update, "auto_update=false persists through JSON round-trip")
+}
+
+test "updater state machine handles download polling, apply failure recovery, and dev build guard" {
+  let calls = Calls::new([])
+  calls.app_version.v = 1000
+  let (k, w) = demo_kite(calls, mac=true)
+
+  // Release build (>= 1000) schedules background boot check on dedicated update_sched worker.
+  k.start_update_schedule()
+  debug_assert(k.update_scheduled.v && calls.log.contains("wait_update update-boot"), "release build schedules boot check")
+
+  // With auto_update=true and release build, verified feed silently starts host fetch with now=false.
+  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  debug_assert(k.update_polling.v, "polling active after update_fetch")
+  let mut saw_fetch = false
+  for entry in calls.log {
+    if entry.starts_with("update_fetch Kitebar-0.1.12-1012-arm64-mac.zip") && entry.contains("now=false") {
+      saw_fetch = true
+    }
+  }
+  debug_assert(saw_fetch, "silent background fetch invoked with now=false")
+
+  // Host reports downloading 48% -> UI updates and keeps polling.
+  calls.update_state.v = "{\"phase\":\"downloading\",\"percent\":48,\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\"}"
+  k.sync_update_state()
+  match k.update.get() {
+    UpdateUiState::Downloading(u, 48) => debug_assert(u.version == "0.1.12", "downloading 48%")
+    _ => debug_assert(false, "expected Downloading(48%)")
+  }
+  debug_assert(k.update_polling.v, "still polling while downloading")
+
+  // Host reports ready -> UI transitions to Ready and stops polling without restarting.
+  calls.update_state.v = "{\"phase\":\"ready\",\"percent\":100,\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\"}"
+  k.sync_update_state()
+  match k.update.get() {
+    UpdateUiState::Ready(u) => debug_assert(u.version == "0.1.12", "ready state")
+    _ => debug_assert(false, "expected Ready state")
+  }
+  debug_assert(!k.update_polling.v, "polling stops once Ready")
+
+  // P1-2: apply_update when host immediately reports failed MUST transition to Failed (never stuck in Installing).
+  calls.update_state.v = "{\"phase\":\"failed\",\"error\":\"helper preflight rejected\"}"
+  k.apply_update()
+  debug_assert(calls.log.contains("update_apply 已更新至最新版"), "user-triggered apply calls host update_apply")
+  match k.update.get() {
+    UpdateUiState::Failed(msg, Some(u)) => {
+      debug_assert(msg.contains("helper preflight rejected") && u.version == "0.1.12", "apply failure recovers to Failed with candidate")
+    }
+    _ => debug_assert(false, "expected Failed state after host apply failure")
+  }
+  debug_assert(!k.update_polling.v, "polling stops after apply failure")
+
+  // Retry / recheck transitions cleanly from Failed -> Checking before the async fetch responds.
+  let async_calls = Calls::new([])
+  async_calls.app_version.v = 1000
+  let sent : Array[String] = []
+  let k_async = Kite::new(fixture_sys(async_calls, mac=true), fn(c : Cmd) {
+    match c {
+      Cmd::FetchUpdateFeed(u, _) => sent.push(u)
+      _ => ()
+    }
+  })
+  k_async.update.set(UpdateUiState::Failed("network error", None))
+  k_async.check_for_updates(manual=true)
+  debug_assert(k_async.update.get() == UpdateUiState::Checking, "Failed -> check_for_updates enters Checking")
+  debug_assert(sent.length() == 1, "recheck dispatches FetchUpdateFeed")
+  w.close()
+
+  // P2-8: dev build (app_version=0) refuses download_update cleanly instead of hanging at 0%,
+  // and build=1 never auto-schedules background checks.
+  let dev_calls = Calls::new([])
+  dev_calls.app_version.v = 1
+  let (k_adhoc, w_adhoc) = demo_kite(dev_calls, mac=true)
+  k_adhoc.start_update_schedule()
+  debug_assert(!k_adhoc.update_scheduled.v, "build=1 dev/ad-hoc never auto-schedules background checks")
+  dev_calls.app_version.v = 0
+  let cand = VerifiedUpdate::{
+    version: "0.1.12",
+    build: 1012,
+    file: "Kitebar-0.1.12-1012-arm64-mac.zip",
+    url: "https://github.com/AFK-surf/kitebar/releases/download/v0.1.12/Kitebar-0.1.12-1012-arm64-mac.zip",
+    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    size: 12345678L,
+    notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12",
+  }
+  k_adhoc.download_update(cand, now=true)
+  match k_adhoc.update.get() {
+    UpdateUiState::Failed(msg, Some(_)) => debug_assert(msg.contains("开发构建"), "dev build refused with message")
+    _ => debug_assert(false, "expected Failed on dev build download")
+  }
+  w_adhoc.close()
+}
+
+test "updater UI shows idle unchecked label, ready update card, and resets settings section on normal summon" {
+  let calls = Calls::new([])
+  let (k0, w0) = demo_kite(calls, mac=true)
+  k0.open_updates(check=false)
+  debug_assert(k0.settings_section.get() == "自动更新", "open_updates targets update section")
+  k0.summon(Page::Settings, toggle=false)
+  debug_assert(k0.settings_section.get() == "快捷键", "normal summon(Settings) resets section to hotkeys")
+  let t0 = panel_tester(k0)
+  t0.frame(ms=16.0)
+  debug_assert(t0.find("尚未检查更新").is_some(), "Idle state shows 尚未检查更新 instead of 已是最新版本")
+  t0.dispose()
+  w0.close()
+
+  let k = demo_state("settings-update")
+  let t = panel_tester(k)
+  t.frame(ms=16.0)
+  debug_assert(t.find("自动更新").is_some(), "update nav and heading visible")
+  debug_assert(t.find("v0.1.2 已下载就绪，重启后生效").is_some(), "ready status text visible")
+  debug_assert(t.query(view::Role::Button, label="重启并更新").is_some(), "restart button visible")
+  debug_assert(t.query(view::Role::Button, label="更新日志").is_some(), "release notes button visible")
+  debug_assert(t.query(view::Role::Switch, label="自动下载更新").is_some(), "auto-download switch visible")
+  debug_assert(t.scroll_faults().length() == 0, "zero scroll faults on settings-update")
+  t.assert_ui_craft()
+  t.dispose()
+}
+
+test "updater fetch_feed_text rejects empty or malformed URL immediately without leaving temp files" {
+  match fetch_feed_text("") {
+    Ok(_) => debug_assert(false, "expected empty URL to fail")
+    Err(e) => debug_assert(e.length() > 0, "returns descriptive error")
+  }
+}

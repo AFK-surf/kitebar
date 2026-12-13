@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 3
     env:
       PION_REV: 413204a153e1511a0d34b83ef392b3a3889d9fbf
-      INVAR_REV: 7112e22dead38e7f8c85430c93efa106e7cc5121
+      INVAR_REV: 8532490430be3d121f3659992db444bcfa42e908
     steps:
       - name: Record job start
         shell: bash

@@ -30,6 +30,7 @@ pub struct Settings {
   favorites : Array[String]
   uses : Array[Use]
   clip_on : Bool
+  auto_update : Bool
   seq : Int
   next_link : Int
 }
@@ -58,6 +59,7 @@ pub fn default_settings() -> Settings {
     favorites: [],
     uses: [],
     clip_on: false,
+    auto_update: true,
     seq: 0,
     next_link: 5,
   }
@@ -157,6 +159,7 @@ pub fn parse_settings(text : String) -> Settings {
     links,
     uses,
     clip_on: jbool(o, "clip_on", false),
+    auto_update: jbool(o, "auto_update", true),
     seq: jint(o, "seq", 0),
     next_link: jint(o, "next_link", links.length() + 1),
   }
@@ -173,6 +176,7 @@ pub fn settings_text(s : Settings) -> String {
   m.set("launcher_key", codec::Json::string(s.launcher_key))
   m.set("clip_key", codec::Json::string(s.clip_key))
   m.set("clip_on", codec::Json::boolean(s.clip_on))
+  m.set("auto_update", codec::Json::boolean(s.auto_update))
   m.set("seq", num(s.seq))
   m.set("next_link", num(s.next_link))
   let links : Array[codec::Json] = []

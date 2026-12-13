@@ -12,10 +12,18 @@ pub struct Calls {
   log : Array[String]
   clips : signals::Ref[Array[desktop::Clip]]
   taken : Array[String]
+  app_version : signals::Ref[Int]
+  update_state : signals::Ref[String]
 }
 
 pub fn Calls::new(clips : Array[desktop::Clip]) -> Calls {
-  Calls::{ log: [], clips: signals::ref_new(clips), taken: ["Ctrl+Alt+K"] }
+  Calls::{
+    log: [],
+    clips: signals::ref_new(clips),
+    taken: ["Ctrl+Alt+K"],
+    app_version: signals::ref_new(1),
+    update_state: signals::ref_new(""),
+  }
 }
 
 pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
@@ -74,6 +82,12 @@ pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
     notify: fn(text) { calls.log.push("notify " + text) },
     quit: fn() { calls.log.push("quit") },
     log: fn(text) { calls.log.push("log " + text) },
+    app_version: fn() { calls.app_version.v },
+    update_fetch: fn(url, sha, size, name, now, _delta) {
+      calls.log.push("update_fetch \{name} \{url} \{sha} \{size.to_int()} now=\{now}")
+    },
+    update_apply: fn(said) { calls.log.push("update_apply " + said) },
+    update_state: fn() { calls.update_state.v },
     home: if mac { "/Users/demo" } else { "C:\\Users\\demo" },
     mac,
   }
@@ -132,6 +146,12 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
       }
       Cmd::Launch(path) => emit(Ev::Launched(path, true))
       Cmd::Wait(_, tag) => emit(Ev::Waited(tag))
+      Cmd::FetchUpdateFeed(url, manual) => {
+        calls.log.push("fetch_feed " + url)
+        emit(Ev::UpdateFeed(false, "offline fixture", manual))
+      }
+      Cmd::WaitUpdate(_, tag) | Cmd::WaitUpdateSchedule(_, tag) =>
+        calls.log.push("wait_update " + tag)
     }
   })
   let k = Kite::new(fixture_sys(calls, mac=mac), fn(c : Cmd) { worker.send(c) |> ignore })
@@ -152,7 +172,7 @@ fn demo_icon(path : String) -> Bytes {
 
 /// The pages the pictures show (shots/: one picture each, light and dark).
 pub fn demo_pages() -> Array[String] {
-  ["01-suggestions", "02-search", "03-link", "04-actions", "05-clips", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match"]
+  ["01-suggestions", "02-search", "03-link", "04-actions", "05-clips", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update"]
 }
 
 /// The panel's state for one picture, on the synthetic data (`real_icons`: the system's own icons of the apps shown,
@@ -261,6 +281,21 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
     }
     "09-many-links" => {
       k.settings.set(many_links(k.settings.get()))
+      k.open_page(Page::Settings)
+    }
+    "settings-update" => {
+      let ready = VerifiedUpdate::{
+        version: "0.1.2",
+        build: 2,
+        file: if mac { "Kitebar-0.1.02-arm64-mac.zip" } else { "Kitebar-0.1.02-x64-win.zip" },
+        url: "https://github.com/AFK-surf/kitebar/releases/download/v0.1.2/Kitebar-0.1.02-arm64-mac.zip",
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        size: 12582912L,
+        notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.2",
+      }
+      k.update_candidate.v = Some(ready)
+      k.update.set(UpdateUiState::Ready(ready))
+      k.settings_section.set("自动更新")
       k.open_page(Page::Settings)
     }
     _ => ()

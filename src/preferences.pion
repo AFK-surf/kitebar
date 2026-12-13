@@ -170,7 +170,14 @@ fn settings_title(v : view::View, k : Kite) -> Unit {
 
 // Each shortcut points to a group, not a cached control. In particular,
 // removing the last link leaves "New" as the first tab stop in that group.
-fn settings_jump(nav : view::View, group : view::View, active : signals::Signal[String], title : String, icon : String) -> Unit {
+fn settings_jump(
+  nav : view::View,
+  group : view::View,
+  active : signals::Signal[String],
+  title : String,
+  icon : String,
+  on_jump? : () -> Unit,
+) -> Unit {
   group.reacts(fn() { group.focus_within() }, fn(inside : Bool) {
     if inside { active.set(title) }
   })
@@ -180,10 +187,15 @@ fn settings_jump(nav : view::View, group : view::View, active : signals::Signal[
       .ground(fn() { if active.get() == title { pal().bar } else if row.pointed() { pal().tile } else { 0L } })
       .says(fn() { Some(view::said(view::Role::Button, label=title, selected=active.get() == title)) })
       .on_press(fn() {
+        active.set(title)
         if group.tree.first_focusable_in(group.id()) is Some(id) {
           if group.tree.view_of(id) is Some(target) {
             target.ask_focus(visible=true) |> ignore
           }
+        }
+        match on_jump {
+          Some(f) => f()
+          None => ()
         }
       })
     row.box(fn(tile : view::View) {
@@ -228,12 +240,12 @@ fn settings_history(group : view::View, k : Kite) -> Unit {
 }
 
 fn settings_links(group : view::View, k : Kite) -> Unit {
-  group.fill().gap(6.0)
+  group.rigid().gap(6.0)
   group.box(fn(t : view::View) {
     t.words("快捷链接", look=look(13.0, weight=500)).ink(fn() { pal().ink })
   })
-  ui::scroll_box(group, fn(links : view::View) {
-    links.pad(4.0)
+  group.box(fn(links : view::View) {
+    links.pad(4.0).radius(5.0).ground(fn() { pal().tile })
     links.each(
       fn() { k.settings.get().links },
       fn(l : Link) { l.id },
@@ -268,28 +280,149 @@ fn settings_links(group : view::View, k : Kite) -> Unit {
         w.words("新建快捷链接", look=look(13.0)).ink(fn() { pal().muted })
       })
     })
-  }).radius(5.0).ground(fn() { pal().tile }) |> ignore
+  }) |> ignore
+}
+
+fn update_version_title(k : Kite) -> String {
+  let b = (k.sys.app_version)()
+  if b > 0 {
+    "Kitebar v\{KITEBAR_APP_VERSION} (Build \{b})"
+  } else {
+    "Kitebar v\{KITEBAR_APP_VERSION}（开发构建）"
+  }
+}
+
+fn update_status_text(st : UpdateUiState, build : Int) -> (String, Bool) {
+  match st {
+    UpdateUiState::Idle =>
+      if build > 0 { ("尚未检查更新", false) } else { ("开发构建未启用自动安装，可手动检查清单", false) }
+    UpdateUiState::Checking => ("正在检查更新…", false)
+    UpdateUiState::UpToDate => ("已是最新版本", false)
+    UpdateUiState::Available(u) => ("发现新版本 v\{u.version} (Build \{u.build})", false)
+    UpdateUiState::Downloading(u, pct) =>
+      if pct >= 0 {
+        ("正在下载 v\{u.version} (\{pct}%)", false)
+      } else {
+        ("正在下载 v\{u.version}…", false)
+      }
+    UpdateUiState::Ready(u) => ("v\{u.version} 已下载就绪，重启后生效", false)
+    UpdateUiState::Installing(u) => ("正在安装 v\{u.version}，即将重启…", false)
+    UpdateUiState::Failed(err, _) => ("更新失败：\{err}", true)
+  }
+}
+
+fn settings_update(group : view::View, k : Kite) -> Unit {
+  group.rigid().gap(6.0)
+  group.box(fn(t : view::View) {
+    t.words("自动更新", look=look(13.0, weight=500)).ink(fn() { pal().ink })
+  })
+  group.box(fn(card : view::View) {
+    card.padding((12.0, 10.0, 12.0, 10.0)).gap(10.0).radius(5.0).ground(fn() { pal().tile })
+    card.box(fn(row : view::View) {
+      row.row(true).gap(12.0).align_items(view::Along::Start)
+      row.box(fn(info : view::View) {
+        info.fill().min_width(0.0).gap(4.0)
+        info.box(fn(ver : view::View) {
+          ver.words(update_version_title(k), look=look(13.0, weight=500)).ink(fn() { pal().ink })
+        })
+        info.box(fn(st : view::View) {
+          st.words(fn() { update_status_text(k.update.get(), (k.sys.app_version)()).0 },
+            look=view::WordsLook::of(12.0, wrap=true, line=16.0))
+            .ink(fn() {
+              if update_status_text(k.update.get(), (k.sys.app_version)()).1 { pal().danger } else { pal().faint }
+            })
+        })
+      })
+      row.pick(fn() { k.update.get() }, fn(actions : view::View, st : UpdateUiState) {
+        actions.row(true).rigid().gap(6.0).align_items(view::Along::Middle)
+        match st {
+          UpdateUiState::Available(u) | UpdateUiState::Downloading(u, _) | UpdateUiState::Ready(u) | UpdateUiState::Installing(u) =>
+            button(actions, "更新日志", fn() { (k.sys.open_url)(u.notes_url) |> ignore })
+          _ => ()
+        }
+        match st {
+          UpdateUiState::Idle | UpdateUiState::UpToDate =>
+            button(actions, "检查更新", fn() { k.check_for_updates(manual=true) })
+          UpdateUiState::Checking =>
+            button(actions, "检查中…", fn() { () })
+          UpdateUiState::Available(u) =>
+            button(actions, "立即下载", fn() { k.download_update(u, now=true) }, primary=true)
+          UpdateUiState::Downloading(_, _) =>
+            button(actions, "下载中…", fn() { () })
+          UpdateUiState::Ready(_) =>
+            button(actions, "重启并更新", fn() { k.apply_update() }, primary=true)
+          UpdateUiState::Installing(_) =>
+            button(actions, "安装中…", fn() { () })
+          UpdateUiState::Failed(_, opt) =>
+            button(actions, "重试", fn() {
+              match opt {
+                Some(u) => k.download_update(u, now=true)
+                None => k.check_for_updates(manual=true)
+              }
+            })
+        }
+      }, at_once=true)
+    })
+    card.box(fn(line : view::View) { line.height(1.0).ground(fn() { pal().line }) })
+    card.box(fn(auto_row : view::View) {
+      auto_row.row(true).gap(12.0).align_items(view::Along::Start)
+      auto_row.box(fn(text : view::View) {
+        text.fill().min_width(0.0).gap(4.0)
+        text.box(fn(t : view::View) {
+          t.words("自动下载更新", look=look(13.0)).ink(fn() { pal().ink })
+        })
+        text.box(fn(t : view::View) {
+          t.words("后台静默下载已签名更新，下次启动或点击重启后生效，失败自动回滚。",
+            look=view::WordsLook::of(12.0, wrap=true, line=16.0)).ink(fn() { pal().faint })
+        })
+      })
+      switch(auto_row, "自动下载更新", fn() { k.settings.get().auto_update }, fn() {
+        k.toggle_auto_update()
+      })
+    })
+  }) |> ignore
 }
 
 fn settings_page(v : view::View, k : Kite) -> Unit {
   settings_title(v, k)
   v.box(fn(body : view::View) {
     body.row(true).fill()
-    let active = signals::signal("快捷键")
+    let active = k.settings_section
     let nav = body.box(fn(side : view::View) {
       side.width(210.0).rigid().padding((14.0, 16.0, 14.0, 0.0)).gap(2.0)
     })
     body.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
     body.box(fn(main : view::View) {
-      main.fill().min_width(0.0).padding((22.0, 16.0, 22.0, 0.0)).gap(10.0)
-      let keys = main.box(fn(panel : view::View) { settings_hotkeys(panel, k) })
-      let history = main.box(fn(panel : view::View) { settings_history(panel, k) })
-      let links = main.box(fn(panel : view::View) { settings_links(panel, k) })
-      settings_jump(nav, keys, active, "快捷键", "key")
-      settings_jump(nav, history, active, "剪贴板历史", "copy")
-      settings_jump(nav, links, active, "快捷链接", "link")
+      main.fill().min_width(0.0)
+      let scroll = view::Scroll::new()
+      let keys_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let history_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let links_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let update_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      ui::scroll_box(main, scroll=scroll, fn(content : view::View) {
+        content.padding((22.0, 16.0, 22.0, 16.0)).gap(14.0)
+        keys_ref.v = Some(content.box(fn(panel : view::View) { settings_hotkeys(panel, k) }))
+        history_ref.v = Some(content.box(fn(panel : view::View) { settings_history(panel, k) }))
+        links_ref.v = Some(content.box(fn(panel : view::View) { settings_links(panel, k) }))
+        update_ref.v = Some(content.box(fn(panel : view::View) { settings_update(panel, k) }))
+      }).fill() |> ignore
+      match (keys_ref.v, history_ref.v, links_ref.v, update_ref.v) {
+        (Some(keys), Some(history), Some(links), Some(upd)) => {
+          settings_jump(nav, keys, active, "快捷键", "key", on_jump=fn() { scroll.put(0.0) })
+          settings_jump(nav, history, active, "剪贴板历史", "copy")
+          settings_jump(nav, links, active, "快捷链接", "link")
+          settings_jump(nav, upd, active, "自动更新", "refresh", on_jump=fn() { scroll.put(scroll.most()) })
+          if signals::untracked(fn() { active.get() }) == "自动更新" {
+            ui::after(upd, 32.0, fn() {
+              scroll.put(scroll.most())
+            }) |> ignore
+          }
+        }
+        _ => ()
+      }
+      main.box(fn(line : view::View) { line.height(1.0).rigid().ground(fn() { pal().line }) })
       main.box(fn(footer : view::View) {
-        footer.row(true).height(60.0).rigid().padding((0.0, 0.0, 0.0, 10.0)).gap(12.0)
+        footer.row(true).height(69.0).rigid().padding((22.0, 0.0, 22.0, 10.0)).gap(12.0)
           .align_items(view::Along::Middle)
         footer.box(fn(status : view::View) {
           status.fill().min_width(0.0)

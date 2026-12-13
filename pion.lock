@@ -58,6 +58,13 @@ rev = "58c8c672a1c462129aad381c709dcc1d1a0d1a22"
 subdir = "packages/thumbhash"
 
 [[package]]
+name = "updater"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:updater-v0.1.2"
+rev = "570b394f4f828fb05b4db8e9ae7d2a666d1e7dd8"
+subdir = "packages/updater"
+
+[[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:url-v0.1.3"

@@ -12,11 +12,14 @@ codec = { path = "../invar/packages/codec" }
 collections = { path = "../invar/packages/collections" }
 host = { path = "../invar/packages/host" }
 hostapi = { path = "../invar/packages/hostapi" }
+icons = { path = "../invar/packages/icons" }
 paint = { path = "../invar/packages/paint" }
 signals = { path = "../invar/packages/signals" }
 text = { path = "../invar/packages/text" }
 ui = { path = "../invar/packages/ui" }
 ui_svg = { path = "../invar/packages/ui_svg" }
+updater = { path = "../invar/packages/updater" }
+updater_sys = { path = "../invar/packages/updater_sys" }
 utf16 = { path = "../invar/packages/utf16" }
 view = { path = "../invar/packages/view" }
 
@@ -35,6 +38,7 @@ frameworks = [
   "AVFoundation",
   "CoreMedia",
   "CoreVideo",
+  "Security",
   "WebKit",
 ]
 

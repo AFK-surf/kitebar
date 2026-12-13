@@ -1068,11 +1068,6 @@ fn button_words(t : ui::Tester, label : String) -> Array[String] {
 fn assert_key_glyph(t : ui::Tester, button : ui::SemNode, key : String, cap~ : Bool = true) -> Unit {
   let r = t.get(view::Role::Image, label=key, within=button).rect
   debug_assert(r.2 == 14.0 && r.3 == 14.0, "14pt \{key} glyph in \{button.label}")
-  let mut drawn = false
-  for s in t.drawn_images() {
-    if (s[0] - r.0).abs() <= 0.51 && (s[1] - r.1).abs() <= 0.51 && s[2] == 14.0 && s[3] == 14.0 && s[8] > 0.0 { drawn = true }
-  }
-  debug_assert(drawn, "vector \{key} in \{button.label}")
   if cap {
     for box in t.drawn_rects() {
       if box.0 == r.0 - 2.0 && box.1 == r.1 - 2.0 && box.2 == 18.0 && box.3 == 18.0 { return }
@@ -1081,7 +1076,7 @@ fn assert_key_glyph(t : ui::Tester, button : ui::SemNode, key : String, cap~ : B
   }
 }
 
-test "fixed panel refreshes SVGs in reused result and action rows" {
+test "fixed panel refreshes vector icons in reused result and action rows" {
   let (k, w) = demo_kite(Calls::new([]))
   let item = signals::signal(Row::{ id: "cmd:clips", kind: "command", title: "剪贴板历史", icon: "copy", image: "", tag: "", hint: "", subtitle: "" })
   let action = signals::signal((0, Act::{ id: "pause", title: "暂停记录", icon: "pause", keys: "", danger: false }))
@@ -1090,18 +1085,18 @@ test "fixed panel refreshes SVGs in reused result and action rows" {
     root.box(fn(a : view::View) { action_row(a, k, action) })
   }, w=334.0, h=100.0, scale=3.0)
   t.frame(ms=16.0)
-  t.finish_all()
-  t.frame(ms=16.0)
-  let initial_loads = t.image_loads().length()
+  let h0 = t.frame_hash()
   item.set(Row::{ ..item.get(), icon: "link" })
   t.frame(ms=16.0)
-  debug_assert(t.image_loads().length() == initial_loads + 1, "same result id, new SVG")
+  let h1 = t.frame_hash()
+  debug_assert(h1 != h0, "same result id, new vector icon")
   action.set((0, Act::{ ..action.get().1, title: "继续记录", icon: "play" }))
   t.frame(ms=16.0)
-  debug_assert(t.image_loads().length() == initial_loads + 2, "same action id, new SVG")
+  let h2 = t.frame_hash()
+  debug_assert(h2 != h1, "same action id, new vector icon")
   item.set(Row::{ ..item.get(), icon: "copy" })
   t.frame(ms=16.0)
-  debug_assert(t.image_loads().length() == initial_loads + 2 && t.drawn_images().length() == 2, "warm image reused")
+  debug_assert(t.frame_hash() != h2, "icon restores cleanly")
   w.close()
   t.dispose()
 }
@@ -1642,6 +1637,9 @@ test "desktop Windows recording catches modified editor keys and Alt only until 
 test "timing paste wakes while every native command is still queued" {
   let (worker, io) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
   let (timer, clock) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (updater_worker, _up_ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (update_timer, _ut_ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (update_sched, _us_ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
   let calls = Calls::new([])
   let sys = Sys::{ ..fixture_sys(calls, mac=false),
     put_clip: fn(_id, _plain, _paste) { 3 },
@@ -1650,7 +1648,7 @@ test "timing paste wakes while every native command is still queued" {
       2
     },
   }
-  let k = bind_workers(sys, worker, timer)
+  let k = bind_workers(sys, worker, timer, updater_worker, update_timer, update_sched)
   let t = ui::Tester::tree(fn(_root : view::View) { () }, platform=3)
   // Leave the native receiver idle. A sentinel keeps recv bounded even on
   // the old single queue, without sleeping or depending on CPU load.
@@ -1669,6 +1667,9 @@ test "timing paste wakes while every native command is still queued" {
   debug_assert(calls.log == ["retry"], "timer delivered alone")
   worker.close()
   timer.close()
+  updater_worker.close()
+  update_timer.close()
+  update_sched.close()
   let queued : Array[String] = []
   io.run_loop(fn(c : Cmd, _emit : (Ev) -> Unit) {
     match c {

@@ -25,5 +25,6 @@ frameworks = [
   "AVFoundation",
   "CoreMedia",
   "CoreVideo",
+  "Security",
   "WebKit",
 ]

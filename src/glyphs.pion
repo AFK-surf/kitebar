@@ -1,36 +1,64 @@
-// Comma desktop glyphs. Only name and logical size affect the SVG.
-// Invar shares the parsed picture and rasterizes at the display scale.
-import "ui_svg"
+// Vector interface icons backed by MIT `invar/packages/icons`.
+// Rendered directly as GPU `paint::Shape` contours without SVG rasterization.
+import "icons"
+import "paint"
+import "ui"
 import "view"
 
-let glyph_cache : Map[String, String] = Map::new()
+fn scale_points(points : Array[Double], scale : Double) -> Array[Double] {
+  if scale != 1.0 {
+    for i in 0..<points.length() {
+      points[i] = points[i] * scale
+    }
+  }
+  points
+}
 
-fn glyph_svg(name : String, size : Double) -> String {
-  let key = name + ":" + size.to_string()
-  match glyph_cache.get(key) {
-    Some(svg) => return svg
-    None => ()
+// MIT 24x24 return-key glyph drawn on the same grid and stroke scale as `invar/packages/icons`.
+fn enter_shapes(size : Double, ink : Int64) -> Array[paint::Shape] {
+  if !(size > 0.0) {
+    return []
   }
-  let raw = glyph_source(name)
-  if raw == "" || size <= 0.0 {
-    return ""
+  let scale = size / 24.0
+  let width = ui::dmax(1.0, 2.0 * scale)
+  [
+    paint::shape_of([
+      (scale_points([
+        19.5, 5.5,
+        19.5, 11.7,
+        19.35, 12.45,
+        18.95, 13.0,
+        18.3, 13.38,
+        17.5, 13.5,
+        4.8, 13.5,
+      ], scale), false),
+      (scale_points([
+        9.3, 9.0,
+        4.8, 13.5,
+        9.3, 18.0,
+      ], scale), false),
+    ], stroke=ink, width=width),
+  ]
+}
+
+fn glyph_shapes(name : String, size : Double, ink~ : Int64 = 0x01010100L) -> Array[paint::Shape] {
+  if !(size > 0.0) {
+    return []
   }
-  // The generated set has a 24-unit viewBox and only standard 2-unit
-  // strokes. Like comma_ui/icon.pion, keep those at 1.5 screen points.
-  let width = (1.5 * 24.0 / size).to_string()
-  let scaled = raw.replace("stroke-width=\"2\"", "stroke-width=\"" + width + "\"")
-  let svg = if name == "more-vertical" {
-    scaled.replace("fill=\"none\">", "fill=\"none\"><g transform=\"rotate(90 12 12)\">").replace("</svg>", "</g></svg>")
-  } else {
-    scaled
+  match name {
+    "enter" => enter_shapes(size, ink)
+    _ => icons::icon_shapes(name, size, ink)
   }
-  if glyph_cache.length() < 256 {
-    glyph_cache.set(key, svg)
-  }
-  svg
 }
 
 fn glyph_node(parent : view::View, name : String, size~ : Double, ink~ : () -> Int64) -> view::View {
-  let node = ui_svg::SvgIcon(parent, xml=glyph_svg(name, size), size=size, color_by=ink)
-  node.shrink(0.0).points(false)
+  parent.box(fn(node : view::View) {
+    node
+      .width(size)
+      .height(size)
+      .shrink(0.0)
+      .points(false)
+      .shapes(glyph_shapes(name, size))
+      .tint(ink)
+  })
 }
