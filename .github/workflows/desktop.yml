@@ -26,8 +26,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 3
     env:
-      PION_REV: 413204a153e1511a0d34b83ef392b3a3889d9fbf
-      INVAR_REV: 8532490430be3d121f3659992db444bcfa42e908
+      PION_REV: 12911f5699625c216a5aa056d3637f5c66624d46
+      INVAR_REV: 371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22
     steps:
       - name: Record job start
         shell: bash
@@ -37,22 +37,6 @@ jobs:
         with:
           persist-credentials: false
           path: kitebar
-
-      - name: Fetch pinned public Invar source
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          GIT_TERMINAL_PROMPT: '0'
-        run: |
-          set -euo pipefail
-          git init -q invar
-          git -C invar fetch -q --no-tags --depth=1 https://github.com/AFK-surf/invar.git "$INVAR_REV"
-          fetched=$(git -C invar rev-parse --verify FETCH_HEAD)
-          if [[ "$fetched" != "$INVAR_REV" ]]; then
-            echo "::error::Unexpected Invar revision $fetched"
-            exit 1
-          fi
-          git -C invar checkout -q --detach FETCH_HEAD
 
       - name: Restore Pion dependencies and compilation cache
         id: cache

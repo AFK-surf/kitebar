@@ -1,0 +1,155 @@
+// The settings' text kept on disk: `settings.json` in the host's data folder (`hostapi::data_root()`), read and
+// written only on the worker. The folder must be a real directory (never a link), POSIX keeps it 0700 and the file
+// 0600, a write replaces the file atomically, and either side refuses empty or over-2-MiB text.
+
+import "codec"
+import "fs"
+import "ioerr"
+
+/// The largest settings text kept or read back (2 MiB).
+pub let SETTINGS_MAX_BYTES : Int = 2097152
+
+let SETTINGS_FILE : String = "settings.json"
+
+enum Stored {
+  Text(String)
+  Missing
+  Refused
+}
+
+fn is_dir(world : World, dir : String) -> Result[Bool, ioerr::IoError] {
+  match fs::lstat(world, dir) {
+    Ok(m) =>
+    match m.kind {
+      fs::FileKind::Dir => Ok(true)
+      _ => Ok(false)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn not_found(e : ioerr::IoError) -> Bool {
+  match e.kind {
+    ioerr::ErrorKind::NotFound => true
+    _ => false
+  }
+}
+
+fn read_bytes(world : World, f : fs::File, size : Int) -> Option[Bytes] {
+  let out = Bytes::new(size)
+  let mut got = 0
+  while got < size {
+    match fs::read_into(world, f, out, got, size - got) {
+      Ok(n) if n > 0 => got = got + n
+      _ => return None
+    }
+  }
+  Some(out)
+}
+
+fn read_in(world : World, dir : String) -> Stored {
+  match is_dir(world, dir) {
+    Ok(true) => ()
+    Ok(false) => return Stored::Refused
+    Err(e) => return if not_found(e) { Stored::Missing } else { Stored::Refused }
+  }
+  let f = match fs::open_read_nofollow(world, fs::join(dir, SETTINGS_FILE)) {
+    Ok(f) => f
+    Err(e) => return if not_found(e) { Stored::Missing } else { Stored::Refused }
+  }
+  let bytes = match fs::file_metadata(world, f) {
+    Ok(m) =>
+    match m.kind {
+      fs::FileKind::File if m.size > 0L && m.size <= SETTINGS_MAX_BYTES.to_int64() => read_bytes(world, f, m.size.to_int())
+      _ => None
+    }
+    Err(_) => None
+  }
+  fs::close(world, f) |> ignore
+  match bytes {
+    Some(b) => {
+      let text = b.to_string()
+      if codec::utf8_text(b, b.length()) == text { Stored::Text(text) } else { Stored::Refused }
+    }
+    None => Stored::Refused
+  }
+}
+
+fn parent_dir(path : String) -> String {
+  let mut i = path.length() - 1
+  while i > 0 {
+    let c = path[i].to_int()
+    if c == 47 || (fs::is_windows() && c == 92) {
+      return path.slice(0, i)
+    }
+    i = i - 1
+  }
+  ""
+}
+
+/// The kept settings' text, "" when there is none or it is refused. `legacy`: where none is kept yet, take the text a
+/// Windows build before 0.1.4 kept in the sibling `Kitebar` folder, keeping it here too.
+pub fn load_settings(world : World, data_root : String, legacy~ : Bool = false) -> String {
+  if data_root == "" {
+    return ""
+  }
+  match read_in(world, data_root) {
+    Stored::Text(text) => text
+    Stored::Refused => ""
+    Stored::Missing => {
+      let parent = parent_dir(data_root)
+      if !legacy || parent == "" {
+        return ""
+      }
+      match read_in(world, fs::join(parent, "Kitebar")) {
+        Stored::Text(text) => {
+          save_settings(world, data_root, text) |> ignore
+          text
+        }
+        _ => ""
+      }
+    }
+  }
+}
+
+/// Keep `text` as the settings, replacing the file at once; false when refused or not written.
+pub fn save_settings(world : World, data_root : String, text : String) -> Bool {
+  let bytes = text.to_bytes()
+  if data_root == "" || bytes.length() == 0 || bytes.length() > SETTINGS_MAX_BYTES {
+    return false
+  }
+  let parent = parent_dir(data_root)
+  if parent != "" {
+    match fs::create_dir_all(world, parent) {
+      Ok(_) => ()
+      Err(_) => return false
+    }
+  }
+  match fs::create_dir_mode(world, data_root, 448) {
+    Ok(_) => ()
+    Err(_) => return false
+  }
+  match is_dir(world, data_root) {
+    Ok(true) => ()
+    _ => return false
+  }
+  let posix = !fs::is_windows()
+  if posix {
+    match fs::set_permissions(world, data_root, 448) {
+      Ok(_) => ()
+      Err(_) => return false
+    }
+  }
+  let path = fs::join(data_root, SETTINGS_FILE)
+  match fs::write_atomic(world, path, bytes) {
+    Ok(_) => ()
+    Err(_) => return false
+  }
+  if posix {
+    match fs::set_permissions(world, path, 384) {
+      Ok(_) => ()
+      Err(_) => return false
+    }
+  }
+  true
+}

@@ -141,8 +141,12 @@ pub fn verify_kitebar_feed(
     return Err("unsigned outer deltas are not allowed")
   }
   let expected_kind = update_expected_kind(mac)
-  match updater::verify_feed_signature(feed, pubkeys, expected_kind=expected_kind) {
+  match updater::verify_feed_signature(feed, pubkeys, expected_kind=expected_kind, now_unix=now_unix, require_expiry=true) {
     Ok(_) => ()
+    // Expiry is checked only once the signature, kind and outer build's binding to the signed build hold: an expired
+    // feed for a build already installed still reads as up to date.
+    Err(e) if e.contains("has expired") =>
+    return if feed.version_code <= current_build { Ok(None) } else { Err("signed release manifest has expired") }
     Err(e) => return Err(e)
   }
   let signed = match feed.signed {

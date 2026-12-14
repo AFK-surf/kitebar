@@ -280,75 +280,6 @@ Blob *kb_icon(const char *s, int n) {
   return result;
 }
 
-static wchar_t *settings_dir(void) {
-  PWSTR base = NULL;
-  HRESULT hr = SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base);
-  wchar_t *dir = SUCCEEDED(hr) ? join(base, L"Kitebar") : NULL;
-  CoTaskMemFree(base);
-  return dir;
-}
-static int private_dir(const wchar_t *dir) {
-  DWORD a = GetFileAttributesW(dir);
-  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT);
-}
-static Blob *read_settings(const wchar_t *dir) {
-  if (!dir || !private_dir(dir)) return NULL;
-  wchar_t *path = join(dir, L"settings.json");
-  if (!path) return NULL;
-  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                         FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-  free(path);
-  if (f == INVALID_HANDLE_VALUE) return NULL;
-  Blob *b = NULL;
-  LARGE_INTEGER size;
-  if (GetFileType(f) == FILE_TYPE_DISK && GetFileSizeEx(f, &size) &&
-      size.QuadPart > 0 && size.QuadPart <= KB_MAX_SETTINGS) {
-    DWORD n = size.LowPart, got = 0;
-    char *bytes = malloc(n);
-    if (bytes && ReadFile(f, bytes, n, &got, NULL) && got == n &&
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, n, NULL, 0)) b = blob(bytes, n);
-    free(bytes);
-  }
-  CloseHandle(f);
-  return b;
-}
-static int write_settings(const wchar_t *dir, const char *s, int n) {
-  if (!dir || n <= 0 || n > KB_MAX_SETTINGS ||
-      !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, NULL, 0)) return 0;
-  if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
-  if (!private_dir(dir)) return 0;
-  GUID guid;
-  wchar_t name[40];
-  if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(&guid, name, 40)) return 0;
-  wchar_t *path = join(dir, L"settings.json"), *tmp = join(dir, name);
-  int ok = 0;
-  if (tmp && path) {
-    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f != INVALID_HANDLE_VALUE) {
-      DWORD done = 0;
-      ok = WriteFile(f, s, n, &done, NULL) && done == (DWORD)n && FlushFileBuffers(f);
-      if (!CloseHandle(f)) ok = 0;
-      if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-      if (!ok) DeleteFileW(tmp);
-    }
-  }
-  free(path);
-  free(tmp);
-  return ok;
-}
-Blob *kb_load(void) {
-  wchar_t *dir = settings_dir();
-  Blob *b = read_settings(dir);
-  free(dir);
-  return b;
-}
-int kb_save(const char *s, int n) {
-  wchar_t *dir = settings_dir();
-  int ok = write_settings(dir, s, n);
-  free(dir);
-  return ok;
-}
-
 // WIC expects a BMP file header for a packed CF_DIB. Keep the original
 // clipboard bytes unchanged, constructing the header only for the preview.
 static DWORD dib_offset(Blob *dib, BITMAPINFOHEADER *header) {
@@ -1036,162 +967,17 @@ int kb_system_action(const char *action, int n) {
   return 0;
 }
 
-static const wchar_t *const KB_RUN_SUBKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t *const KB_RUN_VALUE = L"Kitebar";
-
-static wchar_t *current_exe_path(void) {
-  DWORD cap = 512;
-  while (cap <= 32768) {
-    wchar_t *buf = malloc(cap * sizeof(wchar_t));
-    if (!buf) return NULL;
-    DWORD n = GetModuleFileNameW(NULL, buf, cap);
-    if (!n) { free(buf); return NULL; }
-    if (n < cap) {
-      buf[n] = 0;
-      return buf;
-    }
-    free(buf);
-    cap *= 2;
-  }
-  return NULL;
-}
-
-static wchar_t *quote_exe_path(const wchar_t *exe_path) {
-  if (!exe_path || !*exe_path) return NULL;
-  size_t len = wcslen(exe_path);
-  wchar_t *quoted = malloc((len + 3) * sizeof(wchar_t));
-  if (!quoted) return NULL;
-  quoted[0] = L'"';
-  memcpy(quoted + 1, exe_path, len * sizeof(wchar_t));
-  quoted[len + 1] = L'"';
-  quoted[len + 2] = 0;
-  return quoted;
-}
-
-static wchar_t *launch_at_login_read_key(const wchar_t *subkey) {
-  if (!subkey || !*subkey) return NULL;
+// Kitebar 0.1.1-0.1.3 kept its own "Kitebar" Run value; the host now owns Run\<app id>.
+// Delete the old value once and say whether it named a command.
+static int take_run_value(const wchar_t *subkey) {
   HKEY key = NULL;
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return NULL;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) return 0;
   DWORD type = 0, bytes = 0;
-  LONG rc = RegQueryValueExW(key, KB_RUN_VALUE, NULL, &type, NULL, &bytes);
-  wchar_t *out = NULL;
-  if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && bytes >= sizeof(wchar_t) && bytes <= 65536) {
-    size_t chars = bytes / sizeof(wchar_t);
-    out = calloc(chars + 1, sizeof(wchar_t));
-    if (out) {
-      DWORD read_bytes = bytes;
-      if (RegQueryValueExW(key, KB_RUN_VALUE, NULL, &type, (LPBYTE)out, &read_bytes) != ERROR_SUCCESS) {
-        free(out);
-        out = NULL;
-      } else {
-        out[chars] = 0;
-      }
-    }
-  }
+  LONG rc = RegQueryValueExW(key, L"Kitebar", NULL, &type, NULL, &bytes);
+  int found = rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && bytes > sizeof(wchar_t);
+  if (rc == ERROR_SUCCESS) RegDeleteValueW(key, L"Kitebar");
   RegCloseKey(key);
-  return out;
+  return found;
 }
 
-static int launch_at_login_get_key(const wchar_t *subkey) {
-  wchar_t *val = launch_at_login_read_key(subkey);
-  if (!val) return 0;
-  const wchar_t *p = val;
-  while (*p == L' ' || *p == L'\t') ++p;
-  int non_empty = *p != 0;
-  free(val);
-  return non_empty;
-}
-
-static int launch_at_login_set_key(const wchar_t *subkey, const wchar_t *exe_path, int on) {
-  if (!subkey || !*subkey) return 0;
-  HKEY key = NULL;
-  if (on) {
-    wchar_t *quoted = quote_exe_path(exe_path);
-    if (!quoted) return 0;
-    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL);
-    if (rc != ERROR_SUCCESS) {
-      free(quoted);
-      return 0;
-    }
-    DWORD bytes = (DWORD)((wcslen(quoted) + 1) * sizeof(wchar_t));
-    rc = RegSetValueExW(key, KB_RUN_VALUE, 0, REG_SZ, (const BYTE *)quoted, bytes);
-    RegCloseKey(key);
-    free(quoted);
-    return rc == ERROR_SUCCESS ? 1 : 0;
-  }
-  LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_SET_VALUE, &key);
-  if (rc == ERROR_FILE_NOT_FOUND) return 1;
-  if (rc != ERROR_SUCCESS) return 0;
-  rc = RegDeleteValueW(key, KB_RUN_VALUE);
-  RegCloseKey(key);
-  return (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND) ? 1 : 0;
-}
-
-static int launch_at_login_sync_key(const wchar_t *subkey, const wchar_t *exe_path) {
-  wchar_t *current = launch_at_login_read_key(subkey);
-  if (!current) return 0;
-  const wchar_t *p = current;
-  while (*p == L' ' || *p == L'\t') ++p;
-  if (!*p) {
-    free(current);
-    return 0;
-  }
-  wchar_t *expected = quote_exe_path(exe_path);
-  if (expected && _wcsicmp(current, expected) != 0) {
-    launch_at_login_set_key(subkey, exe_path, 1);
-  }
-  free(expected);
-  free(current);
-  return 1;
-}
-
-int kb_launch_at_login_get(void) {
-  if (!launch_at_login_get_key(KB_RUN_SUBKEY)) return 0;
-  wchar_t *exe = current_exe_path();
-  if (exe) {
-    launch_at_login_sync_key(KB_RUN_SUBKEY, exe);
-    free(exe);
-  }
-  return 1;
-}
-
-int kb_launch_at_login_set(int on) {
-  if (!on) return launch_at_login_set_key(KB_RUN_SUBKEY, NULL, 0);
-  wchar_t *exe = current_exe_path();
-  if (!exe) return 0;
-  int ok = launch_at_login_set_key(KB_RUN_SUBKEY, exe, 1);
-  free(exe);
-  return ok;
-}
-
-static Blob *parse_env_value(const char *data, size_t n, const char *key) {
-  if (!data || !n || !key || !*key) return NULL;
-  size_t klen = strlen(key);
-  size_t i = 0;
-  while (i < n) {
-    size_t start = i;
-    while (i < n && data[i] != '\n') ++i;
-    size_t end = i;
-    if (i < n && data[i] == '\n') ++i;
-    while (end > start && (data[end - 1] == '\r' || data[end - 1] == ' ' || data[end - 1] == '\t')) --end;
-    while (start < end && (data[start] == ' ' || data[start] == '\t')) ++start;
-    if (end - start > klen + 1 && !memcmp(data + start, key, klen) && data[start + klen] == '=') {
-      size_t vstart = start + klen + 1;
-      while (vstart < end && (data[vstart] == ' ' || data[vstart] == '\t')) ++vstart;
-      if (end > vstart) return blob(data + vstart, end - vstart);
-    }
-  }
-  return NULL;
-}
-
-Blob *kb_app_version_string(void) {
-  HMODULE mod = GetModuleHandleW(NULL);
-  HRSRC res = FindResourceW(mod, L"MBUI_ENV", MAKEINTRESOURCEW(10));
-  if (!res) return NULL;
-  DWORD sz = SizeofResource(mod, res);
-  if (!sz || sz > 65536) return NULL;
-  HGLOBAL loaded = LoadResource(mod, res);
-  if (!loaded) return NULL;
-  const char *data = (const char *)LockResource(loaded);
-  return data ? parse_env_value(data, sz, "MBUI_VERSION") : NULL;
-}
+int kb_take_legacy_run_entry(void) { return take_run_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"); }

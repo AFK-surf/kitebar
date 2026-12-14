@@ -1,5 +1,5 @@
 // Kitebar's settings: what is kept between runs (hotkeys, web quick links, use history, theme, explicitly pinned
-// plain-text clips, and the clipboard switch), as the UTF-8 JSON text `desktop::load_settings` / `save_settings` keep.
+// plain-text clips, and the clipboard switch), as the UTF-8 JSON text `load_settings` / `save_settings` keep.
 // Regular clipboard history stays in memory only and is never written to disk.
 
 import "codec"

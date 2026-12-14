@@ -4,6 +4,7 @@
 
 import "codec"
 import "desktop"
+import "fs"
 import "ui"
 
 pub enum Cmd {
@@ -65,10 +66,10 @@ pub fn apps_of_text(text : String) -> Array[(String, String)] {
   out
 }
 
-fn start_worker(world : World, s : Scope) -> ui::Worker[Cmd, Ev] {
+fn start_worker(world : World, s : Scope, data_root : String) -> ui::Worker[Cmd, Ev] {
   let (worker, ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
   spawn(s, fn() -> Unit {
-    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) { handle_native(world, cmd, emit) })
+    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) { handle_native(world, data_root, cmd, emit) })
   })
   worker
 }
@@ -102,10 +103,11 @@ fn bind_workers(
   k
 }
 
-pub fn handle_native(world : World, cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+/// `data_root`: the host's data folder (`hostapi::data_root()`, read once on the main thread), where settings are kept.
+pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
   match cmd {
-    Cmd::LoadSettings => emit(Ev::Settings(desktop::load_settings()))
-    Cmd::SaveSettings(text) => emit(Ev::Saved(desktop::save_settings(text)))
+    Cmd::LoadSettings => emit(Ev::Settings(load_settings(world, data_root, legacy=fs::is_windows())))
+    Cmd::SaveSettings(text) => emit(Ev::Saved(save_settings(world, data_root, text)))
     Cmd::LoadApps => {
       let apps : Array[(String, String)] = []
       for a in desktop::applications() {

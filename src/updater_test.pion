@@ -3,7 +3,8 @@ import "ui"
 import "updater"
 import "view"
 
-// Cross-language Ed25519 test vectors signed by `scripts/sign_release.py` with RFC 8032 seed 1 & seed 2 (expires=2000000000).
+// Ed25519 test vectors with RFC 8032 seed 1 & seed 2 (expires=2000000000): the `versionCode` feeds the retired Python
+// signer wrote for v0.1.1-v0.1.3, and the `build` feed `invar-updater sign-manifest` writes now.
 let test_pubkey_b64 : String = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 
 let test_pubkey2_b64 : String = "PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="
@@ -18,7 +19,7 @@ let test_signed_mac_feed_key2 : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-
 let test_outer_notes_spoof_feed : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://evil.example/phish\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsInNoYTI1NiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzaXplIjoxMjM0NTY3OCwidmVyc2lvbiI6IjAuMS4xMiJ9\",\"signature\":\"ekgLxLCyUnrZ8zcTRIJCkxppk6lLqfU6gORtLZ0hILsvDvmnruSnNFvHtbP2M928pBkBi6kr6jYKrzY5zHthDg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
 
 test "updater verifies cross-language Ed25519 manifest and rejects adversarial outer tampering" {
-  // Valid manifest signed by scripts/sign_release.py passes against matching pubkey, platform & non-expired clock.
+  // Valid manifest signed by the retired Python signer passes against matching pubkey, platform & non-expired clock.
   match verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) {
     Ok(Some(u)) => {
       debug_assert(u.version == "0.1.12" && u.build == 1012, "version and build")
@@ -96,6 +97,35 @@ test "updater verifies cross-language Ed25519 manifest and rejects adversarial o
   // Unsigned feed rejected.
   let unsigned = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
   debug_assert(verify_kitebar_feed(unsigned, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "unsigned feed rejected")
+}
+
+// `invar-updater sign-manifest --seed-env` with seed 1: the outer feed mirrors `build` (no `versionCode`) and no `notes_url`.
+let test_sign_manifest_win_feed : String = "{\"version\":\"0.1.13\",\"build\":1013,\"file\":\"Kitebar-0.1.13-1013-x64-win.zip\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":23456789,\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMywiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEzLTEwMTMteDY0LXdpbi56aXAiLCJraW5kIjoid2luZG93cy14NjQiLCJub3Rlc191cmwiOiJodHRwczovL2dpdGh1Yi5jb20vQUZLLXN1cmYva2l0ZWJhci9yZWxlYXNlcy90YWcvdjAuMS4xMyIsInNoYTI1NiI6ImJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIiLCJzaXplIjoyMzQ1Njc4OSwidmVyc2lvbiI6IjAuMS4xMyJ9\",\"signature\":\"kRW+LaamzwRsECSh/GLrr2Jz65rwcv+S/dyuUL9Wpsk9pAigEUMgRHxM1E27ztBY9AE/vK4cxTZREfq50xIpBg==\"}}"
+
+test "updater verifies feeds signed by invar-updater sign-manifest" {
+  match verify_kitebar_feed(test_sign_manifest_win_feed, 1000, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) {
+    Ok(Some(u)) => {
+      debug_assert(u.version == "0.1.13" && u.build == 1013, "version and build from the signed release")
+      debug_assert(u.file == "Kitebar-0.1.13-1013-x64-win.zip" && u.size == 23456789L, "artifact name and size")
+      debug_assert(u.sha256 == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "artifact digest")
+      debug_assert(u.notes_url == "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.13", "signed notes URL")
+      debug_assert(u.url == "https://github.com/AFK-surf/kitebar/releases/download/v0.1.13/Kitebar-0.1.13-1013-x64-win.zip", "release URL")
+    }
+    Ok(None) => debug_assert(false, "expected available update")
+    Err(e) => debug_assert(false, "expected a valid sign-manifest feed, got: \{e}")
+  }
+  debug_assert(
+    verify_kitebar_feed(test_sign_manifest_win_feed, 1013, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) == Ok(None),
+    "same build is up to date",
+  )
+  debug_assert(verify_kitebar_feed(test_sign_manifest_win_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "Windows feed rejected on macOS")
+  debug_assert(
+    verify_kitebar_feed(test_sign_manifest_win_feed, 1000, false, pubkeys=[test_pubkey_b64], now_unix=2000000001L) == Err("signed release manifest has expired"),
+    "expired feed rejected",
+  )
+  let outer_build = test_sign_manifest_win_feed.replace("\"build\":1013", "\"build\":1014")
+  debug_assert(verify_kitebar_feed(outer_build, 1000, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "tampered outer build rejected")
+  debug_assert(verify_kitebar_feed(test_sign_manifest_win_feed, 1000, false, pubkeys=[test_pubkey2_b64], now_unix=test_now_unix).is_err(), "other key rejected")
 }
 
 test "updater settings persist auto_update and default true for legacy settings" {
