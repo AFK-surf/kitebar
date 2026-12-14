@@ -1492,9 +1492,20 @@ fn Kite::pinned_act(self : Kite, pid : String, act : String) -> Unit {
   }
   match act {
     "unpin" => {
+      let text = match self.pinned_of(pid) { Some(p) => p.text, None => "" }
       self.save(settings_unpin_clip(self.settings.get(), pid))
+      // The live clip the pin hid comes back: it keeps the selection.
+      let mut kept = false
+      if text != "" {
+        for c in self.clips.get() {
+          if !c.image && c.text == text {
+            kept = self.select_id("clip:\{c.id}")
+            break
+          }
+        }
+      }
       let n = self.rows.get().length()
-      if self.selected.get() >= n {
+      if !kept && self.selected.get() >= n {
         self.select(if n > 0 { n - 1 } else { 0 })
       }
       self.notice.set("已取消置顶")
@@ -1527,6 +1538,8 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
       for c in self.clips.get() {
         if c.id == id && !c.image {
           self.save(settings_pin_clip(self.settings.get(), c.text, c.source))
+          let pinned = self.settings.get().pinned_clips
+          if pinned.length() > 0 { self.select_id("pin:" + pinned[0].id) |> ignore }
           if c.text.length() >= 4090 {
             self.notice.set("已置顶条目（超长文本仅保留前 4 KB）")
           } else {
@@ -1915,6 +1928,7 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
           ]
         "clip" => {
           let pinned = r.id.starts_with("pin:")
+          let pin_keys = if mac { "⇧⌘P" } else { "Ctrl+Shift+P" }
           let out = [
             Act::{ id: "default", title: "粘贴", keys: enter, icon: "arrow-up-right", danger: false },
             Act::{ id: "copy", title: "仅复制", keys: cmd + enter, icon: "copy", danger: false },
@@ -1923,9 +1937,9 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
             out.push(Act::{ id: "plain", title: "粘贴为纯文本", keys: if mac { "⇧↵" } else { "Shift+Enter" }, icon: "file-text", danger: false })
           }
           if pinned {
-            out.push(Act::{ id: "unpin", title: "取消置顶", keys: "", icon: "pin", danger: false })
+            out.push(Act::{ id: "unpin", title: "取消置顶", keys: pin_keys, icon: "pin", danger: false })
           } else if r.tag != "图片" {
-            out.push(Act::{ id: "pin", title: "置顶条目", keys: "", icon: "pin", danger: false })
+            out.push(Act::{ id: "pin", title: "置顶条目", keys: pin_keys, icon: "pin", danger: false })
           }
           out.push(Act::{ id: "pause", title: if self.watching.get() { "暂停记录" } else { "继续记录" }, keys: "", icon: if self.watching.get() { "pause" } else { "play" }, danger: false })
           if !pinned {
@@ -1942,15 +1956,49 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
 pub fn Kite::toggle_actions(self : Kite) -> Unit {
   if self.actions_open.get() {
     self.close_menus()
-  } else if self.acts().length() > 0 {
-    self.pending.v = None
-    self.hovered.set(None)
-    self.close_menus(refocus=false)
-    self.field.let_go()
-    self.action_sel.set(0)
-    self.actions_open.set(true)
-    self.action_field.focus()
+  } else {
+    self.open_actions()
   }
+}
+
+/// A row's menu asked for (its secondary click): that row selected, then its action menu opened in the usual place.
+pub fn Kite::open_actions_for(self : Kite, index : Int) -> Unit {
+  if index < 0 || index >= self.rows.get().length() { return }
+  self.close_menus(refocus=false)
+  self.select(index)
+  self.open_actions()
+}
+
+fn Kite::open_actions(self : Kite) -> Unit {
+  if self.acts().length() == 0 { return }
+  self.pending.v = None
+  self.hovered.set(None)
+  self.close_menus(refocus=false)
+  self.field.let_go()
+  self.action_sel.set(0)
+  self.actions_open.set(true)
+  self.action_field.focus()
+}
+
+/// The clip shown by key (`pin:<id>` or `clip:<id>`) pinned or unpinned, whatever row is selected or hovered.
+pub fn Kite::toggle_pin_key(self : Kite, key : String) -> Unit {
+  self.pending.v = None
+  if key.starts_with("pin:") {
+    self.pinned_act(key.slice(4, key.length()), "unpin")
+  } else if key.starts_with("clip:") {
+    self.clip_act(digits(key.slice(5, key.length())), "pin")
+  }
+}
+
+/// The row whose id is `id` selected; false when no row has it.
+fn Kite::select_id(self : Kite, id : String) -> Bool {
+  for i, row in self.rows.get() {
+    if row.id == id {
+      self.select(i)
+      return true
+    }
+  }
+  false
 }
 
 pub fn Kite::run_act(self : Kite, id : String) -> Unit {

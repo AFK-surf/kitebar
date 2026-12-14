@@ -69,6 +69,16 @@ test "pinned clips persist, deduplicate live clips, survive clear-all and suppor
     t.frame(ms=16.0)
     debug_assert(k.clip_type.get() == "all" && k.rows.get().length() == 3, "all filter pill")
     t.assert_ui_craft()
+    // The list draws no 1..9 badges; the pinned row keeps its tag.
+    let pin_row = t.get(view::Role::Button, label="deploy command").rect
+    let mut pin_tags = 0
+    for w in t.words() {
+      if w.1 < 284.0 && w.2 >= pin_row.1 {
+        debug_assert(!["1", "2", "3", "4", "5", "6", "7", "8", "9"].contains(w.0), "no number badge in the list: " + w.0)
+        if w.0 == "置顶" && w.2 < pin_row.1 + pin_row.3 { pin_tags += 1 }
+      }
+    }
+    debug_assert(pin_tags == 1, "pinned row keeps its tag, got \{pin_tags}")
     // Ctrl+1 / Cmd+1 pastes pinned row 0 via put_text.
     t.key(ui::key_of_char('1'), mods=primary)
     debug_assert(calls.log.contains("put_text paste=true deploy command"), "primary+1 pastes pinned clip")
@@ -248,4 +258,147 @@ test "pinned clips cap at 4KB with honest notice, safe dedup for long clips, and
   let rows = k.rows.get()
   debug_assert(rows.length() == 2 && rows[0].id.starts_with("pin:") && rows[1].id == "clip:77", "long live clip is not hidden")
   w.close()
+}
+
+fn pin_clips() -> Array[desktop::Clip] {
+  [
+    desktop::Clip::{ id: 10, text: "deploy command", source: "终端", image: false },
+    desktop::Clip::{ id: 9, text: "second note", source: "备忘录", image: false },
+    desktop::Clip::{ id: 8, text: "", source: "截图", image: true },
+  ]
+}
+
+fn center(r : (Double, Double, Double, Double)) -> (Double, Double) {
+  (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+}
+
+test "a row's secondary click selects it and opens its action menu; one outside the menu closes it" {
+  for mac in [false, true] {
+    let calls = Calls::new(pin_clips())
+    let (k, w) = demo_kite(calls, mac=mac)
+    k.enable_clips()
+    k.open_page(Page::Clips)
+    let t = panel_tester(k, dark=mac)
+    debug_assert(k.selected.get() == 0 && !k.actions_open.get(), "first clip selected, menu closed")
+    let (x, y) = center(t.get(view::Role::Button, label="second note").rect)
+    t.right_click(x, y)
+    t.frame(ms=16.0)
+    debug_assert(k.selected.get() == 1 && cur(k) == "clip:9", "secondary click selects the row")
+    debug_assert(k.actions_open.get() && k.action_field.focused(), "secondary click opens the action menu")
+    debug_assert(t.query(view::Role::Menu, label="操作菜单").is_some(), "action menu shown")
+    debug_assert(t.find("second note").is_some() && k.acts()[0].id == "default", "menu heads the clicked row")
+    t.assert_ui_craft()
+    // A secondary click outside the menu closes it, like a primary one.
+    t.right_click(4.0, 4.0)
+    t.frame(ms=16.0)
+    debug_assert(!k.actions_open.get() && k.selected.get() == 1, "outside secondary click closes the menu")
+    // The image row has a menu too.
+    let (ix, iy) = center(t.get(view::Role::Button, label=k.rows.get()[2].title).rect)
+    t.right_click(ix, iy)
+    t.frame(ms=16.0)
+    debug_assert(k.selected.get() == 2 && k.actions_open.get(), "image row menu")
+    k.close_menus()
+    // Search rows: the third suggestion.
+    k.summon(Page::Search)
+    t.frame(ms=16.0)
+    let target = k.rows.get()[2]
+    let (sx, sy) = center(t.get(view::Role::Button, label=target.title).rect)
+    t.right_click(sx, sy)
+    t.frame(ms=16.0)
+    debug_assert(k.selected.get() == 2 && cur(k) == target.id && k.actions_open.get(), "search row menu")
+    t.assert_ui_craft()
+    t.right_click(4.0, 4.0)
+    t.frame(ms=16.0)
+    debug_assert(!k.actions_open.get(), "search menu closed")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "the detail pane pins and unpins the clip it shows and keeps that clip selected" {
+  for mac in [false, true] {
+    for dark in [false, true] {
+      let calls = Calls::new(pin_clips())
+      let (k, w) = demo_kite(calls, mac=mac)
+      k.enable_clips()
+      k.open_page(Page::Clips)
+      let t = panel_tester(k, dark=dark)
+      k.select(1)
+      t.frame(ms=16.0)
+      debug_assert(t.query(view::Role::Button, label="置顶条目").is_some(), "pin button on a text clip")
+      debug_assert(t.query(view::Role::Button, label="取消置顶").is_none(), "no unpin button yet")
+      t.assert_ui_craft()
+      t.click(view::Role::Button, label="置顶条目")
+      t.frame(ms=16.0)
+      let pinned = k.settings.get().pinned_clips
+      debug_assert(pinned.length() == 1 && pinned[0].text == "second note", "pinned the shown clip")
+      debug_assert(k.selected.get() == 0 && cur(k) == "pin:" + pinned[0].id, "selection follows the new pinned row")
+      debug_assert(t.query(view::Role::Button, label="取消置顶").is_some(), "button turns to unpin")
+      debug_assert(t.query(view::Role::Button, label="置顶条目").is_none(), "pin button gone")
+      t.assert_ui_craft()
+      t.click(view::Role::Button, label="取消置顶")
+      t.frame(ms=16.0)
+      debug_assert(k.settings.get().pinned_clips.length() == 0, "unpinned")
+      debug_assert(cur(k) == "clip:9", "selection returns to the live clip")
+      debug_assert(t.query(view::Role::Button, label="置顶条目").is_some(), "button turns back to pin")
+      // Image clips are not pinnable.
+      k.select(2)
+      t.frame(ms=16.0)
+      debug_assert(cur(k) == "clip:8" && t.query(view::Role::Button, label="置顶条目").is_none(), "no pin button on images")
+      t.assert_ui_craft()
+      // Quick link details have no pin button.
+      k.open_page(Page::Links)
+      t.frame(ms=16.0)
+      debug_assert(t.query(view::Role::Button, label="置顶条目").is_none() && t.query(view::Role::Button, label="取消置顶").is_none(), "no pin button on links")
+      w.close()
+      t.dispose()
+    }
+  }
+}
+
+test "Ctrl+Shift+P / Shift+Cmd+P pins and unpins and leaves Ctrl+P / Cmd+P to the type menu" {
+  debug_assert(shortcut_caps("Ctrl+Shift+P", false) == ["Ctrl", "Shift", "P"], "Windows caps")
+  debug_assert(shortcut_caps("⇧⌘P", true) == ["⇧", "⌘", "P"], "Mac caps")
+  for mac in [false, true] {
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let calls = Calls::new(pin_clips())
+    let (k, w) = demo_kite(calls, mac=mac)
+    k.enable_clips()
+    k.open_page(Page::Clips)
+    let t = panel_tester(k, dark=mac)
+    let keys = if mac { "⇧⌘P" } else { "Ctrl+Shift+P" }
+    for a in k.acts() {
+      if a.id == "pin" { debug_assert(a.keys == keys, "pin action shows its shortcut") }
+    }
+    t.key(ui::key_of_char('k'), mods=primary)
+    t.frame(ms=16.0)
+    debug_assert(k.actions_open.get(), "menu open")
+    if !mac { debug_assert(t.find("Shift").is_some(), "Shift cap drawn") }
+    t.assert_ui_craft()
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+    // Pin, then unpin, the selected text clip.
+    t.key(ui::key_of_char('p'), mods=primary | ui::mod_shift_key)
+    t.frame(ms=16.0)
+    let pinned = k.settings.get().pinned_clips
+    debug_assert(pinned.length() == 1 && cur(k) == "pin:" + pinned[0].id, "shortcut pins the selected clip")
+    for a in k.acts() {
+      if a.id == "unpin" { debug_assert(a.keys == keys, "unpin action shows its shortcut") }
+    }
+    t.key(ui::key_of_char('p'), mods=primary | ui::mod_shift_key)
+    t.frame(ms=16.0)
+    debug_assert(k.settings.get().pinned_clips.length() == 0 && cur(k) == "clip:10", "shortcut unpins")
+    // Images: nothing happens and nothing else opens.
+    k.select(2)
+    t.key(ui::key_of_char('p'), mods=primary | ui::mod_shift_key)
+    t.frame(ms=16.0)
+    debug_assert(k.settings.get().pinned_clips.length() == 0 && cur(k) == "clip:8", "image clip untouched")
+    debug_assert(!k.types_open.get() && !k.actions_open.get(), "no menu from the image shortcut")
+    // The plain chord still opens the type menu.
+    t.key(ui::key_of_char('p'), mods=primary)
+    t.frame(ms=16.0)
+    debug_assert(k.types_open.get() && k.settings.get().pinned_clips.length() == 0, "Ctrl/Cmd+P opens the type menu")
+    w.close()
+    t.dispose()
+  }
 }

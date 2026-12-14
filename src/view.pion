@@ -460,6 +460,7 @@ fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
       k.select(e.get().0)
       k.choose("default")
     })
+    .on_menu(fn(_m : view::Menu) { k.open_actions_for(e.get().0) })
   rv.reacts(fn() { r().image }, fn(key : String) { k.want_picture(key) })
   let has_preview = signals::untracked(fn() {
     let p = k.page.get()
@@ -476,11 +477,11 @@ fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
     body.fill().row(true).padding((8.0, 0.0, 8.0, 0.0)).gap(12.0)
       .radius(6.0).align_items(view::Along::Middle)
       .ground(fn() { if on() { pal().bar } else if rv.pointed() { pal().tile } else { 0L } })
-    row_content(body, k, r, fn() { e.get().0 })
+    row_content(body, k, r)
   })
 }
 
-fn row_content(rv : view::View, k : Kite, r : () -> Row, idx : () -> Int) -> Unit {
+fn row_content(rv : view::View, k : Kite, r : () -> Row) -> Unit {
   let page = signals::untracked(fn() { k.page.get() })
   if page == Page::Clips { clip_icon(rv, k, r) } else { item_icon(rv, k, r) }
   rv.box(fn(words : view::View) {
@@ -512,20 +513,9 @@ fn row_content(rv : view::View, k : Kite, r : () -> Row, idx : () -> Int) -> Uni
       tag.rigid().words(fn() { r().tag }, look=look(13.0)).ink(fn() { pal().muted })
     })
   } else if page == Page::Clips {
-    rv.box(fn(meta : view::View) {
-      meta.rigid().row(true).gap(6.0).align_items(view::Along::Middle)
-      meta.show(fn() { r().id.starts_with("pin:") }, fn(pin_tag : view::View) {
-        pin_tag.rigid().words("置顶", look=look(11.0, weight=500)).ink(fn() { pal().accent })
-      }, at_once=true)
-      meta.show(fn() { idx() >= 0 && idx() < 9 }, fn(num : view::View) {
-        num.rigid().min_width(16.0).height(16.0).radius(4.0)
-          .lies_along(view::Lies::Middle).align_items(view::Along::Middle)
-          .ground(fn() { pal().cap })
-        num.box(fn(w : view::View) {
-          w.words(fn() { "\{idx() + 1}" }, look=look(11.0, weight=500)).ink(fn() { pal().faint })
-        })
-      }, at_once=true)
-    })
+    rv.show(fn() { r().id.starts_with("pin:") }, fn(pin_tag : view::View) {
+      pin_tag.rigid().words("置顶", look=look(11.0, weight=500)).ink(fn() { pal().accent })
+    }, at_once=true)
   }
 }
 
@@ -831,6 +821,7 @@ fn action_menu(layer : view::View, k : Kite) -> Unit {
   layer.over(true)
   layer.box(fn(outside : view::View) {
     outside.over(true).says(Some(view::said(view::Role::Button, label="关闭操作菜单"))).on_press(fn() { k.toggle_actions() })
+      .on_menu(fn(_m : view::Menu) { k.close_menus() })
   })
   layer.box(fn(m : view::View) {
     m.over(true, edges=(None, None, Some(8.0), Some(50.0))).width(350.0)

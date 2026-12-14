@@ -234,6 +234,15 @@ fn Kite::clip_shortcut(self : Kite, code : Int, mods : Int, primary : Int) -> Bo
     }
     return true
   }
+  if code == ui::key_of_char('p') && mods == (primary | ui::mod_shift_key) {
+    for a in self.row_actions() {
+      if a.id == "pin" || a.id == "unpin" {
+        self.run_act(a.id)
+        return true
+      }
+    }
+    return true
+  }
   let remove = if self.sys.mac { ui::key_code_backspace } else { ui::key_code_delete }
   let id = if code == ui::key_code_enter {
     if mods == primary { "copy" } else if mods == ui::mod_shift_key { "plain" } else { return true }

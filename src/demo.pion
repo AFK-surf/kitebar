@@ -196,7 +196,7 @@ fn demo_icon(path : String) -> Bytes {
 
 /// The pages the pictures show (shots/: one picture each, light and dark).
 pub fn demo_pages() -> Array[String] {
-  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update"]
+  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "05-clips-pinned", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update"]
 }
 
 /// The panel's state for one picture, on the synthetic data (`real_icons`: the system's own icons of the apps shown,
@@ -286,9 +286,9 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
       k.set_query("sa")
       k.toggle_actions()
     }
-    "05-clips" | "11-windows-simulated-actions" | "17-clip-color" | "18-clip-types" |
+    "05-clips" | "05-clips-pinned" | "11-windows-simulated-actions" | "17-clip-color" | "18-clip-types" |
     "19-action-filter" | "21-color-actions" => {
-      if page == "05-clips" {
+      if page == "05-clips" || page == "05-clips-pinned" {
         k.save(Settings::{
           ..k.settings.get(),
           pinned_clips: [PinnedClip::{
@@ -300,7 +300,7 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
       }
       k.enable_clips()
       k.open_page(Page::Clips)
-      k.select(if color_scene { 6 } else if page == "05-clips" { 2 } else { 1 })
+      k.select(if color_scene { 6 } else if page == "05-clips" { 2 } else if page == "05-clips-pinned" { 0 } else { 1 })
       if page == "21-color-actions" { k.key(ui::key_of_char('k'), ui::mod_ctrl) |> ignore }
       if page == "18-clip-types" { k.toggle_types() }
       if page == "11-windows-simulated-actions" || page == "19-action-filter" {
