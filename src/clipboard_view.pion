@@ -217,18 +217,45 @@ fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pi
       }
     }
   })
-  detail_info(right, info)
+  let header_extra : Option[(view::View) -> Unit] = if c.image { None } else {
+    Some(fn(slot : view::View) { pin_button(slot, k, key, pinned) })
+  }
+  detail_info(right, info, header_extra~)
+}
+
+/// Pins the clip shown, or unpins it: the key is the one previewed, never the row behind a hover.
+fn pin_button(slot : view::View, k : Kite, key : String, pinned : Bool) -> Unit {
+  slot.box(fn(b : view::View) {
+    b.rigid().height(24.0).row(true).padding((8.0, 0.0, 8.0, 0.0)).gap(4.0).radius(6.0)
+      .align_items(view::Along::Middle)
+      .ground(fn() { if b.pointed() { pal().tile } else if pinned { pal().bar } else { 0L } })
+      .edge(fn() { (1.0, pal().cap_edge) })
+      .says(Some(view::said(view::Role::Button, label=if pinned { "取消置顶" } else { "置顶条目" }, selected=pinned)))
+      .on_press(fn() { k.toggle_pin_key(key) })
+    let ink = fn() { if pinned { pal().accent } else if b.pointed() { pal().ink } else { pal().muted } }
+    glyph_node(b, "pin", size=12.0, ink=ink) |> ignore
+    b.box(fn(w : view::View) {
+      w.rigid().words(if pinned { "取消置顶" } else { "置顶" }, look=look(11.0, weight=500)).ink(ink)
+    })
+  })
 }
 
 /// Reserve four rows even for shorter lists so the preview and first
 /// metadata row stay aligned across clips and quick links.
-fn detail_info(right : view::View, info : Array[(String, String)]) -> Unit {
+fn detail_info(right : view::View, info : Array[(String, String)], header_extra~ : Option[(view::View) -> Unit] = None) -> Unit {
   right.box(fn(line : view::View) { line.height(1.0).rigid().ground(fn() { pal().line }) })
   right.box(fn(details : view::View) {
     details.height(151.0).rigid().padding((16.0, 0.0, 16.0, 0.0))
     details.box(fn(title : view::View) {
-      title.height(38.0).rigid().padding((0.0, 6.0, 0.0, 0.0)).lies_along(view::Lies::Middle)
+      title.height(38.0).rigid().padding((0.0, 6.0, 0.0, 0.0)).row(true).align_items(view::Along::Middle)
       title.box(fn(w : view::View) { w.words("信息", look=look(12.0, weight=500)).ink(fn() { pal().faint }) })
+      match header_extra {
+        Some(extra) => {
+          title.box(fn(space : view::View) { space.fill() })
+          extra(title)
+        }
+        None => ()
+      }
     })
     for i, pair in info {
       if i > 0 {
