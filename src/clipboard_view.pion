@@ -136,7 +136,7 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
   v.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
   // Native deduplication preserves the id but replaces the source. The
   // previewed row includes that source even though the list hides it.
-  v.pick(fn() { k.preview_row() }, fn(right : view::View, selection : Option[Row]) {
+  v.pick(fn() { k.preview.get() }, fn(right : view::View, selection : Option[Row]) {
     right.fill().clips(true)
     let key = match selection { Some(row) => row.id, None => "" }
     if key.starts_with("pin:") {
@@ -320,7 +320,7 @@ fn clip_type_overlay(layer : view::View, k : Kite) -> Unit {
         submitted=fn(_s : String) { () }, label="搜索类型") |> ignore
     })
     menu.box(fn(sep : view::View) { sep.height(1.0).rigid().ground(fn() { pal().line }) })
-    menu.pick(fn() { k.filtered_types() }, fn(rows : view::View, kinds : Array[String]) {
+    menu.pick(fn() { k.type_choices.get() }, fn(rows : view::View, kinds : Array[String]) {
       rows.rigid().padding((8.0, 8.0, 8.0, 8.0))
       if kinds.length() == 0 {
         rows.box(fn(empty : view::View) {

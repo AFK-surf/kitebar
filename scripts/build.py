@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
 PIN = "12911f5699625c216a5aa056d3637f5c66624d46"
 # Every Invar package comes from this revision through Pion's git cache (pion.toml, engine/ and shots/).
-INVAR_PIN = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+INVAR_PIN = "b1ebb839b12353b0a8a1a864ac48569e8397859a"
 INVAR_GIT = "https://github.com/AFK-surf/invar.git"
 RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-1"
 # Pion's runtime builder and the helper it runs, from the same revision.
@@ -297,11 +297,9 @@ def fetch_webview2(git_bash, invar):
 
 
 def invar_audit(invar, pionc, env):
-    # --no-reactive: upstream E008 does not yet recognize Signal/Computed reads through an app's state
-    # struct (every Kite capture is reported). Drop it once Invar's audit handles them.
     start = time.monotonic()
-    print("+", sys.executable, invar / "scripts/invar", "audit", "--no-reactive", "--json", ".", flush=True)
-    result = subprocess.run([sys.executable, invar / "scripts/invar", "audit", "--no-reactive", "--json", "."],
+    print("+", sys.executable, invar / "scripts/invar", "audit", "--json", ".", flush=True)
+    result = subprocess.run([sys.executable, invar / "scripts/invar", "audit", "--json", "."],
                             env=dict(env, PIONC=str(pionc)), stdout=subprocess.PIPE, text=True)
     print(f"Invar audit took {time.monotonic() - start:.2f}s", flush=True)
     try:

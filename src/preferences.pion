@@ -67,6 +67,7 @@ fn setting_row(parent : view::View, title : String, body : (view::View) -> Unit)
 }
 
 fn hotkey_button(parent : view::View, k : Kite, which : String) -> Unit {
+  let mac = k.sys.mac
   parent.box(fn(b : view::View) {
     let rec = fn() { k.recording.get() == which }
     b
@@ -87,9 +88,9 @@ fn hotkey_button(parent : view::View, k : Kite, which : String) -> Unit {
       if !recording {
         w.pick(fn() {
           let s = k.settings.get()
-          hotkey_label(if which == "launcher" { s.launcher_key } else { s.clip_key }, k.sys.mac)
+          hotkey_label(if which == "launcher" { s.launcher_key } else { s.clip_key }, mac)
         }, fn(label : view::View, text : String) {
-          let enter = k.sys.mac && text.ends_with("↵")
+          let enter = mac && text.ends_with("↵")
           label.row(true).align_items(view::Along::Middle)
           label.box(fn(prefix : view::View) {
             prefix.words(if enter { text.slice(0, text.length() - "↵".length()) } else { text },
@@ -374,6 +375,7 @@ fn update_status_text(st : UpdateUiState, build : Int) -> (String, Bool) {
 }
 
 fn settings_update(group : view::View, k : Kite) -> Unit {
+  let app_ver = (k.sys.app_version)()
   group.rigid().gap(6.0)
   group.box(fn(t : view::View) {
     t.words("自动更新", look=look(13.0, weight=500)).ink(fn() { pal().ink })
@@ -388,10 +390,10 @@ fn settings_update(group : view::View, k : Kite) -> Unit {
           ver.words(update_version_title(k), look=look(13.0, weight=500)).ink(fn() { pal().ink })
         })
         info.box(fn(st : view::View) {
-          st.words(fn() { update_status_text(k.update.get(), (k.sys.app_version)()).0 },
+          st.words(fn() { update_status_text(k.update.get(), app_ver).0 },
             look=view::WordsLook::of(12.0, wrap=true, line=16.0))
             .ink(fn() {
-              if update_status_text(k.update.get(), (k.sys.app_version)()).1 { pal().danger } else { pal().faint }
+              if update_status_text(k.update.get(), app_ver).1 { pal().danger } else { pal().faint }
             })
         })
       })
@@ -509,8 +511,8 @@ fn link_split(v : view::View, k : Kite) -> Unit {
   v.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
   // Recreate the preview's scroll position when the previewed link changes.
   v.pick(fn() {
-    match k.preview_row() {
-      Some(r) if r.id.starts_with("link:") => k.link_of(r.id.slice(5, r.id.length()))
+    match k.preview.get() {
+      Some(r) if r.id.starts_with("link:") => find_link(k.settings.get().links, r.id.slice(5, r.id.length()))
       _ => None
     }
   }, fn(right : view::View, selection : Option[Link]) {

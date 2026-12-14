@@ -225,12 +225,13 @@ fn panel_ground(mac : Bool, dark : Bool, acrylic : Bool) -> Int64 {
 }
 
 fn panel_surface(root : view::View, k : Kite, menu : signals::Signal[Int], acrylic : () -> Bool) -> Unit {
+  let mac = k.sys.mac
   root
     .radius(panel_radius.to_double())
     .clips(true)
-    .ground(fn() { panel_ground(k.sys.mac, ui::tree_theme().dark, acrylic()) })
+    .ground(fn() { panel_ground(mac, ui::tree_theme().dark, acrylic()) })
     .gradient(fn() {
-      if !k.sys.mac && !acrylic() && ui::tree_theme().dark {
+      if !mac && !acrylic() && ui::tree_theme().dark {
         Some(paint::linear_gradient(from=0xFFFFFF10L, to=0xFFFFFF00L, angle=145.0))
       } else { None }
     })
@@ -396,7 +397,7 @@ fn list(v : view::View, k : Kite) -> Unit {
   let heading = fn(i : Int) {
     if k.page.get() == Page::Clips { "最近复制" }
     else if k.page.get() == Page::Links { "\{k.rows.get().length()} 个快捷链接" }
-    else if i < k.favorite_count() { "收藏" }
+    else if i < k.fav_count.get() { "收藏" }
     else if k.query.get().trim() == "" { "建议" }
     else { "结果" }
   }
@@ -421,7 +422,7 @@ fn list(v : view::View, k : Kite) -> Unit {
         let all = k.rows.get()
         let top = k.top.get()
         // A second heading or the clips filter bar consumes the space for the partial ninth row.
-        let split = k.favorite_count()
+        let split = k.fav_count.get()
         let slots = if k.page.get() == Page::Clips || (split > top && split <= top + visible_rows) { visible_rows } else { visible_rows + 1 }
         let out : Array[(Int, Row)] = []
         for i in top..<all.length() {
@@ -435,7 +436,7 @@ fn list(v : view::View, k : Kite) -> Unit {
       fn(e : (Int, Row)) { e.1.id },
       fn(group : view::View, e : signals::Signal[(Int, Row)]) {
         group.rigid()
-        group.show(fn() { e.get().0 == k.top.get() || e.get().0 == k.favorite_count() }, fn(head : view::View) {
+        group.show(fn() { e.get().0 == k.top.get() || e.get().0 == k.fav_count.get() }, fn(head : view::View) {
           let clips_page = signals::untracked(fn() { k.page.get() == Page::Clips })
           head.height(if clips_page { 26.0 } else { 32.0 })
             .rigid().padding((8.0, if clips_page { 2.0 } else { 4.0 }, 8.0, 0.0)).lies_along(view::Lies::Middle)
@@ -575,6 +576,7 @@ fn initial(title : String) -> String {
 }
 
 fn empty(v : view::View, k : Kite) -> Unit {
+  let mac = k.sys.mac
   v.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(6.0).padding((16.0, 0.0, 16.0, 0.0))
   v.box(fn(w : view::View) {
     w.words(
@@ -589,7 +591,7 @@ fn empty(v : view::View, k : Kite) -> Unit {
           if !k.watching.get() { "记录已暂停，可在操作菜单中继续" } else { "开启后复制的文字、链接和图片会出现在这里" }
         } else {
           if k.page.get() == Page::Links { return "可在设置中添加快捷链接" }
-          if k.sys.mac { "换个说法，或输入 / 开头的路径" } else { "换个说法，或输入 C:\\ 开头的路径" }
+          if mac { "换个说法，或输入 / 开头的路径" } else { "换个说法，或输入 C:\\ 开头的路径" }
         }
       },
       look=view::WordsLook::of(13.0, wrap=true, line=18.0),
@@ -705,16 +707,16 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
         hint(save, fn() { "保存" }, fn() { ["↵"] }, primary=true)
       })
     }, at_once=true)
-    f.show(fn() { primary_words(k) != "" }, fn(h : view::View) {
+    f.show(fn() { k.primary_label.get() != "" }, fn(h : view::View) {
       h.rigid().height(30.0).lies_along(view::Lies::Middle)
-        .says(fn() { Some(view::said(view::Role::Button, label=primary_words(k))) })
+        .says(fn() { Some(view::said(view::Role::Button, label=k.primary_label.get())) })
         .on_press(fn() { k.choose("default") })
-      hint(h, fn() { primary_words(k) }, fn() { ["↵"] }, primary=true)
+      hint(h, fn() { k.primary_label.get() }, fn() { ["↵"] }, primary=true)
     }, at_once=true)
-    f.show(fn() { actions_hinted(k) }, fn(group : view::View) {
+    f.show(fn() { k.actions_shown.get() }, fn(group : view::View) {
       group.rigid().row(true).gap(12.0).align_items(view::Along::Middle)
       let highlighted = fn() { k.actions_open.get() || group.pointed_in() }
-      group.show(fn() { primary_words(k) != "" }, fn(sep : view::View) {
+      group.show(fn() { k.primary_label.get() != "" }, fn(sep : view::View) {
         sep.width(1.0).height(12.0).ground(fn() { if highlighted() { 0L } else { pal().edge } })
       }, at_once=true)
       group.box(fn(h : view::View) {
@@ -728,18 +730,13 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
   })
 }
 
-fn actions_hinted(k : Kite) -> Bool {
-  k.actions_open.get() || ((k.page.get() == Page::Search || k.page.get() == Page::Links ||
-    (k.page.get() == Page::Clips && k.settings.get().clip_on)) && k.acts().length() > 0)
-}
-
 /// What Enter does now, said at the foot ("" nothing).
-fn primary_words(k : Kite) -> String {
-  match k.page.get() {
+fn primary_words_of(page : Page, clip_on : Bool, current : Option[Row], mac : Bool) -> String {
+  match page {
     Page::LinkForm | Page::Settings => ""
-    Page::Clips if !k.settings.get().clip_on => ""
+    Page::Clips if !clip_on => ""
     _ =>
-      match k.current() {
+      match current {
         None => ""
         Some(r) =>
           match r.kind {
@@ -747,7 +744,7 @@ fn primary_words(k : Kite) -> String {
             "command" => "运行"
             "calc" => "复制结果"
             "url" => "打开网址"
-            "file" => if k.sys.mac { "在访达中显示" } else { "在资源管理器中显示" }
+            "file" => if mac { "在访达中显示" } else { "在资源管理器中显示" }
             "clip" => "粘贴"
             _ => if r.id.starts_with("go:") { "搜索" } else { "打开" }
           }
@@ -833,7 +830,7 @@ fn action_menu(layer : view::View, k : Kite) -> Unit {
     m.box(fn(head : view::View) {
       head.height(32.0).rigid().padding((8.0, 0.0, 8.0, 0.0)).lies_along(view::Lies::Middle)
       head.box(fn(w : view::View) {
-        w.words(fn() { match k.current() { Some(r) => r.title, None => "剪贴板历史" } }, look=look(12.0, weight=500))
+        w.words(fn() { match k.current_row.get() { Some(r) => r.title, None => "剪贴板历史" } }, look=look(12.0, weight=500))
           .ellipsis_past(true).ink(fn() { pal().faint })
       })
     })
@@ -850,14 +847,14 @@ fn action_menu(layer : view::View, k : Kite) -> Unit {
 }
 
 fn action_rows(m : view::View, k : Kite) -> Unit {
-  m.show(fn() { k.acts().length() == 0 }, fn(v : view::View) {
+  m.show(fn() { k.acts_list.get().length() == 0 }, fn(v : view::View) {
     v.height(32.0).center()
     v.box(fn(w : view::View) { w.words("没有匹配的操作", look=look(13.0)).ink(fn() { pal().muted }) })
   }, at_once=true)
   m.each(
     fn() {
       let out : Array[(Int, Act)] = []
-      let acts = k.acts()
+      let acts = k.acts_list.get()
       for i in 0..<acts.length() {
         out.push((i, acts[i]))
       }
@@ -868,7 +865,7 @@ fn action_rows(m : view::View, k : Kite) -> Unit {
       group.rigid()
       group.show(fn() {
         let i = e.get().0
-        let acts = k.acts()
+        let acts = k.acts_list.get()
         i > 0 && i < acts.length() && acts[i].danger && !acts[i-1].danger
       }, fn(sep : view::View) {
         sep.height(15.0).lies_along(view::Lies::Middle)

@@ -45,8 +45,7 @@ pub fn clip_kind(c : desktop::Clip) -> String {
 }
 
 pub fn Kite::favorite_count(self : Kite) -> Int {
-  if self.page.get() != Page::Search || self.query.get() != "" { return 0 }
-  self.catalog.get().favorite_count
+  self.fav_count.get()
 }
 
 pub fn Kite::set_action_query(self : Kite, q : String) -> Unit {
@@ -118,15 +117,19 @@ fn Kite::apply_type(self : Kite, target : signals::Signal[String], kind : String
   })
 }
 
-fn Kite::add_favorite_action(self : Kite, acts : Array[Act], r : Row) -> Unit {
+fn add_favorite_action(acts : Array[Act], r : Row, favorites : Array[String]) -> Unit {
   if !stable_id(r.id) { return }
-  let saved = self.settings.get().favorites.contains(r.id)
+  let saved = favorites.contains(r.id)
   acts.push(Act::{ id: "favorite", title: if saved { "取消收藏" } else { "添加到收藏" }, keys: "", icon: "star", danger: false })
 }
 
 pub fn Kite::acts(self : Kite) -> Array[Act] {
-  let acts = self.row_actions()
-  let q = utf16::to_lower(self.action_query.get().trim())
+  self.acts_list.get()
+}
+
+/// The actions whose words hold `query` (all of them when it is empty).
+fn acts_matching(acts : Array[Act], query : String) -> Array[Act] {
+  let q = utf16::to_lower(query.trim())
   if q == "" { return acts }
   let matches : Array[Act] = []
   for a in acts {
@@ -185,9 +188,13 @@ pub fn Kite::set_type_query(self : Kite, q : String) -> Unit {
 }
 
 pub fn Kite::filtered_types(self : Kite) -> Array[String] {
-  let links = self.page.get() == Page::Links
+  self.type_choices.get()
+}
+
+/// The links' or the clips' types whose name or id holds `query`.
+fn type_choices_of(links : Bool, query : String) -> Array[String] {
   let options = if links { link_types() } else { clip_types() }
-  let q = utf16::to_lower(self.type_query.get().trim())
+  let q = utf16::to_lower(query.trim())
   if q == "" { return options }
   let matches : Array[String] = []
   for kind in options {
