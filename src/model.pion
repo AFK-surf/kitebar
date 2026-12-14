@@ -150,6 +150,20 @@ pub struct Kite {
   settings_section : signals::Signal[String]
   catalog : signals::Computed[Catalog]
   rows : signals::Computed[Array[Row]]
+  /// The selected row (`selected` within `rows`).
+  current_row : signals::Computed[Option[Row]]
+  /// The row the split detail pane shows: the hovered row, else the selected one.
+  preview : signals::Computed[Option[Row]]
+  /// How many favorites lead the list (only on the search page with no query).
+  fav_count : signals::Computed[Int]
+  /// The type filter's choices that match its query.
+  type_choices : signals::Computed[Array[String]]
+  /// The selected row's actions that match the action menu's query.
+  acts_list : signals::Computed[Array[Act]]
+  /// What Enter does now, said at the foot ("" nothing).
+  primary_label : signals::Computed[String]
+  /// Whether the foot shows the actions hint.
+  actions_shown : signals::Computed[Bool]
 }
 
 /// Rows the list shows at once.
@@ -188,10 +202,68 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     },
     same=fn(a, b) { a == b },
   )
+  let field = ui::Field::new()
+  let selected = signals::signal(0)
+  let hovered : signals::Signal[Option[String]] = signals::signal(None)
+  let action_field = ui::Field::new()
+  let action_query = signals::signal("")
+  let type_query = signals::signal("")
+  let watching = signals::signal(false)
+  let types_open = signals::signal(false)
+  let actions_open = signals::signal(false)
+  let mac = sys.mac
+  let current_row = signals::computed_by(fn(_old) { row_at(rows.get(), selected.get()) }, same=fn(a, b) { a == b })
+  let preview = signals::computed_by(
+    fn(_old) {
+      match hovered.get() {
+        Some(id) => {
+          for row in rows.get() {
+            if row.id == id {
+              return Some(row)
+            }
+          }
+          current_row.get()
+        }
+        None => current_row.get()
+      }
+    },
+    same=fn(a, b) { a == b },
+  )
+  let fav_count = signals::computed_by(
+    fn(_old) {
+      if page.get() != Page::Search || query.get() != "" { 0 } else { catalog.get().favorite_count }
+    },
+    same=fn(a, b) { a == b },
+  )
+  let type_choices = signals::computed_by(
+    fn(_old) { type_choices_of(page.get() == Page::Links, type_query.get()) },
+    same=fn(a, b) { a == b },
+  )
+  let delete_ok = fn() {
+    query.get() == "" && action_query.get() == "" && !types_open.get() && !field.composing() && !action_field.composing()
+  }
+  let acts_list = signals::computed_by(
+    fn(_old) {
+      let s = settings.get()
+      acts_matching(row_actions_of(mac, current_row.get(), page.get(), s.clip_on, s.favorites, watching.get(), delete_ok), action_query.get())
+    },
+    same=fn(a, b) { a == b },
+  )
+  let primary_label = signals::computed_by(
+    fn(_old) { primary_words_of(page.get(), settings.get().clip_on, current_row.get(), mac) },
+    same=fn(a, b) { a == b },
+  )
+  let actions_shown = signals::computed_by(
+    fn(_old) {
+      actions_open.get() || ((page.get() == Page::Search || page.get() == Page::Links ||
+        (page.get() == Page::Clips && settings.get().clip_on)) && acts_list.get().length() > 0)
+    },
+    same=fn(a, b) { a == b },
+  )
   let k = Kite::{
     sys,
     send,
-    field: ui::Field::new(),
+    field,
     query,
     page,
     direct_clips: signals::ref_new(false),
@@ -201,20 +273,20 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     clips,
     pictures: signals::ref_new([]),
     asked: signals::ref_new([]),
-    watching: signals::signal(false),
+    watching,
     icons: signals::signal(0),
-    selected: signals::signal(0),
-    hovered: signals::signal(None),
+    selected,
+    hovered,
     top: signals::signal(0),
-    action_field: ui::Field::new(),
-    action_query: signals::signal(""),
+    action_field,
+    action_query,
     type_field: ui::Field::new(),
-    type_query: signals::signal(""),
+    type_query,
     link_type,
     clip_type,
-    types_open: signals::signal(false),
+    types_open,
     type_sel: signals::signal(0),
-    actions_open: signals::signal(false),
+    actions_open,
     action_sel: signals::signal(0),
     notice: signals::signal(""),
     recording: signals::signal(""),
@@ -242,6 +314,13 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     settings_section: signals::signal("快捷键"),
     catalog,
     rows,
+    current_row,
+    preview,
+    fav_count,
+    type_choices,
+    acts_list,
+    primary_label,
+    actions_shown,
   }
   ui::on_before_frame(fn() { k.pending_tick() }) |> ignore
   k
@@ -919,26 +998,18 @@ fn clip_rows(c : Catalog, q : String, kind : String) -> Array[Row] {
 // ---------------------------------------------------------------------------------------------------------------
 // Selection
 
-pub fn Kite::current(self : Kite) -> Option[Row] {
-  let rows = self.rows.get()
-  let i = self.selected.get()
+fn row_at(rows : Array[Row], i : Int) -> Option[Row] {
   if i >= 0 && i < rows.length() { Some(rows[i]) } else { None }
+}
+
+pub fn Kite::current(self : Kite) -> Option[Row] {
+  self.current_row.get()
 }
 
 /// The row shown in the split detail pane: the hovered row while pointing at it,
 /// falling back to the selected row when unhovered or removed/filtered out.
 pub fn Kite::preview_row(self : Kite) -> Option[Row] {
-  match self.hovered.get() {
-    Some(id) => {
-      for row in self.rows.get() {
-        if row.id == id {
-          return Some(row)
-        }
-      }
-      self.current()
-    }
-    None => self.current()
-  }
+  self.preview.get()
 }
 
 pub fn Kite::set_hovered(self : Kite, id : Option[String]) -> Unit {
@@ -1354,7 +1425,11 @@ fn digits(s : String) -> Int {
 }
 
 fn Kite::link_of(self : Kite, lid : String) -> Option[Link] {
-  for l in self.settings.get().links {
+  find_link(self.settings.get().links, lid)
+}
+
+fn find_link(links : Array[Link], lid : String) -> Option[Link] {
+  for l in links {
     if l.id == lid {
       return Some(l)
     }
@@ -1872,15 +1947,29 @@ fn Kite::retry_after(self : Kite, tag : String) -> Unit {
 // Actions (⌘K)
 
 fn Kite::row_actions(self : Kite) -> Array[Act] {
-  let mac = self.sys.mac
+  let s = self.settings.get()
+  row_actions_of(self.sys.mac, self.current(), self.page.get(), s.clip_on, s.favorites, self.watching.get(),
+    fn() { self.clip_delete_enabled() })
+}
+
+/// The actions of row `current` (none selected: the clips page's own), `can_delete` asked only of a clip.
+fn row_actions_of(
+  mac : Bool,
+  current : Option[Row],
+  page : Page,
+  clip_on : Bool,
+  favorites : Array[String],
+  watching : Bool,
+  can_delete : () -> Bool,
+) -> Array[Act] {
   let cmd = if mac { "⌘" } else { "Ctrl+" }
   let enter = if mac { "↵" } else { "Enter" }
   let reveal = if mac { "在访达中显示" } else { "在资源管理器中显示" }
-  match self.current() {
+  match current {
     None =>
-      if self.page.get() == Page::Clips && self.settings.get().clip_on {
+      if page == Page::Clips && clip_on {
         [
-          Act::{ id: "pause", title: if self.watching.get() { "暂停记录" } else { "继续记录" }, keys: "", icon: if self.watching.get() { "pause" } else { "play" }, danger: false },
+          Act::{ id: "pause", title: if watching { "暂停记录" } else { "继续记录" }, keys: "", icon: if watching { "pause" } else { "play" }, danger: false },
         ]
       } else {
         []
@@ -1893,12 +1982,12 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
             out.push(Act::{ id: "reveal", title: reveal, keys: "", icon: "folder", danger: false })
           }
           out.push(Act::{ id: "copy", title: "复制路径", keys: "", icon: "copy", danger: false })
-          self.add_favorite_action(out, r)
+          add_favorite_action(out, r, favorites)
           out
         }
         "command" => {
           let out = [Act::{ id: "default", title: "运行", keys: enter, icon: "zap", danger: false }]
-          self.add_favorite_action(out, r)
+          add_favorite_action(out, r, favorites)
           out
         }
         "link" => {
@@ -1907,7 +1996,7 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
             Act::{ id: "edit", title: "编辑链接", keys: "", icon: "edit", danger: false },
             Act::{ id: "copy", title: "复制网址", keys: "", icon: "copy", danger: false },
           ]
-          self.add_favorite_action(out, r)
+          add_favorite_action(out, r, favorites)
           out.push(Act::{ id: "delete", title: "删除链接", keys: "", icon: "trash", danger: true })
           out
         }
@@ -1941,9 +2030,9 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
           } else if r.tag != "图片" {
             out.push(Act::{ id: "pin", title: "置顶条目", keys: pin_keys, icon: "pin", danger: false })
           }
-          out.push(Act::{ id: "pause", title: if self.watching.get() { "暂停记录" } else { "继续记录" }, keys: "", icon: if self.watching.get() { "pause" } else { "play" }, danger: false })
+          out.push(Act::{ id: "pause", title: if watching { "暂停记录" } else { "继续记录" }, keys: "", icon: if watching { "pause" } else { "play" }, danger: false })
           if !pinned {
-            out.push(Act::{ id: "delete", title: "删除条目", keys: if !self.clip_delete_enabled() { "" } else if mac { "⌘⌫" } else { "Ctrl+Del" }, icon: "trash", danger: true })
+            out.push(Act::{ id: "delete", title: "删除条目", keys: if !can_delete() { "" } else if mac { "⌘⌫" } else { "Ctrl+Del" }, icon: "trash", danger: true })
           }
           out.push(Act::{ id: "clear", title: "清空全部", keys: "", icon: "eraser", danger: true })
           out
