@@ -22,8 +22,6 @@ extern "C" fn has_image(rows : Ptr, i : Int) -> Int = "kb_image"
 extern "C" fn release(rows : Ptr) -> Unit = "kb_release"
 extern "C" fn native_launch(data : Ptr, n : Int) -> Int = "kb_launch"
 extern "C" fn native_icon(data : Ptr, n : Int) -> Ptr = "kb_icon"
-extern "C" fn native_load() -> Ptr = "kb_load"
-extern "C" fn native_save(data : Ptr, n : Int) -> Int = "kb_save"
 extern "C" fn native_preview(id : Int) -> Ptr = "kb_preview"
 extern "C" fn size(p : Ptr) -> Int = "kb_size"
 extern "C" fn data(p : Ptr) -> Ptr = "kb_data"
@@ -35,12 +33,10 @@ extern "C" fn native_clear() -> Unit = "kb_clear"
 extern "C" fn native_retry_paste() -> Int = "kb_retry_paste"
 extern "C" fn native_copy(data : Ptr, n : Int) -> Int = "kb_copy_text"
 extern "C" fn native_put(id : Int, plain : Int, paste : Int) -> Int = "kb_put"
-extern "C" fn native_launch_at_login_get() -> Int = "kb_launch_at_login_get"
-extern "C" fn native_launch_at_login_set(on : Int) -> Int = "kb_launch_at_login_set"
-extern "C" fn native_app_version_string() -> Ptr = "kb_app_version_string"
 extern "C" fn native_format_unix_local(secs : Int64) -> Ptr = "kb_format_unix_local"
 extern "C" fn native_put_text(data : Ptr, n : Int, paste : Int) -> Int = "kb_put_text"
 extern "C" fn native_system_action(data : Ptr, n : Int) -> Int = "kb_system_action"
+extern "C" fn native_take_legacy_run_entry() -> Int = "kb_take_legacy_run_entry"
 
 fn take(p : Ptr) -> Bytes {
   let n = size(p)
@@ -68,15 +64,6 @@ pub fn launch(path : String) -> Bool {
 pub fn icon(path : String) -> Bytes {
   let b = path.to_bytes()
   take(native_icon(bytes_data_ptr(b), b.length()))
-}
-
-pub fn load_settings() -> String {
-  take(native_load()).to_string()
-}
-
-pub fn save_settings(text : String) -> Bool {
-  let b = text.to_bytes()
-  native_save(bytes_data_ptr(b), b.length()) != 0
 }
 
 /// Main thread. Call immediately before bringing the panel forward.
@@ -137,18 +124,6 @@ pub fn copy_text(text : String) -> Bool {
   native_copy(bytes_data_ptr(b), b.length()) != 0
 }
 
-pub fn launch_at_login_get() -> Bool {
-  native_launch_at_login_get() != 0
-}
-
-pub fn launch_at_login_set(on : Bool) -> Bool {
-  native_launch_at_login_set(flag(on)) != 0
-}
-
-pub fn app_version_string() -> String {
-  take(native_app_version_string()).to_string()
-}
-
 pub fn format_unix_local(secs : Int64) -> String {
   take(native_format_unix_local(secs)).to_string()
 }
@@ -163,4 +138,10 @@ pub fn put_text(text : String, paste : Bool) -> Int {
 pub fn system_action(action : String) -> Bool {
   let b = action.to_bytes()
   native_system_action(bytes_data_ptr(b), b.length()) != 0
+}
+
+/// Main thread, once at start. Whether a Windows build before 0.1.4 had its own launch-at-login entry, which this
+/// removes; the host's `hostapi::set_auto_launch` keeps the one that replaces it.
+pub fn take_legacy_run_entry() -> Bool {
+  native_take_legacy_run_entry() != 0
 }

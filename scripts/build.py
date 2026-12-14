@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -17,16 +18,21 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
-HOST = ROOT.parent / "invar" / "packages" / "host"
-UPDATER_CLI = ROOT.parent / "invar" / "packages" / "updater_cli"
-PIN = "413204a153e1511a0d34b83ef392b3a3889d9fbf"
-RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-4"
-RUNTIME_SHA256 = "e79a5346dc62dc1487f84ca03766a3362d8dee3212c3b2073388ea8ca55884bd"
+PIN = "12911f5699625c216a5aa056d3637f5c66624d46"
+# Every Invar package comes from this revision through Pion's git cache (pion.toml, engine/ and shots/).
+INVAR_PIN = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+INVAR_GIT = "https://github.com/AFK-surf/invar.git"
+RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-1"
+# Pion's runtime builder and the helper it runs, from the same revision.
+RUNTIME_SCRIPTS = {
+    "build-runtime.sh": "3d444a77b6c54ca35639020999616daa7d0d249cdea9b9583fc77c90551d03c5",
+    "macos-version.sh": "011074b3f6f9aee3d4e359db556fe36a4cfb6fed89b777612280def7d72fcbea",
+}
 CCACHE = "ccache-4.14.4-windows-x86_64"
 CCACHE_SHA256 = "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
 ARCHIVES = {
-    "darwin": ("darwin-arm64.tar.gz", "cbc940672266044da34f98d3a57e51038d9afed19806bb7959fb0e19840450af"),
-    "win32": ("windows-x86_64.zip", "827db6df14fb1b73113f058de37ab925c4c98529f2c54c7b6faf56315b2f95a4"),
+    "darwin": ("darwin-arm64.tar.gz", "659700bdc098a4bd7b435c2178d070031453a2e52cc5452a81f7b3f5fcb578c2"),
+    "win32": ("windows-x86_64.zip", "be5342c2d5a2075153a102f13080abb9c2f322d705ff9acf254e34ab4e2b70cd"),
 }
 WIN_LIBS = ["user32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "uuid.lib",
             "windowscodecs.lib", "shlwapi.lib", "cabinet.lib", "advapi32.lib", "powrprof.lib"]
@@ -133,13 +139,13 @@ def run_pion(pionc, *args, env):
 def mac_runtime(home):
     # The shipped archives target macOS 15.8. Use the matching sources and
     # upstream builder in a sibling scratch directory, leaving Pion intact.
-    builder = verified_file(f"pion-{PIN}-build-runtime.sh",
-                            f"https://raw.githubusercontent.com/AFK-surf/pion/{PIN}/scripts/build-runtime.sh",
-                            RUNTIME_SHA256)
     work = home.parent / "mac-runtime"
+    (work / "scripts").mkdir(parents=True)
+    for name, digest in RUNTIME_SCRIPTS.items():
+        source = verified_file(f"pion-{PIN}-{name}",
+                               f"https://raw.githubusercontent.com/AFK-surf/pion/{PIN}/scripts/{name}", digest)
+        shutil.copyfile(source, work / "scripts" / name)
     script = work / "scripts/build-runtime.sh"
-    script.parent.mkdir(parents=True)
-    shutil.copyfile(builder, script)
     (work / "runtime").symlink_to(home / "share/pion/runtime", target_is_directory=True)
     lib = work / "lib"
     # Pion's size gate needs check-example-size.sh from its source tree.
@@ -237,26 +243,77 @@ def visual_studio():
     return env
 
 
-def fetch_webview2(git_bash):
-    run(git_bash, (HOST / "tools/fetch-webview2.sh").as_posix())
+MANIFESTS = ("pion.toml", "engine/pion.toml", "shots/pion.toml")
 
 
-def prepare_invar(git_bash):
-    revision = os.environ.get("INVAR_REV", "")
-    if not re.fullmatch("[0-9a-f]{40}", revision):
-        raise SystemExit("Expected a full lowercase Invar revision.")
-    source = ROOT.parent / "invar"
-    source.mkdir(exist_ok=True)
-    if source.is_symlink() or any(source.iterdir()):
-        raise SystemExit("Expected an empty Invar directory.")
-    git = ("git", "-C", source)
-    run(*git, "init", "-q")
-    run(*git, "fetch", "-q", "--no-tags", "--depth=1", "https://github.com/AFK-surf/invar.git", revision)
-    fetched = subprocess.check_output([*git, "rev-parse", "--verify", "FETCH_HEAD"])
-    if fetched.rstrip(b"\r\n") != revision.encode("ascii"):
-        raise SystemExit("Unexpected Invar revision.")
-    run(*git, "checkout", "-q", "--detach", "FETCH_HEAD")
-    fetch_webview2(git_bash)
+def check_invar_pins():
+    # No manifest may reach outside the checkout, and every Invar package is the one pinned revision.
+    for name in MANIFESTS:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        if re.search(r'path\s*=\s*"(\.\./)+invar', text):
+            raise SystemExit(f"{name} depends on a sibling Invar directory")
+        for line in text.splitlines():
+            if INVAR_GIT in line and f'rev = "{INVAR_PIN}"' not in line:
+                raise SystemExit(f"{name} pins Invar elsewhere than {INVAR_PIN}: {line.strip()}")
+
+
+def fetch_invar(pionc, env, *packages):
+    # Resolve the locked dependencies into Pion's git cache and return the full Invar checkout there.
+    git_caches = set()
+    for package in packages:
+        start = time.monotonic()
+        print("+", pionc, "fetch", "--locked", package, flush=True)
+        out = subprocess.run([pionc, "fetch", "--locked", package], env=env, check=True,
+                             stdout=subprocess.PIPE, text=True).stdout
+        print(f"Pion fetch {package} took {time.monotonic() - start:.2f}s", flush=True)
+        report = json.loads(out)
+        if report.get("ok") is not True or not report.get("git_cache"):
+            raise SystemExit(f"pionc fetch --locked {package} did not report its git cache")
+        git_caches.add(report["git_cache"])
+    if len(git_caches) != 1:
+        raise SystemExit(f"Expected one Pion git cache, got {sorted(git_caches)}")
+    checkout = Path(git_caches.pop()) / "checkouts" / INVAR_PIN
+    for need in ("packages/host/pion.toml", "packages/updater_cli/pion.toml", "scripts/invar", "LICENSE"):
+        if not (checkout / need).is_file():
+            raise SystemExit(f"Pinned Invar checkout lacks {need}: {checkout}")
+    print("Invar checkout", checkout, flush=True)
+    return checkout
+
+
+def fetch_webview2(git_bash, invar):
+    # The host links WebView2's static loader from native/webview2/ inside the checkout, which
+    # PION_CACHE_DIR keeps between runs; fetch the SDK only when its loader is missing.
+    host = invar / "packages/host"
+    version = re.search(r"native/webview2/([^/]+)/build/native/", (host / "pion.toml").read_text(encoding="utf-8"))
+    if not version:
+        raise SystemExit("Cannot find the WebView2 SDK version in Invar's host package")
+    loader = host / "native/webview2" / version.group(1) / "build/native/x64/WebView2LoaderStatic.lib"
+    if loader.is_file():
+        print("WebView2 SDK", version.group(1), "kept", flush=True)
+        return
+    run(git_bash, (host / "tools/fetch-webview2.sh").as_posix())
+    if not loader.is_file():
+        raise SystemExit(f"WebView2 SDK fetch did not produce {loader}")
+
+
+def invar_audit(invar, pionc, env):
+    # --no-reactive: upstream E008 does not yet recognize Signal/Computed reads through an app's state
+    # struct (every Kite capture is reported). Drop it once Invar's audit handles them.
+    start = time.monotonic()
+    print("+", sys.executable, invar / "scripts/invar", "audit", "--no-reactive", "--json", ".", flush=True)
+    result = subprocess.run([sys.executable, invar / "scripts/invar", "audit", "--no-reactive", "--json", "."],
+                            env=dict(env, PIONC=str(pionc)), stdout=subprocess.PIPE, text=True)
+    print(f"Invar audit took {time.monotonic() - start:.2f}s", flush=True)
+    try:
+        report = json.loads(result.stdout)
+    except ValueError:
+        print(result.stdout, flush=True)
+        raise SystemExit(f"invar audit printed no JSON (exit {result.returncode})")
+    for item in report.get("diagnostics", []):
+        print(f"invar audit {item.get('severity')} {item.get('code')}: {item.get('file')}:{item.get('line')} "
+              f"{item.get('message')}", flush=True)
+    if report.get("ok") is not True or report.get("error_count") != 0:
+        raise SystemExit(f"invar audit failed: ok={report.get('ok')} error_count={report.get('error_count')}")
 
 
 def reset_pion_env():
@@ -276,7 +333,6 @@ def prepare_windows_ci(folder, cache_work):
             tools = collect_tools({
                 "Visual Studio": pool.submit(visual_studio),
                 "Pion": pool.submit(compiler, folder, sys.platform),
-                "Invar/WebView2": pool.submit(prepare_invar, git_bash),
                 "ccache": pool.submit(windows_pion_cache, cache_work, base_env),
             })
     finally:
@@ -289,13 +345,13 @@ def prepare_windows_ci(folder, cache_work):
     env.update(sdk)
     env.pop("KITEBAR_SHOTS", None)
     env.pop("MBUI_NO_SINGLE_INSTANCE", None)
-    return home, ccache, env
+    return home, ccache, env, git_bash
 
 
-def licenses(home, destination):
+def licenses(home, invar, destination):
     shutil.copytree("packaging/notices", destination)
     shutil.copy2("engine/LICENSE.unicode", destination)
-    for name, src in [("invar", ROOT.parent / "invar"), ("pion", home)]:
+    for name, src in [("invar", invar), ("pion", home)]:
         dst = destination / name
         dst.mkdir()
         for file in ["LICENSE", "THIRD_PARTY_NOTICES.md"]:
@@ -324,7 +380,7 @@ def native_tests(windows):
         for name in ("mac_test", "mac_focus_test"):
             run("clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", f"desktop/tests/{name}.m",
                 "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ImageIO",
-                "-framework", "ServiceManagement", "-o", OUT / name)
+                "-o", OUT / name)
         run(OUT / "mac_test")
 
 
@@ -408,16 +464,60 @@ def temporary_windows_build_env(stack, build, version):
         os.utime(rc_file, (rc_stat.st_atime, rc_stat.st_mtime))
     stack.callback(restore)
     lines = [line for line in original.decode("utf-8").splitlines()
-             if not line.startswith("MBUI_BUILD=") and not line.startswith("MBUI_VERSION=")]
-    lines.append(f"MBUI_VERSION={version}")
+             if not line.startswith("MBUI_BUILD=") and not line.startswith("MBUI_APP_VERSION=")]
+    lines.append(f"MBUI_APP_VERSION={version}")
     lines.append(f"MBUI_BUILD={build}")
     env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # Touch Kitebar.rc so resource compilation never reuses a stale .res cached for build=1.
     os.utime(rc_file, None)
 
 
-def run_sign_release_tests():
-    run(sys.executable, "-m", "unittest", "scripts/test_sign_release.py")
+def verify_updater_sign_roundtrip(helper, windows):
+    # The release job signs feeds with this same helper: sign with a throwaway seed and check that
+    # verify-manifest takes the feed and refuses it tampered, for the other platform, or expired.
+    kind, other = ("windows-x64", "macos-arm64") if windows else ("macos-arm64", "windows-x64")
+    env = dict(os.environ, KITEBAR_TEST_SIGN_SEED=os.urandom(32).hex())
+
+    def helper_run(*args):
+        return subprocess.run([str(helper), *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, check=False)
+
+    printed = helper_run("sign-manifest", "--seed-env", "KITEBAR_TEST_SIGN_SEED", "--print-pubkey")
+    if printed.returncode != 0:
+        raise SystemExit(f"sign-manifest --print-pubkey failed ({printed.returncode}): {printed.stderr}")
+    pubkey = json.loads(printed.stdout)["public_key"]
+    with tempfile.TemporaryDirectory(dir=OUT) as temp:
+        def sign(name, expires):
+            payload = Path(temp) / f"{name}-payload.json"
+            payload.write_text(json.dumps({
+                "kind": kind, "version": "9.8.7", "build": 9008007, "file": f"Kitebar-9.8.7-9008007-{kind}.zip",
+                "sha256": "ab" * 32, "size": 4096, "expires": expires,
+                "notes_url": "https://github.com/AFK-surf/kitebar/releases/tag/v9.8.7"}), encoding="utf-8")
+            feed = Path(temp) / f"{name}.json"
+            signed = helper_run("sign-manifest", "--in", payload, "--seed-env", "KITEBAR_TEST_SIGN_SEED", "--out", feed)
+            if signed.returncode != 0:
+                raise SystemExit(f"sign-manifest failed ({signed.returncode}): {signed.stderr}")
+            return feed
+
+        def verify(feed, kind_):
+            return helper_run("verify-manifest", "--manifest", feed, "--kind", kind_, "--keys", pubkey,
+                              "--current-build", "0", "--current-version", "0.0.0").returncode == 0
+
+        feed = sign("fresh", int(time.time()) + 3600)
+        if not verify(feed, kind):
+            raise SystemExit("verify-manifest refused a feed sign-manifest just signed")
+        data = json.loads(feed.read_text(encoding="utf-8"))
+        if "versionCode" in data or data.get("build") != 9008007:
+            raise SystemExit(f"Unexpected sign-manifest feed shape: {sorted(data)}")
+        tampered = Path(temp) / "tampered.json"
+        tampered.write_text(json.dumps(dict(data, size=4097)), encoding="utf-8")
+        if verify(tampered, kind):
+            raise SystemExit("verify-manifest took a tampered feed")
+        if verify(feed, other):
+            raise SystemExit("verify-manifest took a feed for the other platform")
+        if verify(sign("expired", int(time.time()) - 60), kind):
+            raise SystemExit("verify-manifest took an expired feed")
+    print("Updater signing round trip: signed feed verified; tampered, wrong kind and expired refused", flush=True)
 
 
 def verify_launcher(exe):
@@ -437,7 +537,7 @@ def verify_windows(exe, expected_build, expected_version):
     expected_marker = f"MBUI_BUILD={expected_build}".encode("utf-8")
     if expected_marker not in data:
         raise SystemExit(f"Missing embedded {expected_marker.decode('utf-8')} in {exe}")
-    expected_ver_marker = f"MBUI_VERSION={expected_version}".encode("utf-8")
+    expected_ver_marker = f"MBUI_APP_VERSION={expected_version}".encode("utf-8")
     if expected_ver_marker not in data:
         raise SystemExit(f"Missing embedded {expected_ver_marker.decode('utf-8')} in {exe}")
     imports = subprocess.check_output(["dumpbin", "/nologo", "/dependents", exe], text=True, errors="replace")
@@ -473,7 +573,8 @@ def smoke(exe, windows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ci", action="store_true", help="test and smoke on a clean hosted CI runner")
-    parser.add_argument("--test", action="store_true", help="run Pion and signing script tests before packaging")
+    parser.add_argument("--test", action="store_true",
+                        help="run the Invar audit, Pion tests and updater signing round trip before packaging")
     parser.add_argument("--release-windows", action="store_true",
                         help="use hosted VS+ccache setup on Windows without running shots/smoke")
     parser.add_argument("--version", default=os.environ.get("KITEBAR_VERSION", "0.1.0"),
@@ -497,32 +598,17 @@ def main():
         raise SystemExit("--ci is for GitHub Actions only")
     if ci and os.environ.get("PION_REV") != PIN:
         raise SystemExit("The CI cache revision must match the pinned Pion compiler")
+    if ci and os.environ.get("INVAR_REV") != INVAR_PIN:
+        raise SystemExit("The CI cache revision must match the pinned Invar revision")
     os.chdir(ROOT)
+    check_invar_pins()
     OUT.mkdir(exist_ok=True)
     with ExitStack() as stack:
         folder = fresh_dir(stack, OUT / f"pion-{PIN}")
+        git_bash = None
         if (ci or release_windows) and windows:
             work = fresh_dir(stack, Path(os.environ["RUNNER_TEMP"]) / f"kitebar-{CCACHE}")
-            if release_windows and (ROOT.parent / "invar").exists():
-                reset_pion_env()
-                llvm, git_bash = windows_tools()
-                os.environ.pop("CPATH", None)
-                base_env = os.environ.copy()
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    tools = collect_tools({
-                        "Visual Studio": pool.submit(visual_studio),
-                        "Pion": pool.submit(compiler, folder, sys.platform),
-                        "WebView2": pool.submit(fetch_webview2, git_bash),
-                        "ccache": pool.submit(windows_pion_cache, work, base_env),
-                    })
-                home = tools["Pion"]
-                ccache, env = tools["ccache"]
-                sdk = tools["Visual Studio"]
-                sdk.update(PATH=str(llvm) + os.pathsep + sdk["PATH"], CPATH=str(home / "share/pion/runtime"))
-                os.environ.update(sdk)
-                env.update(sdk)
-            else:
-                home, ccache, env = prepare_windows_ci(folder, work)
+            home, ccache, env, git_bash = prepare_windows_ci(folder, work)
         else:
             home = compiler(folder, sys.platform)
             reset_pion_env()
@@ -532,12 +618,16 @@ def main():
                     raise SystemExit("Use the VS 2022 x64 developer prompt with LLVM installed.")
                 os.environ["PATH"] = str(llvm) + os.pathsep + os.environ["PATH"]
                 os.environ["CPATH"] = str(home / "share/pion/runtime")
-                fetch_webview2(git_bash)
             else:
                 os.environ["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
                 mac_runtime(home)
             ccache, env = None, os.environ
         pionc = home / ("bin/pionc.exe" if windows else "bin/pionc")
+        invar = fetch_invar(pionc, env, ".", *(["shots"] if ci and windows else []))
+        if windows:
+            fetch_webview2(git_bash, invar)
+        if ci or run_tests:
+            invar_audit(invar, pionc, env)
         bundle = OUT / ("windows" if windows else "Kitebar.app")
         if bundle.exists():
             shutil.rmtree(bundle)
@@ -548,38 +638,37 @@ def main():
         if windows:
             temporary_windows_build_env(stack, build, version)
         release = (pionc, "build", "--release", ".", "-o", exe)
-        updater_cmd = (pionc, "build", "--release", str(UPDATER_CLI), "-o", helper)
+        updater_cmd = (pionc, "build", "--release", str(invar / "packages/updater_cli"), "-o", helper)
         if ci and windows:
-            run_sign_release_tests()
             windows_ci(pionc, env, release, updater_cmd)
         else:
             if ci:
-                run_sign_release_tests()
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     native = pool.submit(native_tests, windows)
                     run_pion(pionc, "test", ".",
                              env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
                     native.result()
             elif run_tests:
-                run_sign_release_tests()
                 run_pion(pionc, "test", ".",
                          env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
             run_pion(*release, env=env)
             run_pion(*updater_cmd, env=env)
         verify_launcher(exe)
         verify_updater_helper(helper)
+        if ci or run_tests:
+            verify_updater_sign_roundtrip(helper, windows)
         if ccache:
             run(ccache, "--show-stats", env=env)
         if windows:
             verify_windows(exe, build, version)
             (bundle / ".invar-build-id").write_text(f"{build}\n", encoding="utf-8")
-            licenses(home, bundle / "Licenses")
+            licenses(home, invar, bundle / "Licenses")
             archive_name = os.environ.get("KITEBAR_ARCHIVE_NAME", "Kitebar-Windows-x64.zip")
             archive_stem = archive_name[:-4] if archive_name.endswith(".zip") else archive_name
             archive_path = Path(shutil.make_archive(str(OUT / archive_stem), "zip", bundle))
             verify_windows_zip(archive_path, build)
         else:
-            licenses(home, bundle / "Contents/Resources/Licenses")
+            licenses(home, invar, bundle / "Contents/Resources/Licenses")
             mac_env = dict(os.environ, KITEBAR_VERSION=version, KITEBAR_BUILD=str(build))
             run("bash", "scripts/package-mac.sh", env=mac_env)
         if ci:

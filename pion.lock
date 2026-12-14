@@ -9,6 +9,20 @@ rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/base64"
 
 [[package]]
+name = "codec"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/codec"
+
+[[package]]
+name = "collections"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/collections"
+
+[[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:crypto-v0.8.1"
@@ -30,6 +44,34 @@ rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/flate"
 
 [[package]]
+name = "headless"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/headless"
+
+[[package]]
+name = "host"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/host"
+
+[[package]]
+name = "hostapi"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/hostapi"
+
+[[package]]
+name = "icons"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/icons"
+
+[[package]]
 name = "jpeg"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:jpeg-v0.1.1"
@@ -44,11 +86,39 @@ rev = "1810d97be2f8ab2a61c05554fd83060c594729b6"
 subdir = "packages/ordered_collections"
 
 [[package]]
+name = "paint"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/paint"
+
+[[package]]
 name = "png"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:png-v0.1.1"
 rev = "570b394f4f828fb05b4db8e9ae7d2a666d1e7dd8"
 subdir = "packages/png"
+
+[[package]]
+name = "signals"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/signals"
+
+[[package]]
+name = "svg"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/svg"
+
+[[package]]
+name = "text"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/text"
 
 [[package]]
 name = "thumbhash"
@@ -58,11 +128,39 @@ rev = "58c8c672a1c462129aad381c709dcc1d1a0d1a22"
 subdir = "packages/thumbhash"
 
 [[package]]
+name = "ui"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/ui"
+
+[[package]]
+name = "ui_svg"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/ui_svg"
+
+[[package]]
+name = "updater"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/updater"
+
+[[package]]
 name = "updater"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:updater-v0.1.2"
 rev = "570b394f4f828fb05b4db8e9ae7d2a666d1e7dd8"
 subdir = "packages/updater"
+
+[[package]]
+name = "updater_sys"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/updater_sys"
 
 [[package]]
 name = "url"
@@ -73,10 +171,24 @@ subdir = "packages/url"
 
 [[package]]
 name = "utf16"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/utf16"
+
+[[package]]
+name = "utf16"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:utf16-v0.1.1"
 rev = "e8fb46d3bda3f43e993c8449a67f3e4db4e0f3d4"
 subdir = "packages/utf16"
+
+[[package]]
+name = "view"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+rev = "371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22"
+subdir = "packages/view"
 
 [[package]]
 name = "webp"

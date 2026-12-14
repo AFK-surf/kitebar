@@ -230,21 +230,9 @@ int main(int argc, const char *argv[]) {
     publish(NULL);
     puts("visible app link preserved, directory and hidden links skipped, changed target rejected");
     test_pasteboard();
-    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-    assert(write_settings(dir, "{}", 2));
-    assert(write_settings(dir, "{\"ok\":1}", 8));
-    assert(!write_settings(dir, "", KB_MAX_SETTINGS + 1));
-    Blob *b = read_settings(dir);
-    assert(kb_size(b) == 8 && !memcmp(b->bytes, "{\"ok\":1}", 8));
-    kb_free(b);
-    assert([NSFileManager.defaultManager removeItemAtPath:dir error:nil]);
     assert(!kb_launch("file:///tmp", 11));
     assert(!kb_icon("unknown", 7));
-    assert(!kb_in_app_bundle());
-    assert(kb_launch_at_login_get() == 0);
-    assert(kb_launch_at_login_set(1) == 0);
-    assert(kb_launch_at_login_set(0) == 0);
-    assert(kb_app_version_string() == NULL);
+    assert(kb_take_legacy_run_entry() == 0);
     Blob *ts = kb_format_unix_local(1700000000LL);
     assert(kb_size(ts) >= 29 && memcmp(ts->bytes + 19, " (UTC", 5) == 0);
     kb_free(ts);
@@ -254,7 +242,7 @@ int main(int argc, const char *argv[]) {
     assert(kb_known_folder_path(0).length > 0);
     assert(kb_known_folder_path(1).length > 0);
     assert(kb_put_text("", 0, 0) == 0);
-    puts("isolated settings, non-bundle launch-at-login/version guards, timestamp, folder paths and invalid targets passed");
+    puts("no legacy launch-at-login entry, timestamp, folder paths and invalid targets passed");
   }
   return 0;
 }

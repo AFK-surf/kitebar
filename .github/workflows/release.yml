@@ -36,8 +36,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PION_REV: 413204a153e1511a0d34b83ef392b3a3889d9fbf
-  INVAR_REV: 8532490430be3d121f3659992db444bcfa42e908
+  PION_REV: 12911f5699625c216a5aa056d3637f5c66624d46
+  INVAR_REV: 371c1ff6dafdd4b9d36fb7d1719c1dc80e28af22
   KITEBAR_UPDATE_PUBKEY: 7JLH7XylaRhtzNjIrAC581EcwlpOa21uC097AHlVeb0=
 
 jobs:
@@ -53,6 +53,10 @@ jobs:
       mac_archive: ${{ steps.resolve.outputs.mac_archive }}
       win_archive: ${{ steps.resolve.outputs.win_archive }}
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Resolve release version, monotonic build number, and archive names
         id: resolve
         shell: python3 {0}
@@ -137,7 +141,7 @@ jobs:
                                   text=True,
                               )
                               prev = json.loads(dl.stdout)
-                              prev_build = int(prev.get("versionCode", 0))
+                              prev_build = int(prev.get("versionCode") or prev.get("build") or 0)
                               if build <= prev_build:
                                   raise SystemExit(
                                       f"New build {build} must be strictly greater than latest {target_name} build {prev_build}"
@@ -162,32 +166,31 @@ jobs:
               fh.write(f"mac_archive={mac_archive}\n")
               fh.write(f"win_archive={win_archive}\n")
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Release meta job took ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::Release meta job took ${elapsed}s"
+          fi
+
   build-mac:
     needs: meta
     if: needs.meta.outputs.build_mac == 'true'
     runs-on: macos-15
     environment: ios-testflight
-    timeout-minutes: 15
+    timeout-minutes: 3
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           path: kitebar
-
-      - name: Fetch pinned public Invar source
-        shell: bash
-        env:
-          GIT_TERMINAL_PROMPT: '0'
-        run: |
-          set -euo pipefail
-          git init -q invar
-          git -C invar fetch -q --no-tags --depth=1 https://github.com/AFK-surf/invar.git "$INVAR_REV"
-          fetched=$(git -C invar rev-parse --verify FETCH_HEAD)
-          if [[ "$fetched" != "$INVAR_REV" ]]; then
-            echo "::error::Unexpected Invar revision $fetched"
-            exit 1
-          fi
-          git -C invar checkout -q --detach FETCH_HEAD
 
       - name: Restore Pion cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -207,7 +210,7 @@ jobs:
           KITEBAR_ARCHIVE_NAME: ${{ needs.meta.outputs.mac_archive }}
         run: python3 scripts/build.py --test --version "$KITEBAR_VERSION" --build "$KITEBAR_BUILD"
 
-      - name: Developer ID sign and notarize macOS bundle
+      - name: Developer ID sign macOS bundle
         working-directory: kitebar
         shell: bash
         env:
@@ -241,9 +244,7 @@ jobs:
           keychain="$RUNNER_TEMP/kitebar-signing.keychain-db"
           kc_pass=$(openssl rand -hex 24)
           p12="$RUNNER_TEMP/devid.p12"
-          asc_p8="$RUNNER_TEMP/asc.p8"
           printf '%s' "$MAC_DEVELOPER_P12_B64" | base64 --decode > "$p12"
-          printf '%s' "$ASC_PRIVATE_KEY_B64" | base64 --decode > "$asc_p8"
 
           security create-keychain -p "$kc_pass" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
@@ -258,28 +259,16 @@ jobs:
           codesign --force --options runtime --timestamp --sign "$MAC_SIGNING_SHA1" "$helper"
           codesign --force --options runtime --timestamp --sign "$MAC_SIGNING_SHA1" "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
-
-          submit_zip="$RUNNER_TEMP/kitebar-notary.zip"
-          ditto -c -k --keepParent "$app" "$submit_zip"
-          if [ "$PUBLISH" = "true" ]; then
-            xcrun notarytool submit "$submit_zip" \
-              --key "$asc_p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
-              --wait --timeout 10m
-            xcrun stapler staple "$app"
-            spctl --assess --type execute --verbose=4 "$app"
-            rm -f "out/$MAC_ARCHIVE"
-            ditto -c -k --keepParent "$app" "out/$MAC_ARCHIVE"
-          else
-            rm -f "out/$MAC_ARCHIVE"
-            ditto -c -k --keepParent "$app" "out/$MAC_ARCHIVE"
-          fi
+          # notarize-mac submits this archive and staples the app it holds when publish=true.
+          rm -f "out/$MAC_ARCHIVE"
+          ditto -c -k --keepParent "$app" "out/$MAC_ARCHIVE"
 
       - name: Clean up temporary signing material
         if: always()
         shell: bash
         run: |
           security delete-keychain "$RUNNER_TEMP/kitebar-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/devid.p12" "$RUNNER_TEMP/asc.p8" "$RUNNER_TEMP/kitebar-notary.zip"
+          rm -f "$RUNNER_TEMP/devid.p12"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -290,31 +279,114 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Release build-mac job took ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::Release build-mac job took ${elapsed}s"
+          fi
+
+  # Apple's notary service is the only wait allowed past 3 minutes (ci-policy allow-notarize-timeouts), so it runs
+  # in a job of its own for publishing runs: submit the Developer ID archive build-mac made, staple, repackage.
+  notarize-mac:
+    needs: [meta, build-mac]
+    if: needs.meta.outputs.build_mac == 'true' && needs.meta.outputs.publish == 'true'
+    runs-on: macos-15
+    environment: ios-testflight
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 15 || 3 }}
+    steps:
+      - name: Record job start
+        timeout-minutes: 1
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        timeout-minutes: 2
+        with:
+          name: release-mac
+          path: dist
+
+      - name: Prepare notarization
+        timeout-minutes: 1
+        shell: bash
+        env:
+          MAC_ARCHIVE: ${{ needs.meta.outputs.mac_archive }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          test -f "dist/$MAC_ARCHIVE"
+          printf '%s' "$ASC_PRIVATE_KEY_B64" | base64 --decode > "$RUNNER_TEMP/asc.p8"
+          ditto -x -k "dist/$MAC_ARCHIVE" "$RUNNER_TEMP/notarized"
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/notarized/Kitebar.app"
+
+      - name: Notarize macOS archive
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          SUBMIT_ZIP: dist/${{ needs.meta.outputs.mac_archive }}
+          ASC_P8: ${{ runner.temp }}/asc.p8
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID || secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
+        run: xcrun notarytool submit "$SUBMIT_ZIP" --key "$ASC_P8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait --timeout 10m
+
+      - name: Staple and repackage
+        timeout-minutes: 1
+        shell: bash
+        env:
+          MAC_ARCHIVE: ${{ needs.meta.outputs.mac_archive }}
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/notarized/Kitebar.app"
+          xcrun stapler staple "$app"
+          spctl --assess --type execute --verbose=4 "$app"
+          rm -f "dist/$MAC_ARCHIVE"
+          ditto -c -k --keepParent "$app" "dist/$MAC_ARCHIVE"
+
+      - name: Clean up notarization key
+        if: always()
+        timeout-minutes: 1
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/asc.p8"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        timeout-minutes: 2
+        with:
+          name: release-mac
+          overwrite: true
+          path: |
+            dist/${{ needs.meta.outputs.mac_archive }}
+            dist/Kitebar.app/Contents/Helpers/invar-updater
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Check 60s duration target
+        if: always()
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Release notarize-mac job took ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::Release notarize-mac job took ${elapsed}s"
+          fi
+
   build-win:
     needs: meta
     if: needs.meta.outputs.build_win == 'true'
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 3
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           path: kitebar
-
-      - name: Fetch pinned public Invar source
-        shell: bash
-        env:
-          GIT_TERMINAL_PROMPT: '0'
-        run: |
-          set -euo pipefail
-          git init -q invar
-          git -C invar fetch -q --no-tags --depth=1 https://github.com/AFK-surf/invar.git "$INVAR_REV"
-          fetched=$(git -C invar rev-parse --verify FETCH_HEAD)
-          if [[ "$fetched" != "$INVAR_REV" ]]; then
-            echo "::error::Unexpected Invar revision $fetched"
-            exit 1
-          fi
-          git -C invar checkout -q --detach FETCH_HEAD
 
       - name: Restore Pion cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -347,15 +419,29 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Release build-win job took ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::Release build-win job took ${elapsed}s"
+          fi
+
   publish:
-    needs: [meta, build-mac, build-win]
-    if: ${{ !cancelled() && needs.meta.result == 'success' && (needs.meta.outputs.build_mac != 'true' || needs.build-mac.result == 'success') && (needs.meta.outputs.build_win != 'true' || needs.build-win.result == 'success') }}
+    needs: [meta, build-mac, notarize-mac, build-win]
+    if: ${{ !cancelled() && needs.meta.result == 'success' && (needs.meta.outputs.build_mac != 'true' || (needs.build-mac.result == 'success' && (needs.meta.outputs.publish != 'true' || needs.notarize-mac.result == 'success'))) && (needs.meta.outputs.build_win != 'true' || needs.build-win.result == 'success') }}
     runs-on: ${{ needs.meta.outputs.build_mac == 'true' && 'macos-15' || 'windows-2025' }}
     environment: ios-testflight
     permissions:
       contents: write
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -422,44 +508,55 @@ jobs:
           fi
 
           mkdir -p dist/release
+          # Unsigned payload for one platform: what the signed release carries (expires in 365 days).
+          payload() {
+            "$PY" - "$1" "$2" "$3" <<'PYEOF'
+          import hashlib, json, os, sys, time
+          kind, artifact, out = sys.argv[1:4]
+          digest = hashlib.sha256()
+          with open(artifact, "rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  digest.update(chunk)
+          version = os.environ["VERSION"]
+          json.dump({
+              "kind": kind,
+              "version": version,
+              "build": int(os.environ["BUILD"]),
+              "file": os.path.basename(artifact),
+              "sha256": digest.hexdigest(),
+              "size": os.path.getsize(artifact),
+              "expires": int(time.time()) + 365 * 86400,
+              "notes_url": f"https://github.com/AFK-surf/kitebar/releases/tag/v{version}",
+          }, open(out, "w", encoding="utf-8"))
+          PYEOF
+          }
+          kinds=()
           if [ "$BUILD_MAC" = "true" ]; then
             cp "$mac_zip" "dist/release/$MAC_ARCHIVE"
-            "$PY" scripts/sign_release.py \
-              --kind macos-arm64 --version "$VERSION" --build "$BUILD" \
-              --artifact "dist/release/$MAC_ARCHIVE" \
-              --out dist/release/latest-macos-arm64.json
+            payload macos-arm64 "dist/release/$MAC_ARCHIVE" "$RUNNER_TEMP/payload-macos-arm64.json"
+            kinds+=(macos-arm64)
           fi
           if [ "$BUILD_WIN" = "true" ]; then
             cp "$win_zip" "dist/release/$WIN_ARCHIVE"
-            "$PY" scripts/sign_release.py \
-              --kind windows-x64 --version "$VERSION" --build "$BUILD" \
-              --artifact "dist/release/$WIN_ARCHIVE" \
-              --out dist/release/latest-windows-x64.json
+            payload windows-x64 "dist/release/$WIN_ARCHIVE" "$RUNNER_TEMP/payload-windows-x64.json"
+            kinds+=(windows-x64)
           fi
+          for kind in "${kinds[@]}"; do
+            "$helper" sign-manifest --in "$RUNNER_TEMP/payload-$kind.json" --seed-env KITEBAR_SIGN_KEY \
+              --out "dist/release/latest-$kind.json"
+          done
 
-          # Drop signing key from environment before invoking external verifiers.
+          # Drop signing key from environment before invoking the verifier.
           unset KITEBAR_SIGN_KEY
           "$helper" --version
 
-          # Cross-verify with both Python verifier and native invar-updater binary (expiry enforced).
-          if [ "$BUILD_MAC" = "true" ]; then
-            "$PY" scripts/sign_release.py --verify \
-              --manifest dist/release/latest-macos-arm64.json \
-              --pubkey "$KITEBAR_UPDATE_PUBKEY" --kind macos-arm64
+          # Verify with the native invar-updater against the pinned public key (expiry enforced).
+          for kind in "${kinds[@]}"; do
             "$helper" verify-manifest \
-              --manifest dist/release/latest-macos-arm64.json \
-              --kind macos-arm64 --keys "$KITEBAR_UPDATE_PUBKEY" \
+              --manifest "dist/release/latest-$kind.json" \
+              --kind "$kind" --keys "$KITEBAR_UPDATE_PUBKEY" \
               --current-build 0 --current-version 0.0.0
-          fi
-          if [ "$BUILD_WIN" = "true" ]; then
-            "$PY" scripts/sign_release.py --verify \
-              --manifest dist/release/latest-windows-x64.json \
-              --pubkey "$KITEBAR_UPDATE_PUBKEY" --kind windows-x64
-            "$helper" verify-manifest \
-              --manifest dist/release/latest-windows-x64.json \
-              --kind windows-x64 --keys "$KITEBAR_UPDATE_PUBKEY" \
-              --current-build 0 --current-version 0.0.0
-          fi
+          done
 
       - name: Publish GitHub Release
         if: needs.meta.outputs.publish == 'true'
@@ -484,4 +581,14 @@ jobs:
               --title "Kitebar $tag" \
               --generate-notes \
               "${assets[@]}"
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Release publish job took ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::Release publish job took ${elapsed}s"
           fi

@@ -18,7 +18,7 @@ static void unlock_state(void) { pthread_mutex_unlock(&mutex); }
 #endif
 
 enum {
-  KB_MAX_SETTINGS = 2 << 20, KB_MAX_PREVIEW = 512 << 10, KB_MAX_TEXT = 4096,
+  KB_MAX_PREVIEW = 512 << 10, KB_MAX_TEXT = 4096,
   KB_MAX_ENTRY = 8 << 20, KB_MAX_HISTORY = 32 << 20, KB_MAX_COUNT = 100,
   KB_MAX_PIXELS = 16 << 20, KB_MAX_APPS = 16384
 };

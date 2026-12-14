@@ -1,0 +1,28 @@
+name: ci-policy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-policy-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  ci-policy:
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@12911f5699625c216a5aa056d3637f5c66624d46
+    with:
+      policy-ref: 12911f5699625c216a5aa056d3637f5c66624d46
+      default-branch: main
+      max-timeout: 3
+      require-timing: true
+      forbid-pr-cache-save: true
+      allow-notarize-timeouts: release.yml:notarize-mac
+      check-path-deps: true
+      check-native-glue: true
+      native-allowlist: .ci-native-allowlist

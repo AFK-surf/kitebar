@@ -1,10 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ImageIO/ImageIO.h>
-#import <ServiceManagement/ServiceManagement.h>
 #include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -134,68 +131,6 @@ Blob *kb_icon(const char *s, int n) {
     return b;
   }
 }
-
-static NSString *settingsDir(void) {
-  NSString *base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
-  return [base stringByAppendingPathComponent:@"surf.afk.kitebar"];
-}
-// A short transfer is not necessarily EOF. Only the worker uses these.
-static int transfer_all(int fd, void *bytes, size_t n, int writing) {
-  unsigned char *p = bytes;
-  while (n) {
-    ssize_t done = writing ? write(fd, p, n) : read(fd, p, n);
-    if (done < 0 && errno == EINTR) continue;
-    if (done <= 0) return 0;
-    p += done;
-    n -= (size_t)done;
-  }
-  return 1;
-}
-static Blob *read_settings(NSString *dir) {
-  const char *path = [[dir stringByAppendingPathComponent:@"settings.json"] fileSystemRepresentation];
-  int fd;
-  do { fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
-  if (fd < 0) return NULL;
-  struct stat st;
-  Blob *b = NULL;
-  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-      st.st_size > 0 && st.st_size <= KB_MAX_SETTINGS) {
-    NSMutableData *bytes = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
-    if (transfer_all(fd, bytes.mutableBytes, bytes.length, 0) &&
-        utf8(bytes.bytes, (int)bytes.length)) b = blob(bytes.bytes, bytes.length);
-  }
-  close(fd);
-  return b;
-}
-static int write_settings(NSString *dir, const char *s, int n) {
-  if (!dir || n <= 0 || n > KB_MAX_SETTINGS || !utf8(s, n)) return 0;
-  const char *base = dir.fileSystemRepresentation;
-  if (mkdir(base, 0700) && errno != EEXIST) return 0;
-  int d;
-  do { d = open(base, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC); } while (d < 0 && errno == EINTR);
-  if (d < 0) return 0;
-  struct stat st;
-  int ok = 0;
-  if (!fstat(d, &st) && st.st_uid == geteuid() && !fchmod(d, 0700)) {
-    const char *tmp = NSUUID.UUID.UUIDString.fileSystemRepresentation;
-    int fd;
-    do { fd = openat(d, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
-    if (fd >= 0) {
-      if (transfer_all(fd, (void *)s, n, 1)) {
-        int rc;
-        do { rc = fsync(fd); } while (rc && errno == EINTR);
-        ok = !rc;
-      }
-      if (close(fd)) ok = 0;
-      if (ok) ok = !renameat(d, tmp, d, "settings.json");
-      if (!ok) unlinkat(d, tmp, 0);
-    }
-  }
-  close(d);
-  return ok;
-}
-Blob *kb_load(void) { @autoreleasepool { return read_settings(settingsDir()); } }
-int kb_save(const char *s, int n) { @autoreleasepool { return write_settings(settingsDir(), s, n); } }
 
 // Capture happens on a serial queue, independent of Invar's frame loop.
 static Blob *thumbnail(NSData *data) {
@@ -653,47 +588,5 @@ int kb_system_action(const char *action, int n) {
   }
 }
 
-static BOOL kb_in_app_bundle(void) {
-  NSString *path = NSBundle.mainBundle.bundlePath;
-  return path.length > 4 && [path hasSuffix:@".app"];
-}
-
-int kb_launch_at_login_get(void) {
-  @autoreleasepool {
-    if (!kb_in_app_bundle()) return 0;
-    if (@available(macOS 13.0, *)) {
-      return SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? 1 : 0;
-    }
-    return 0;
-  }
-}
-
-int kb_launch_at_login_set(int on) {
-  @autoreleasepool {
-    if (!kb_in_app_bundle()) return 0;
-    if (@available(macOS 13.0, *)) {
-      NSError *err = nil;
-      SMAppService *svc = SMAppService.mainAppService;
-      if (on) {
-        if (svc.status == SMAppServiceStatusEnabled) return 1;
-        return [svc registerAndReturnError:&err] ? 1 : 0;
-      } else {
-        if (svc.status == SMAppServiceStatusNotRegistered || svc.status == SMAppServiceStatusNotFound) return 1;
-        return [svc unregisterAndReturnError:&err] ? 1 : 0;
-      }
-    }
-    return 0;
-  }
-}
-
-Blob *kb_app_version_string(void) {
-  @autoreleasepool {
-    if (!kb_in_app_bundle()) return NULL;
-    id ver = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
-    if (![ver isKindOfClass:NSString.class]) return NULL;
-    NSString *trimmed = [(NSString *)ver stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!trimmed.length) return NULL;
-    const char *s = trimmed.UTF8String;
-    return s ? blob(s, strlen(s)) : NULL;
-  }
-}
+// Only Windows builds before 0.1.4 kept a launch-at-login entry of their own.
+int kb_take_legacy_run_entry(void) { return 0; }

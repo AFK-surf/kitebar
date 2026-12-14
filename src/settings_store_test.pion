@@ -1,0 +1,111 @@
+import "fs"
+
+fn store_root(w : World, tag : String) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "kitebar-settings-" + tag + "-*") {
+    Ok(dir) => dir
+    Err(e) => {
+      debug_assert(false, "temporary folder: " + e.message)
+      ""
+    }
+  }
+}
+
+fn filler(n : Int) -> String {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = (120).to_byte()
+  }
+  b.to_string()
+}
+
+fn mode_of(w : World, path : String) -> Int {
+  match fs::lstat(w, path) {
+    Ok(m) => m.mode & 511
+    Err(_) => -1
+  }
+}
+
+fn write_raw(w : World, path : String, text : String) -> Unit {
+  match fs::write_file(w, path, text.to_bytes()) {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "fixture write: " + e.message)
+  }
+}
+
+test "settings_store: writes atomically and reads back, refusing empty and oversized text" (w : World) {
+  let root = store_root(w, "roundtrip")
+  let data = fs::join(fs::join(root, "nested"), "surf.afk.kitebar")
+  debug_assert(load_settings(w, data) == "", "nothing kept yet")
+  debug_assert(save_settings(w, data, "{\"version\":1}"), "first write makes the folders")
+  debug_assert(load_settings(w, data) == "{\"version\":1}", "read back")
+  debug_assert(save_settings(w, data, "{\"version\":2,\"名\":\"✓\"}"), "replace")
+  debug_assert(load_settings(w, data) == "{\"version\":2,\"名\":\"✓\"}", "replaced text read back")
+  debug_assert(!save_settings(w, data, ""), "empty text refused")
+  let at_limit = filler(SETTINGS_MAX_BYTES)
+  debug_assert(save_settings(w, data, at_limit), "2 MiB kept")
+  debug_assert(load_settings(w, data).length() == SETTINGS_MAX_BYTES, "2 MiB read back")
+  debug_assert(!save_settings(w, data, at_limit + "x"), "over 2 MiB refused")
+  debug_assert(load_settings(w, data).length() == SETTINGS_MAX_BYTES, "refused write left the file alone")
+  write_raw(w, fs::join(data, "settings.json"), at_limit + "x")
+  debug_assert(load_settings(w, data) == "", "an oversized file is not read")
+  match fs::read_dir(w, data) {
+    Ok(entries) => debug_assert(entries.length() == 1, "no temporary files left beside settings.json")
+    Err(_) => debug_assert(false, "list data folder")
+  }
+  debug_assert(!save_settings(w, "", "{}"), "no data folder")
+  debug_assert(load_settings(w, "") == "", "no data folder to read")
+  fs::remove_all(w, root) |> ignore
+}
+
+test "settings_store: keeps POSIX owner-only permissions" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let root = store_root(w, "modes")
+  let data = fs::join(root, "surf.afk.kitebar")
+  debug_assert(fs::create_dir(w, data) == Ok(true), "a folder made with default permissions")
+  fs::set_permissions(w, data, 493) |> ignore
+  debug_assert(save_settings(w, data, "{}"), "write")
+  debug_assert(mode_of(w, data) == 448, "folder 0700")
+  debug_assert(mode_of(w, fs::join(data, "settings.json")) == 384, "file 0600")
+  fs::set_permissions(w, fs::join(data, "settings.json"), 420) |> ignore
+  debug_assert(save_settings(w, data, "{\"a\":1}"), "rewrite")
+  debug_assert(mode_of(w, fs::join(data, "settings.json")) == 384, "file back to 0600")
+  fs::remove_all(w, root) |> ignore
+}
+
+test "settings_store: refuses a linked folder or file" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let root = store_root(w, "links")
+  let real = fs::join(root, "real")
+  debug_assert(save_settings(w, real, "{\"real\":true}"), "real folder")
+  let linked = fs::join(root, "linked")
+  debug_assert(fs::symlink(w, real, linked).is_ok(), "folder link")
+  debug_assert(load_settings(w, linked) == "", "linked folder not read")
+  debug_assert(!save_settings(w, linked, "{}"), "linked folder not written")
+  let data = fs::join(root, "data")
+  debug_assert(fs::create_dir(w, data) == Ok(true), "data folder")
+  debug_assert(fs::symlink(w, fs::join(real, "settings.json"), fs::join(data, "settings.json")).is_ok(), "file link")
+  debug_assert(load_settings(w, data) == "", "linked file not read")
+  debug_assert(load_settings(w, real) == "{\"real\":true}", "link target untouched")
+  fs::remove_all(w, root) |> ignore
+}
+
+test "settings_store: moves a Windows build's Kitebar folder settings over once" (w : World) {
+  let root = store_root(w, "legacy")
+  let data = fs::join(root, "surf.afk.kitebar")
+  let old = fs::join(root, "Kitebar")
+  debug_assert(fs::create_dir(w, old) == Ok(true), "old folder")
+  write_raw(w, fs::join(old, "settings.json"), "{\"clip_on\":true}")
+  debug_assert(load_settings(w, data) == "", "macOS never reads the old folder")
+  debug_assert(load_settings(w, data, legacy=true) == "{\"clip_on\":true}", "old settings taken")
+  debug_assert(load_settings(w, data) == "{\"clip_on\":true}", "kept in the new folder")
+  debug_assert(save_settings(w, data, "{\"clip_on\":false}"), "new write")
+  debug_assert(load_settings(w, data, legacy=true) == "{\"clip_on\":false}", "the new folder wins once it has settings")
+  let empty = fs::join(root, "other.app")
+  write_raw(w, fs::join(old, "settings.json"), filler(SETTINGS_MAX_BYTES + 1))
+  debug_assert(load_settings(w, empty, legacy=true) == "", "an oversized old file is not taken")
+  fs::remove_all(w, root) |> ignore
+}

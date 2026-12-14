@@ -5,19 +5,25 @@ import "codec"
 import "desktop"
 import "host"
 import "hostapi"
+import "os"
 import "signals"
 import "ui"
 import "view"
 
 pub fn main(world : World) -> Int {
   host::install()
+  let data_root = hostapi::data_root()
+  let home = match os::user_home_dir(world) {
+    Ok(dir) if dir != "" => dir
+    _ => if hostapi::platform() == 0 { ui::env("HOME") } else { ui::env("USERPROFILE") }
+  }
   scope(world, fn(s : Scope) -> Unit {
-    let worker = start_worker(world, s)
-    let timer = start_worker(world, s)
-    let updater_worker = start_worker(world, s)
-    let update_timer = start_worker(world, s)
-    let update_sched = start_worker(world, s)
-    run_app(worker, timer, updater_worker, update_timer, update_sched)
+    let worker = start_worker(world, s, data_root)
+    let timer = start_worker(world, s, data_root)
+    let updater_worker = start_worker(world, s, data_root)
+    let update_timer = start_worker(world, s, data_root)
+    let update_sched = start_worker(world, s, data_root)
+    run_app(worker, timer, updater_worker, update_timer, update_sched, home)
     update_sched.close()
     update_timer.close()
     updater_worker.close()
@@ -93,7 +99,7 @@ fn tray_menu(mac : Bool, ready_version~ : String = "") -> String {
   }
 }
 
-fn native_sys() -> Sys {
+fn native_sys(home : String) -> Sys {
   let mac = hostapi::platform() == 0
   Sys::{
     capture_target: fn() { desktop::capture_target() },
@@ -122,16 +128,16 @@ fn native_sys() -> Sys {
     quit: fn() { hostapi::exit(0) },
     log: fn(text) { hostapi::log(text) },
     app_version: fn() { hostapi::app_version() },
-    app_version_string: fn() { desktop::app_version_string() },
-    launch_at_login_get: fn() { desktop::launch_at_login_get() },
-    launch_at_login_set: fn(on) { desktop::launch_at_login_set(on) },
+    app_version_string: fn() { hostapi::app_version_string() },
+    launch_at_login_get: fn() { hostapi::auto_launch() },
+    launch_at_login_set: fn(on) { hostapi::set_auto_launch(on) },
     update_tray_menu: fn(ver) { hostapi::menu_setup(tray_menu(mac, ready_version=ver)) },
     update_fetch: fn(url, sha256, size, name, now, delta) {
       hostapi::update_fetch(url, sha256, size, name, now, delta)
     },
     update_apply: fn(said) { hostapi::update_apply(said) },
     update_state: fn() { hostapi::update_state() },
-    home: if mac { ui::env("HOME") } else { ui::env("USERPROFILE") },
+    home,
     mac,
   }
 }
@@ -203,8 +209,13 @@ fn run_app(
   updater_worker : ui::Worker[Cmd, Ev],
   update_timer : ui::Worker[Cmd, Ev],
   update_sched : ui::Worker[Cmd, Ev],
+  home : String,
 ) -> Unit {
-  let k = bind_workers(native_sys(), worker, timer, updater_worker, update_timer, update_sched)
+  // Windows builds before 0.1.4 kept their own Run entry: hand it to the host's once.
+  if desktop::take_legacy_run_entry() && !hostapi::auto_launch() {
+    hostapi::set_auto_launch(true) |> ignore
+  }
+  let k = bind_workers(native_sys(home), worker, timer, updater_worker, update_timer, update_sched)
   ui::on_message("mbui.hotkey", fn(json : String, _b : Option[Bytes]) {
     match hotkey_id(json) {
       "launcher" => k.summon(Page::Search)

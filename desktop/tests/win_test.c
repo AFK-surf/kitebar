@@ -514,16 +514,8 @@ static void test_local_files(void) {
   assert(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(&guid, name, 40));
   wchar_t *dir = join(temp, name);
   assert(dir && !wcsncmp(dir, temp, n) && !wcscmp(dir + n, name));
-  assert(dir && write_settings(dir, "{}", 2));
-  assert(write_settings(dir, "{\"ok\":1}", 8));
-  assert(!write_settings(dir, "", KB_MAX_SETTINGS + 1));
-  Blob *b = read_settings(dir);
-  assert(kb_size(b) == 8 && !memcmp(b->bytes, "{\"ok\":1}", 8));
-  kb_free(b);
-  wchar_t *path = join(dir, L"settings.json");
-  assert(DeleteFileW(path));
-  free(path);
-  path = join(dir, L"Test & Mock.lnk");
+  assert(dir && CreateDirectoryW(dir, NULL));
+  wchar_t *path = join(dir, L"Test & Mock.lnk");
   HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
   assert(f != INVALID_HANDLE_VALUE && CloseHandle(f));
   Rows *r = new_rows();
@@ -543,49 +535,36 @@ static void test_local_files(void) {
   assert(RemoveDirectoryW(path) && RemoveDirectoryW(dir));
   free(path);
   free(dir);
-  puts("temporary settings and synthetic shortcut passed");
+  puts("synthetic shortcut passed");
 }
-static void test_launch_at_login_and_version(void) {
+static void set_run_value(const wchar_t *subkey, const wchar_t *value) {
+  HKEY key = NULL;
+  assert(RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) == ERROR_SUCCESS);
+  assert(RegSetValueExW(key, L"Kitebar", 0, REG_SZ, (const BYTE *)value, (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) ==
+         ERROR_SUCCESS);
+  assert(RegSetValueExW(key, L"Other", 0, REG_SZ, (const BYTE *)L"x", 2 * sizeof(wchar_t)) == ERROR_SUCCESS);
+  RegCloseKey(key);
+}
+
+static int has_value(const wchar_t *subkey, const wchar_t *name) {
+  return RegGetValueW(HKEY_CURRENT_USER, subkey, name, RRF_RT_REG_SZ, NULL, NULL, NULL) == ERROR_SUCCESS;
+}
+
+static void test_legacy_run_entry(void) {
   wchar_t subkey[128];
   _snwprintf(subkey, sizeof(subkey) / sizeof(subkey[0]), L"Software\\KitebarTest\\Run-%lu",
              (unsigned long)GetCurrentProcessId());
   RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
-
-  const wchar_t *path_a = L"C:\\Program Files\\Kitebar\\Kitebar.exe";
-  const wchar_t *path_b = L"D:\\Apps\\Kitebar\\Kitebar.exe";
-  assert(launch_at_login_get_key(subkey) == 0);
-  // Never write when disabled.
-  assert(launch_at_login_sync_key(subkey, path_a) == 0);
-  assert(launch_at_login_get_key(subkey) == 0);
-
-  assert(launch_at_login_set_key(subkey, path_a, 1) == 1);
-  assert(launch_at_login_get_key(subkey) == 1);
-  wchar_t *raw = launch_at_login_read_key(subkey);
-  assert(raw && !wcscmp(raw, L"\"C:\\Program Files\\Kitebar\\Kitebar.exe\""));
-  free(raw);
-
-  // Sync updates moved executable path while enabled.
-  assert(launch_at_login_sync_key(subkey, path_b) == 1);
-  assert(launch_at_login_get_key(subkey) == 1);
-  raw = launch_at_login_read_key(subkey);
-  assert(raw && !wcscmp(raw, L"\"D:\\Apps\\Kitebar\\Kitebar.exe\""));
-  free(raw);
-
-  // Disable deletes value; disabling again when absent still succeeds.
-  assert(launch_at_login_set_key(subkey, NULL, 0) == 1);
-  assert(launch_at_login_get_key(subkey) == 0);
-  assert(launch_at_login_set_key(subkey, NULL, 0) == 1);
-
+  assert(take_run_value(subkey) == 0); // no key
+  set_run_value(subkey, L"\"C:\\Program Files\\Kitebar\\Kitebar.exe\"");
+  assert(take_run_value(subkey) == 1);
+  assert(!has_value(subkey, L"Kitebar") && has_value(subkey, L"Other"));
+  assert(take_run_value(subkey) == 0); // taken once
+  set_run_value(subkey, L"");
+  assert(take_run_value(subkey) == 0 && !has_value(subkey, L"Kitebar")); // an empty value is dropped, not migrated
   RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
   RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\KitebarTest");
-
-  const char *env_sample = "MBUI_APP_ID=surf.afk.kitebar\r\nMBUI_VERSION=0.1.5\r\nMBUI_BUILD=1005\r\n";
-  Blob *ver = parse_env_value(env_sample, strlen(env_sample), "MBUI_VERSION");
-  assert(kb_size(ver) == 5 && !memcmp(ver->bytes, "0.1.5", 5));
-  kb_free(ver);
-  assert(!parse_env_value(env_sample, strlen(env_sample), "MISSING_KEY"));
-  assert(!parse_env_value("MBUI_VERSION=\n", 14, "MBUI_VERSION"));
-  puts("isolated registry launch-at-login and embedded MBUI_VERSION parsing passed");
+  puts("isolated registry: legacy Kitebar Run value taken once, others kept");
 }
 
 int main(void) {
@@ -602,7 +581,7 @@ int main(void) {
   test_parts();
   test_join();
   test_local_files();
-  test_launch_at_login_and_version();
+  test_legacy_run_entry();
   {
     Blob *ts = kb_format_unix_local(1700000000LL);
     assert(kb_size(ts) >= 29 && memcmp(ts->bytes + 19, " (UTC", 5) == 0);

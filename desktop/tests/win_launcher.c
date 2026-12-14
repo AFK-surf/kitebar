@@ -336,7 +336,7 @@ static int hotkeys_ready(void) {
 static void fresh_preferences(void) {
   PWSTR base = NULL;
   REQUIRE(SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base)));
-  REQUIRE(swprintf(preferences, 32768, L"%ls\\Kitebar\\settings.json", base) > 0);
+  REQUIRE(swprintf(preferences, 32768, L"%ls\\surf.afk.kitebar\\settings.json", base) > 0);
   CoTaskMemFree(base);
   REQUIRE(GetFileAttributesW(preferences) == INVALID_FILE_ATTRIBUTES &&
           (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND));
