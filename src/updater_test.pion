@@ -1,4 +1,5 @@
 import "codec"
+import "signals"
 import "ui"
 import "updater"
 import "view"
@@ -401,4 +402,147 @@ test "signed update rejects an unsigned directory prefix on the outer file" {
     verify_kitebar_feed(prefixed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
     "outer directories cannot change the signed artifact URL",
   )
+}
+
+/// A Kite whose update checks stay out until the test answers them: (the Kite, how many feed fetches it sent).
+fn held_feed_kite(calls : Calls) -> (Kite, signals::Ref[Int]) {
+  let feeds = signals::ref_new(0)
+  let k = Kite::new(fixture_sys(calls, mac=true), fn(c : Cmd) {
+    match c {
+      Cmd::FetchUpdateFeed(_, _) => feeds.v = feeds.v + 1
+      _ => ()
+    }
+  })
+  k.event(Ev::Settings(""))
+  (k, feeds)
+}
+
+fn update_fetch_count(calls : Calls) -> Int {
+  let mut n = 0
+  for entry in calls.log {
+    if entry.starts_with("update_fetch ") {
+      n = n + 1
+    }
+  }
+  n
+}
+
+/// What `test_signed_mac_feed` offers.
+fn test_feed_update() -> VerifiedUpdate {
+  VerifiedUpdate::{
+    version: "0.1.12",
+    build: 1012,
+    file: "Kitebar-0.1.12-1012-arm64-mac.zip",
+    url: "https://github.com/AFK-surf/kitebar/releases/download/v0.1.12/Kitebar-0.1.12-1012-arm64-mac.zip",
+    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    size: 12345678L,
+    notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12",
+  }
+}
+
+test "update check honours automatic download turned off while the check is out" {
+  let calls = Calls::new([])
+  calls.app_version.v = 1000
+  let (k, feeds) = held_feed_kite(calls)
+  debug_assert(k.settings.get().auto_update, "automatic download on by default")
+  k.check_for_updates(manual=false)
+  debug_assert(feeds.v == 1, "background check sent")
+  k.toggle_auto_update()
+  debug_assert(!k.settings.get().auto_update, "automatic download turned off")
+  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  debug_assert(update_fetch_count(calls) == 0, "no download once automatic download is off")
+  debug_assert(!k.update_polling.v, "no polling without a download")
+  debug_assert(k.update.get() == UpdateUiState::Available(test_feed_update()), "the update is only offered")
+}
+
+test "manual check joins a background check that is out" {
+  // Joined check finds an update: one fetch of the feed, one download.
+  let calls = Calls::new([])
+  calls.app_version.v = 1000
+  let (k, feeds) = held_feed_kite(calls)
+  k.check_for_updates(manual=false)
+  debug_assert(k.update.get() == UpdateUiState::Idle, "background check stays silent")
+  k.check_for_updates(manual=true)
+  debug_assert(feeds.v == 1, "manual check joins the one out")
+  debug_assert(k.update.get() == UpdateUiState::Checking, "manual check shows Checking")
+  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  debug_assert(update_fetch_count(calls) == 1, "one download")
+  match k.update.get() {
+    UpdateUiState::Downloading(u, _) => debug_assert(u.build == 1012, "downloading the found update")
+    _ => debug_assert(false, "expected Downloading")
+  }
+
+  // Joined check fails: the user is told, and a later manual check is sent again.
+  let calls2 = Calls::new([])
+  calls2.app_version.v = 1000
+  let (k2, feeds2) = held_feed_kite(calls2)
+  k2.check_for_updates(manual=false)
+  k2.check_for_updates(manual=true)
+  k2.handle_update_feed(false, "timeout", false)
+  match k2.update.get() {
+    UpdateUiState::Failed(_, None) => ()
+    _ => debug_assert(false, "joined failure leaves Checking for Failed")
+  }
+  k2.check_for_updates(manual=true)
+  debug_assert(feeds2.v == 2 && k2.update.get() == UpdateUiState::Checking, "a new manual check is sent")
+
+  // Joined check finds nothing newer: the user is told it is up to date.
+  let calls3 = Calls::new([])
+  calls3.app_version.v = 1012
+  let (k3, feeds3) = held_feed_kite(calls3)
+  k3.check_for_updates(manual=false)
+  k3.check_for_updates(manual=true)
+  debug_assert(feeds3.v == 1, "joined")
+  k3.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  debug_assert(k3.update.get() == UpdateUiState::UpToDate, "joined up-to-date check leaves Checking")
+  k3.check_for_updates(manual=true)
+  debug_assert(feeds3.v == 2, "a new manual check is sent")
+  debug_assert(update_fetch_count(calls3) == 0, "nothing downloaded")
+}
+
+test "a late feed answer never overrides a download, an install or a ready update" {
+  let calls = Calls::new([])
+  calls.app_version.v = 1000
+  let (k, _) = held_feed_kite(calls)
+  let u = test_feed_update()
+  for st in [UpdateUiState::Downloading(u, 30), UpdateUiState::Installing(u)] {
+    k.set_update_state(st)
+    k.handle_update_feed(false, "timeout", true)
+    debug_assert(k.update.get() == st, "late failure keeps the state")
+    k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+    debug_assert(k.update.get() == st, "late update keeps the state")
+    debug_assert(update_fetch_count(calls) == 0, "no second download")
+  }
+  k.set_update_state(UpdateUiState::Ready(u))
+  k.handle_update_feed(false, "timeout", true)
+  debug_assert(k.update.get() == UpdateUiState::Ready(u), "late failure keeps Ready")
+  k.handle_update_feed(true, test_signed_mac_feed, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  debug_assert(k.update.get() == UpdateUiState::Ready(u), "same build keeps Ready")
+  debug_assert(update_fetch_count(calls) == 0, "the ready build is not downloaded again")
+}
+
+test "settings scroll to the asked section while the page is already shown" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=true)
+  k.open_page(Page::Settings)
+  let t = panel_tester(k)
+  t.frame(ms=16.0)
+  let in_view = fn(role : view::Role, label : String) -> Bool {
+    let (_, y, _, h) = t.get(role, label=label).rect
+    y >= 33.0 && y + h <= panel_h - 70.0
+  }
+  debug_assert(in_view(view::Role::Button, "更改打开 Kitebar 的快捷键"), "settings open at the hotkeys")
+  k.open_updates(check=false)
+  t.frame(ms=16.0)
+  debug_assert(in_view(view::Role::Switch, "自动下载更新"), "update switch scrolled into view on the shown page")
+  debug_assert(t.scroll_faults().length() == 0, "no scroll faults after jumping to updates")
+  k.summon(Page::Settings, toggle=false, section="剪贴板历史")
+  t.frame(ms=16.0)
+  debug_assert(in_view(view::Role::Switch, "记录剪贴板历史"), "clipboard section scrolled into view from the foot")
+  k.summon(Page::Settings, toggle=false)
+  t.frame(ms=16.0)
+  debug_assert(in_view(view::Role::Button, "更改打开 Kitebar 的快捷键"), "back at the hotkeys")
+  debug_assert(t.scroll_faults().length() == 0, "no scroll faults after jumping back")
+  t.dispose()
+  w.close()
 }

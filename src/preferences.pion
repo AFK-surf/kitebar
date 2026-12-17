@@ -488,7 +488,9 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
       let history_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
       let links_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
       let update_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let content_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
       ui::scroll_box(main, scroll=scroll, fn(content : view::View) {
+        content_ref.v = Some(content)
         content.padding((22.0, 16.0, 22.0, 16.0)).gap(14.0)
         keys_ref.v = Some(content.box(fn(panel : view::View) { settings_hotkeys(panel, k) }))
         content.box(fn(panel : view::View) { settings_launch_at_login(panel, k) })
@@ -497,32 +499,45 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
         links_ref.v = Some(content.box(fn(panel : view::View) { settings_links(panel, k) }))
         update_ref.v = Some(content.box(fn(panel : view::View) { settings_update(panel, k) }))
       }).fill() |> ignore
-      match (keys_ref.v, history_ref.v, links_ref.v, update_ref.v) {
-        (Some(keys), Some(history), Some(links), Some(upd)) => {
+      match (content_ref.v, keys_ref.v, history_ref.v, links_ref.v, update_ref.v) {
+        (Some(content), Some(keys), Some(history), Some(links), Some(upd)) => {
           settings_jump(nav, keys, active, "快捷键", "key", on_jump=fn() { scroll.put(0.0) })
           settings_jump(nav, history, active, "剪贴板历史", "copy")
           settings_jump(nav, links, active, "快捷链接", "link")
           settings_jump(nav, upd, active, "自动更新", "refresh", on_jump=fn() { scroll.put(scroll.most()) })
-          let section = signals::untracked(fn() { active.get() })
-          if section == "自动更新" || section == "快捷链接" || section == "剪贴板历史" {
+          // The section asked for, each time the page is asked for (shown already or not). The scroll range is known
+          // only after layout: before it, wait for the section's first layout (stopped by the next jump).
+          let stop : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+          main.owns(fn() { stop.v = fn() { } }) |> ignore
+          let jump = fn(section : String) {
+            (stop.v)()
+            stop.v = fn() { }
             let group = match section {
               "快捷链接" => links
               "剪贴板历史" => history
-              _ => upd
+              "自动更新" => upd
+              _ => keys
             }
-            // The scroll range is known only after layout. Stop before moving the content.
-            let stop : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
-            group.owns(fn() { stop.v = fn() { } }) |> ignore
-            stop.v = group.on_layout(fn(_x, y, _w, _h) {
-              (stop.v)()
-              stop.v = fn() { }
-              if section == "自动更新" {
-                scroll.put(scroll.most())
-              } else {
-                scroll.put(y - main.rect().1)
+            let place = fn(y : Double) {
+              match section {
+                "自动更新" => scroll.put(scroll.most())
+                "快捷链接" | "剪贴板历史" => scroll.put(y - content.rect().1)
+                _ => scroll.put(0.0)
               }
-            })
+            }
+            if group.rect().3 > 0.0 {
+              place(group.rect().1)
+            } else if section != "快捷键" {
+              stop.v = group.on_layout(fn(_x, y, _w, _h) {
+                (stop.v)()
+                stop.v = fn() { }
+                place(y)
+              })
+            }
           }
+          main.reacts(fn() { k.settings_jump_seq.get() }, fn(_n : Int) {
+            jump(signals::untracked(fn() { active.get() }))
+          })
         }
         _ => ()
       }
