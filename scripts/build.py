@@ -18,21 +18,21 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
-PIN = "12911f5699625c216a5aa056d3637f5c66624d46"
+PIN = "11149b7065c64066f360364ee2f2738a3647f242"
 # Every Invar package comes from this revision through Pion's git cache (pion.toml, engine/ and shots/).
-INVAR_PIN = "b1ebb839b12353b0a8a1a864ac48569e8397859a"
+INVAR_PIN = "188c8ec0857263c2b054ac436e6c6771a4191b07"
 INVAR_GIT = "https://github.com/AFK-surf/invar.git"
 RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-1"
 # Pion's runtime builder and the helper it runs, from the same revision.
 RUNTIME_SCRIPTS = {
-    "build-runtime.sh": "3d444a77b6c54ca35639020999616daa7d0d249cdea9b9583fc77c90551d03c5",
+    "build-runtime.sh": "27ad136c23b5b40b76385e1f98234a5050c81a0dd2aff125db08e96915f24ba6",
     "macos-version.sh": "011074b3f6f9aee3d4e359db556fe36a4cfb6fed89b777612280def7d72fcbea",
 }
 CCACHE = "ccache-4.14.4-windows-x86_64"
 CCACHE_SHA256 = "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
 ARCHIVES = {
-    "darwin": ("darwin-arm64.tar.gz", "659700bdc098a4bd7b435c2178d070031453a2e52cc5452a81f7b3f5fcb578c2"),
-    "win32": ("windows-x86_64.zip", "be5342c2d5a2075153a102f13080abb9c2f322d705ff9acf254e34ab4e2b70cd"),
+    "darwin": ("darwin-arm64.tar.gz", "9a9d1cdb2b9e5f967a128614464b79fcba0079c14279e366fc29324c079fa1f6"),
+    "win32": ("windows-x86_64.zip", "7b9cefe238752c9e53a746e5c8762c19940f38fad978f74339f726d5b9573a87"),
 }
 WIN_LIBS = ["user32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "uuid.lib",
             "windowscodecs.lib", "shlwapi.lib", "cabinet.lib", "advapi32.lib", "powrprof.lib"]
@@ -136,7 +136,34 @@ def run_pion(pionc, *args, env):
         print(f"Pion {args[0]} took {time.monotonic() - start:.2f}s", flush=True)
 
 
-def mac_runtime(home):
+def mac_runtime(home, env):
+    cache = env.get("PION_CACHE_DIR")
+    target = env["MACOSX_DEPLOYMENT_TARGET"]
+    sdk = subprocess.check_output(["xcrun", "--show-sdk-version"], env=env, text=True).strip() if cache else None
+    names = ("libpionrt.a", "libpionrt_simd.a")
+    lib = Path(cache).resolve() / f"mac-runtime-{PIN}-{target}-{sdk}" if cache else None
+    if lib is None:
+        lib = build_mac_runtime(home, env)
+    elif not all((lib / name).is_file() for name in names):
+        built = build_mac_runtime(home, env)
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=lib.parent) as tmp:
+            stage = Path(tmp) / "lib"
+            stage.mkdir()
+            for name in names:
+                shutil.copyfile(built / name, stage / name)
+            try:
+                stage.rename(lib)
+            except OSError:
+                # A concurrent build can win publication. Ignore incomplete caches.
+                if not all((lib / name).is_file() for name in names):
+                    lib = built
+    else:
+        print("Reusing macOS runtime", lib, flush=True)
+    env.update(PION_RT_LIB=str(lib / names[0]), PION_RT_SIMD_LIB=str(lib / names[1]))
+
+
+def build_mac_runtime(home, env):
     # The shipped archives target macOS 15.8. Use the matching sources and
     # upstream builder in a sibling scratch directory, leaving Pion intact.
     work = home.parent / "mac-runtime"
@@ -149,9 +176,8 @@ def mac_runtime(home):
     (work / "runtime").symlink_to(home / "share/pion/runtime", target_is_directory=True)
     lib = work / "lib"
     # Pion's size gate needs check-example-size.sh from its source tree.
-    run("sh", script, "--out-dir", lib, "--simd", "--no-size-gate")
-    os.environ.update(PION_RT_LIB=str(lib / "libpionrt.a"),
-                      PION_RT_SIMD_LIB=str(lib / "libpionrt_simd.a"))
+    run("sh", script, "--out-dir", lib, "--simd", "--no-size-gate", env=env)
+    return lib
 
 
 def windows_tools():
@@ -296,7 +322,7 @@ def fetch_webview2(git_bash, invar):
         raise SystemExit(f"WebView2 SDK fetch did not produce {loader}")
 
 
-def invar_audit(invar, pionc, env):
+def invar_audit(invar, pionc, env, ci):
     start = time.monotonic()
     print("+", sys.executable, invar / "scripts/invar", "audit", "--json", ".", flush=True)
     result = subprocess.run([sys.executable, invar / "scripts/invar", "audit", "--json", "."],
@@ -310,8 +336,17 @@ def invar_audit(invar, pionc, env):
     for item in report.get("diagnostics", []):
         print(f"invar audit {item.get('severity')} {item.get('code')}: {item.get('file')}:{item.get('line')} "
               f"{item.get('message')}", flush=True)
-    if report.get("ok") is not True or report.get("error_count") != 0:
-        raise SystemExit(f"invar audit failed: ok={report.get('ok')} error_count={report.get('error_count')}")
+    warnings = [d for d in report.get("diagnostics", []) if d.get("severity") == "warning"]
+    # Invar checks for Node even in desktop-only repositories without JavaScript.
+    skip_node = (not ci and not (ROOT / "web").exists() and len(warnings) == 1
+                 and warnings[0].get("code") == "INVAR_E003_JS_SYNTAX"
+                 and warnings[0].get("file") == "web/"
+                 and warnings[0].get("message") == "node not found; skipped JS syntax check")
+    if (result.returncode or report.get("ok") is not True or report.get("error_count") != 0
+            or report.get("warning_count") != len(warnings) or (warnings and not skip_node)):
+        raise SystemExit(f"invar audit failed: ok={report.get('ok')} error_count={report.get('error_count')} "
+                         f"warning_count={report.get('warning_count')}")
+    print(f"Invar audit passed: 0 errors, {len(warnings)} warnings", flush=True)
 
 
 def reset_pion_env():
@@ -342,7 +377,7 @@ def prepare_windows_ci(folder, cache_work):
     os.environ.update(sdk)
     env.update(sdk)
     env.pop("KITEBAR_SHOTS", None)
-    env.pop("MBUI_NO_SINGLE_INSTANCE", None)
+    env.pop("INVAR_NO_SINGLE_INSTANCE", None)
     return home, ccache, env, git_bash
 
 
@@ -411,24 +446,26 @@ def windows_tests(pionc, env):
         shots.mkdir()
         run_pion(pionc, "test", "--package", "engine", "--package", "desktop",
                  "--package", "kitebar", "--package", "kitebar_shots", "shots",
-                 env=dict(env, MBUI_NO_SINGLE_INSTANCE="1", KITEBAR_SHOTS=str(shots), PION_JOBS="2"))
+                 env=dict(env, INVAR_NO_SINGLE_INSTANCE="1", KITEBAR_SHOTS=str(shots), PION_JOBS="2"))
         verify_windows_shots(shots)
         shots.rename(OUT / "windows-shots")
 
 
-def windows_ci(pionc, env, release, updater_cmd):
-    # Start everything at once. Release mode strips debug_assert, so the tests
-    # keep their own development build. The two Pion commands share the cache
-    # and split the runner's cores. No compiler output is read for scheduling.
-    start = time.monotonic()
-    def build_both():
-        run_pion(*release, env=dict(env, PION_JOBS="2"))
-        run_pion(*updater_cmd, env=dict(env, PION_JOBS="2"))
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        collect_tools({"Native tests": pool.submit(native_tests, True),
-                       "Pion test": pool.submit(windows_tests, pionc, env),
-                       "Pion build": pool.submit(build_both)})
-    print(f"Windows tests and release took {time.monotonic() - start:.2f}s", flush=True)
+def desktop_ci(pool, native, invar, pionc, env, release, updater_cmd, windows):
+    # Tests need assertions, which release mode strips. Split the cores between
+    # independent test and release builds, favoring the longer test on odd cores.
+    cores = os.cpu_count() or 2
+    jobs = 2 if windows else max(1, cores // 2)
+    build_env = dict(env, PION_JOBS=str(jobs))
+    audit = pool.submit(invar_audit, invar, pionc, env, True)
+    if windows:
+        tests = pool.submit(windows_tests, pionc, env)
+    else:
+        tests = pool.submit(run_pion, pionc, "test", ".",
+                            env=dict(env, INVAR_NO_SINGLE_INSTANCE="1", PION_JOBS=str(cores - jobs or 1)))
+    run_pion(*release, env=build_env)
+    run_pion(*updater_cmd, env=build_env)
+    collect_tools({"Native tests": native, "Invar audit": audit, "Pion test": tests})
 
 
 def verify_updater_helper(helper):
@@ -462,9 +499,9 @@ def temporary_windows_build_env(stack, build, version):
         os.utime(rc_file, (rc_stat.st_atime, rc_stat.st_mtime))
     stack.callback(restore)
     lines = [line for line in original.decode("utf-8").splitlines()
-             if not line.startswith("MBUI_BUILD=") and not line.startswith("MBUI_APP_VERSION=")]
-    lines.append(f"MBUI_APP_VERSION={version}")
-    lines.append(f"MBUI_BUILD={build}")
+             if not line.startswith("INVAR_BUILD=") and not line.startswith("INVAR_APP_VERSION=")]
+    lines.append(f"INVAR_APP_VERSION={version}")
+    lines.append(f"INVAR_BUILD={build}")
     env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # Touch Kitebar.rc so resource compilation never reuses a stale .res cached for build=1.
     os.utime(rc_file, None)
@@ -530,12 +567,12 @@ def verify_windows(exe, expected_build, expected_version):
     pe = struct.unpack_from("<I", data, 60)[0]
     if data[pe:pe + 6] != b"PE\0\0\x64\x86" or struct.unpack_from("<H", data, pe + 24 + 68)[0] != 2:
         raise SystemExit("Expected an x64 GUI executable")
-    if b"MBUI_APP_ID=surf.afk.kitebar" not in data or "MBUI_ENV".encode("utf-16le") not in data:
+    if b"INVAR_APP_ID=surf.afk.kitebar" not in data or "INVAR_ENV".encode("utf-16le") not in data:
         raise SystemExit("Missing application identity resource")
-    expected_marker = f"MBUI_BUILD={expected_build}".encode("utf-8")
+    expected_marker = f"INVAR_BUILD={expected_build}".encode("utf-8")
     if expected_marker not in data:
         raise SystemExit(f"Missing embedded {expected_marker.decode('utf-8')} in {exe}")
-    expected_ver_marker = f"MBUI_APP_VERSION={expected_version}".encode("utf-8")
+    expected_ver_marker = f"INVAR_APP_VERSION={expected_version}".encode("utf-8")
     if expected_ver_marker not in data:
         raise SystemExit(f"Missing embedded {expected_ver_marker.decode('utf-8')} in {exe}")
     imports = subprocess.check_output(["dumpbin", "/nologo", "/dependents", exe], text=True, errors="replace")
@@ -594,9 +631,9 @@ def main():
         raise SystemExit("Supported build hosts: macOS Apple Silicon and Windows x64")
     if ci and os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("--ci is for GitHub Actions only")
-    if ci and os.environ.get("PION_REV") != PIN:
+    if (ci or os.getenv("PION_REV")) and os.environ.get("PION_REV") != PIN:
         raise SystemExit("The CI cache revision must match the pinned Pion compiler")
-    if ci and os.environ.get("INVAR_REV") != INVAR_PIN:
+    if (ci or os.getenv("INVAR_REV")) and os.environ.get("INVAR_REV") != INVAR_PIN:
         raise SystemExit("The CI cache revision must match the pinned Invar revision")
     os.chdir(ROOT)
     check_invar_pins()
@@ -618,14 +655,24 @@ def main():
                 os.environ["CPATH"] = str(home / "share/pion/runtime")
             else:
                 os.environ["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
-                mac_runtime(home)
-            ccache, env = None, os.environ
+            ccache, env = None, dict(os.environ)
         pionc = home / ("bin/pionc.exe" if windows else "bin/pionc")
-        invar = fetch_invar(pionc, env, ".", *(["shots"] if ci and windows else []))
+        if ci:
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
+            native = pool.submit(native_tests, windows)
+            # Fetch needs only the compiler. Pass a snapshot before setting runtime paths.
+            deps = pool.submit(fetch_invar, pionc, dict(env), ".", *(["shots"] if windows else []))
+            if not windows:
+                mac_runtime(home, env)
+            invar = deps.result()
+        else:
+            if not windows:
+                mac_runtime(home, env)
+            invar = fetch_invar(pionc, env, ".")
         if windows:
             fetch_webview2(git_bash, invar)
-        if ci or run_tests:
-            invar_audit(invar, pionc, env)
+        if run_tests and not ci:
+            invar_audit(invar, pionc, env, False)
         bundle = OUT / ("windows" if windows else "Kitebar.app")
         if bundle.exists():
             shutil.rmtree(bundle)
@@ -637,18 +684,11 @@ def main():
             temporary_windows_build_env(stack, build, version)
         release = (pionc, "build", "--release", ".", "-o", exe)
         updater_cmd = (pionc, "build", "--release", str(invar / "packages/updater_cli"), "-o", helper)
-        if ci and windows:
-            windows_ci(pionc, env, release, updater_cmd)
+        if ci:
+            desktop_ci(pool, native, invar, pionc, env, release, updater_cmd, windows)
         else:
-            if ci:
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    native = pool.submit(native_tests, windows)
-                    run_pion(pionc, "test", ".",
-                             env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
-                    native.result()
-            elif run_tests:
-                run_pion(pionc, "test", ".",
-                         env=dict(env, MBUI_NO_SINGLE_INSTANCE="1"))
+            if run_tests:
+                run_pion(pionc, "test", ".", env=dict(env, INVAR_NO_SINGLE_INSTANCE="1"))
             run_pion(*release, env=env)
             run_pion(*updater_cmd, env=env)
         verify_launcher(exe)

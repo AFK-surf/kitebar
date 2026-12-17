@@ -211,7 +211,6 @@ test "updater state machine handles download polling, apply failure recovery, an
   let (k_adhoc, w_adhoc) = demo_kite(dev_calls, mac=true)
   k_adhoc.start_update_schedule()
   debug_assert(!k_adhoc.update_scheduled.v, "build=1 dev/ad-hoc never auto-schedules background checks")
-  dev_calls.app_version.v = 0
   let cand = VerifiedUpdate::{
     version: "0.1.12",
     build: 1012,
@@ -221,10 +220,21 @@ test "updater state machine handles download polling, apply failure recovery, an
     size: 12345678L,
     notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12",
   }
+  dev_calls.app_version.v = 1
+  k_adhoc.download_update(cand, now=true)
+  debug_assert(!k_adhoc.update_polling.v, "ad-hoc build cannot start downloads")
+  dev_calls.app_version.v = 0
   k_adhoc.download_update(cand, now=true)
   match k_adhoc.update.get() {
     UpdateUiState::Failed(msg, Some(_)) => debug_assert(msg.contains("开发构建"), "dev build refused with message")
     _ => debug_assert(false, "expected Failed on dev build download")
+  }
+  for ok in [false, true] {
+    k_adhoc.handle_update_feed(ok, "invalid", true)
+    match k_adhoc.update.get() {
+      UpdateUiState::Failed(_, None) => ()
+      _ => debug_assert(false, "a failed feed check must retry the check, never a stale download")
+    }
   }
   w_adhoc.close()
 }
@@ -234,6 +244,9 @@ test "updater UI shows idle unchecked label, ready update card, and resets setti
   let (k0, w0) = demo_kite(calls, mac=true)
   k0.open_updates(check=false)
   debug_assert(k0.settings_section.get() == "自动更新", "open_updates targets update section")
+  k0.open_page(Page::Settings)
+  debug_assert(k0.settings_section.get() == "快捷键", "opening settings resets the section")
+  k0.open_updates(check=false)
   k0.summon(Page::Settings, toggle=false)
   debug_assert(k0.settings_section.get() == "快捷键", "normal summon(Settings) resets section to hotkeys")
   let t0 = panel_tester(k0)
@@ -245,7 +258,9 @@ test "updater UI shows idle unchecked label, ready update card, and resets setti
   let k = demo_state("settings-update")
   let t = panel_tester(k)
   t.frame(ms=16.0)
-  debug_assert(t.find("自动更新").is_some(), "update nav and heading visible")
+  debug_assert(t.query(view::Role::Button, label="自动更新", selected=true).is_some(), "update section selected")
+  let (_, y, _, h) = t.get(view::Role::Switch, label="自动下载更新").rect
+  debug_assert(y >= 33.0 && y + h <= panel_h - 70.0, "update switch scrolled into view at \{y}")
   debug_assert(t.find("v0.1.2 已下载就绪，重启后生效").is_some(), "ready status text visible")
   debug_assert(t.query(view::Role::Button, label="重启并更新").is_some(), "restart button visible")
   debug_assert(t.query(view::Role::Button, label="更新日志").is_some(), "release notes button visible")
@@ -255,11 +270,19 @@ test "updater UI shows idle unchecked label, ready update card, and resets setti
   t.dispose()
 }
 
-test "updater fetch_feed_text rejects empty or malformed URL immediately without leaving temp files" {
-  match fetch_feed_text("") {
-    Ok(_) => debug_assert(false, "expected empty URL to fail")
-    Err(e) => debug_assert(e.length() > 0, "returns descriptive error")
+test "updater rejects invalid feed URLs before connecting" (world : World) {
+  for url in ["", "http://example.com", "https://", "https://user@example.com"] {
+    debug_assert(fetch_feed_text(world, url) == Err("invalid HTTPS feed URL"), "feed URL refused")
   }
+}
+
+test "invalid notes fall back to the release tag" {
+  for url in ["https://", "https://example.com:bad", "https://example.com/\t", "https://example.com/\\", "https://user@example.com", "https://example.com/{query}"] {
+    debug_assert(release_notes_url(url, "1") == "https://github.com/AFK-surf/kitebar/releases/tag/v1", "unsafe notes")
+  }
+  debug_assert(release_notes_url("https://example.com/notes", "1") == "https://example.com/notes", "valid notes")
+  let bad = test_signed_mac_feed.replace("IK1lHfy2", "JK1lHfy2")
+  debug_assert(verify_kitebar_feed(bad, 1012, true, pubkeys=[test_pubkey_b64], now_unix=2000000001L).is_err(), "expired signature tamper")
 }
 
 test "updater dual-pubkey keyring parses both pinned keys and verifies primary/backup independently" {
@@ -369,4 +392,13 @@ test "dynamic app version, cmd:check-update, tray menu sync, footer ready button
   debug_assert(!k2.maybe_refresh_apps(t0 + apps_refresh_interval_ms + 60000.0), "suppressed while already loading")
   k2.event(Ev::Apps(apps_text(demo_apps(mac=true))))
   debug_assert(!k2.apps_loading.v, "loading cleared after Ev::Apps")
+}
+
+test "signed update rejects an unsigned directory prefix on the outer file" {
+  let file = "Kitebar-0.1.12-1012-arm64-mac.zip"
+  let prefixed = test_signed_mac_feed.replace(file, "x/y/" + file)
+  debug_assert(
+    verify_kitebar_feed(prefixed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
+    "outer directories cannot change the signed artifact URL",
+  )
 }

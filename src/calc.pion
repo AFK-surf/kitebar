@@ -252,7 +252,7 @@ fn eval_radix(t : String) -> Option[CalcResult] {
           display: dec,
           copy_value: dec,
           equation: "\{t} = \{dec}",
-          subtitle: "十六进制 → 十进制 · 二进制 \{bin}",
+          subtitle: "十六进制 → 十进制（二进制 \{bin}）",
           tag: "换算",
           icon: "hash",
         })
@@ -270,7 +270,7 @@ fn eval_radix(t : String) -> Option[CalcResult] {
           display: dec,
           copy_value: dec,
           equation: "\{t} = \{dec}",
-          subtitle: "二进制 → 十进制 · 十六进制 \{hex}",
+          subtitle: "二进制 → 十进制（十六进制 \{hex}）",
           tag: "换算",
           icon: "hash",
         })

@@ -155,16 +155,26 @@ static void test_labels(void) {
   assert(!strcmp(c->source, "Fixture"));
   drop(c);
   Rows *r = new_rows();
-  add_app(r, L"Kitebar", L"own.lnk");
-  add_app(r, L"Uninstall Fixture", L"remove.lnk");
-  add_app(r, L"Fixture Uninstall", L"remove2.lnk");
-  add_app(r, L"\x5378\x8f7d Fixture", L"remove3.lnk");
+  AppScan scan = {0};
+  scan.rows = r;
+  add_app(&scan, L"Kitebar", L"own.lnk");
+  add_app(&scan, L"Uninstall Fixture", L"remove.lnk");
+  add_app(&scan, L"Fixture Uninstall", L"remove2.lnk");
+  add_app(&scan, L"\x5378\x8f7d Fixture", L"remove3.lnk");
   assert(!kb_count(r));
-  add_app(r, L"Editor", L"a.lnk");
-  add_app(r, L"Editor", L"b.lnk");
-  add_app(r, L"Editor", L"a.lnk");
-  add_app(r, L"Uninstaller Pro", L"c.lnk");
+  add_app(&scan, L"Editor", L"a.lnk");
+  add_app(&scan, L"Editor", L"b.lnk");
+  add_app(&scan, L"Editor", L"a.lnk");
+  add_app(&scan, L"Uninstaller Pro", L"c.lnk");
   assert(kb_count(r) == 3);
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int i = 0; i < 4096; ++i) {
+      wchar_t path[32];
+      swprintf(path, 32, L"fixture-%d.lnk", i);
+      add_app(&scan, pass ? L"Alias" : L"First", path);
+    }
+    assert(kb_count(r) == 4099 && !strcmp(kb_first(r, 4098), "First"));
+  }
   kb_release(r);
 }
 
@@ -519,7 +529,9 @@ static void test_local_files(void) {
   HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
   assert(f != INVALID_HANDLE_VALUE && CloseHandle(f));
   Rows *r = new_rows();
-  shortcuts(r, dir, 0);
+  AppScan scan = {0};
+  scan.rows = r;
+  shortcuts(&scan, dir, 0);
   assert(kb_count(r) == 1 && !strcmp(kb_first(r, 0), "Test & Mock"));
   kb_release(r);
   char *unlisted = utf8(path);

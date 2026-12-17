@@ -43,14 +43,14 @@ test "calc converts hex and binary literals and explicit radix queries" {
   match eval_query("0xff") {
     Some(r) => {
       debug_assert(r.display == "255" && r.copy_value == "255" && r.tag == "换算", "hex literal")
-      debug_assert(r.subtitle.contains("0b11111111"), "hex subtitle includes binary")
+      debug_assert(r.subtitle == "十六进制 → 十进制（二进制 0b11111111）", "hex subtitle includes binary")
     }
     None => debug_assert(false, "0xff")
   }
   match eval_query("0b101010") {
     Some(r) => {
       debug_assert(r.display == "42" && r.copy_value == "42" && r.tag == "换算", "bin literal")
-      debug_assert(r.subtitle.contains("0x2A"), "bin subtitle includes hex")
+      debug_assert(r.subtitle == "二进制 → 十进制（十六进制 0x2A）", "bin subtitle includes hex")
     }
     None => debug_assert(false, "0b101010")
   }

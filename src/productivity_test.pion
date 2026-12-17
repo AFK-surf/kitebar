@@ -1,4 +1,5 @@
 import "desktop"
+import "signals"
 import "ui"
 import "utf16"
 import "view"
@@ -128,7 +129,7 @@ test "typed_url opens explicit URLs and allowed bare domains without hijacking n
   w.close()
 }
 
-test "system commands stay out of empty suggestions unless favorited and execute via Sys" {
+test "system commands stay out of empty suggestions unless favorited and execute via the worker" {
   let calls = Calls::new([])
   let (k, w) = demo_kite(calls, mac=false)
   k.shown.set(true)
@@ -149,6 +150,10 @@ test "system commands stay out of empty suggestions unless favorited and execute
   debug_assert(cur(k) == "cmd:open-downloads", "open downloads found")
   k.choose("default")
   debug_assert(calls.log.contains("sys open-downloads"), "open-downloads dispatched")
+  k.run_system_action("unknown", "failed action")
+  debug_assert(!calls.log.contains("notify failed action"), "notification waits for event delivery")
+  w.drain(fn(ev : Ev) { k.event(ev) }) |> ignore
+  debug_assert(calls.log.contains("notify failed action"), "worker error delivered to the panel")
   w.close()
 }
 
@@ -401,4 +406,51 @@ test "Ctrl+Shift+P / Shift+Cmd+P pins and unpins and leaves Ctrl+P / Cmd+P to th
     w.close()
     t.dispose()
   }
+}
+
+test "link form exits restore their source page" {
+  for source in [Page::Search, Page::Links, Page::Settings] {
+    let (k, w) = demo_kite(Calls::new([]))
+    k.open_page(source, section="快捷链接")
+    let link = k.settings.get().links[0]
+    k.edit_link(link)
+    debug_assert(k.key(ui::key_escape, 0) && k.page.get() == source, "escape restores source")
+    k.edit_link(link)
+    k.save_link()
+    debug_assert(k.page.get() == source, "save restores source")
+    k.edit_link(link)
+    k.delete_editing()
+    debug_assert(k.page.get() == source, "delete restores source")
+    if source == Page::Settings {
+      debug_assert(k.settings_section.get() == "快捷链接", "settings section preserved")
+    }
+    w.close()
+  }
+}
+
+test "secondary catalogs only publish when their own inputs change" {
+  let settings = signals::signal_by(default_settings(), same=fn(a, b) { a == b })
+  let clips : signals::Signal[Array[desktop::Clip]] = signals::signal_by([], same=fn(_a, _b) { false })
+  let (links, index) = secondary_catalogs(settings, clips, signals::signal("all"))
+  // Both catalogs publish every evaluation, so count downstream evaluations.
+  let link_runs = signals::ref_new(0)
+  let clip_runs = signals::ref_new(0)
+  let l = signals::computed(fn(_old) {
+    links.get() |> ignore
+    link_runs.v = link_runs.v + 1
+    link_runs.v
+  })
+  let c = signals::computed(fn(_old) {
+    index.get() |> ignore
+    clip_runs.v = clip_runs.v + 1
+    clip_runs.v
+  })
+  debug_assert(l.get() == 1 && c.get() == 1, "initial catalogs")
+  settings.set(settings_used(settings.get(), "app:/Fixture"))
+  settings.set(Settings::{ ..settings.get(), theme: "dark", launcher_key: "Ctrl+Space" })
+  debug_assert(l.get() == 1 && c.get() == 1, "unrelated settings skip catalogs")
+  settings.set(settings_pin_clip(settings.get(), "text", "source"))
+  debug_assert(l.get() == 1 && c.get() == 2, "pin rebuilds only clips")
+  settings.set(Settings::{ ..settings.get(), links: [] })
+  debug_assert(l.get() == 2 && c.get() == 2, "link edit rebuilds only links")
 }

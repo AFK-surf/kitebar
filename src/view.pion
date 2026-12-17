@@ -296,9 +296,9 @@ fn top_bar(root : view::View, k : Kite) -> Unit {
         } else {
           v.box(fn(back : view::View) {
             back.width(22.0).height(22.0).align_items(view::Along::Middle).lies_along(view::Lies::Middle)
-              .radius(5.0).ground(fn() { if back.pointed() { pal().bar } else { pal().tile } })
-              .says(Some(view::said(view::Role::Button, label="返回")))
-              .on_press(fn() { k.open_page(Page::Search) })
+            .radius(5.0).ground(fn() { if back.pointed() { pal().bar } else { pal().tile } })
+            .says(Some(view::said(view::Role::Button, label="返回")))
+            .on_press(fn() { if k.page.get() == Page::LinkForm { k.leave_link_form() } else { k.open_page(Page::Search) } })
             glyph_node(back, "arrow-left", size=16.0, ink=fn() { pal().muted }) |> ignore
           })
         }
@@ -697,7 +697,7 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
       actions.show(fn() { k.editing.get() != "" }, fn(d : view::View) {
         button(d, "删除", fn() { k.delete_editing() }, danger=true)
       }, at_once=true)
-      button(actions, "取消", fn() { k.open_page(Page::Search) })
+      button(actions, "取消", fn() { k.leave_link_form() })
       actions.box(fn(save : view::View) {
         save.height(30.0).padding((8.0, 0.0, 8.0, 0.0)).radius(6.0).lies_along(view::Lies::Middle)
           .ground(fn() { if save.pointed() { pal().bar } else { 0L } })

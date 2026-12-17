@@ -180,3 +180,32 @@ test "preferences launch at login switch toggles system state and passes ui craf
   w.close()
   t.dispose()
 }
+
+test "settings restore the requested section in the viewport after editing a link" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let t = panel_tester(k)
+  k.open_page(Page::Settings, section="快捷链接")
+  for pass in 0..<2 {
+    t.frame(ms=16.0)
+    let (_, y, _, h) = t.get(view::Role::Button, label="编辑 Google 搜索").rect
+    debug_assert(y >= 33.0 && y + h <= panel_h - 70.0, "link visible at \{y} on pass \{pass}")
+    if pass == 0 {
+      k.edit_link(k.settings.get().links[0])
+      t.frame(ms=16.0)
+      t.key(ui::key_escape)
+    }
+  }
+  w.close()
+  t.dispose()
+}
+
+test "opening clipboard settings scrolls to the switch without activating it" {
+  let (k, w) = demo_kite(Calls::new([]))
+  let t = panel_tester(k)
+  k.open_page(Page::Settings, section="剪贴板历史")
+  t.frame(ms=16.0)
+  let (_, y, _, h) = t.get(view::Role::Switch, label="记录剪贴板历史").rect
+  debug_assert(y >= 33.0 && y + h <= panel_h - 70.0 && !k.watching.get(), "history visible without activation")
+  w.close()
+  t.dispose()
+}

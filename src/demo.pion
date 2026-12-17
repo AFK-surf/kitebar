@@ -82,10 +82,6 @@ pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
       if paste { 2 } else { 1 }
     },
     format_unix: fn(secs) { format_unix_utc(secs) },
-    system_action: fn(action) {
-      calls.log.push("sys " + action)
-      ["lock", "sleep", "empty-trash", "open-downloads", "open-desktop"].contains(action)
-    },
     retry_paste: fn() {
       calls.log.push("retry")
       2
@@ -167,6 +163,10 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
         if png.length() > 0 {
           emit(Ev::Icon(path, codec::base64(png)))
         }
+      }
+      Cmd::SystemAction(action, message) => {
+        calls.log.push("sys " + action)
+        emit(Ev::SystemAction(message, ["lock", "sleep", "empty-trash", "open-downloads", "open-desktop"].contains(action)))
       }
       Cmd::Launch(path) => emit(Ev::Launched(path, true))
       Cmd::Wait(_, tag) => emit(Ev::Waited(tag))
@@ -346,8 +346,7 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
       }
       k.update_candidate.v = Some(ready)
       k.update.set(UpdateUiState::Ready(ready))
-      k.settings_section.set("自动更新")
-      k.open_page(Page::Settings)
+      k.open_page(Page::Settings, section="自动更新")
     }
     _ => ()
   }
