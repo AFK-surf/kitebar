@@ -55,12 +55,12 @@ fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
         row.icon
       }
     }, fn(tile : view::View, kind : String) {
-      tile.fixed(22.0, 22.0).radius(4.0).clips(true)
+      tile.fixed(22.0, 22.0).radius(r_badge).clips(true)
         .align_items(view::Along::Middle).lies_along(view::Lies::Middle)
       match kind {
         "color" => {
           tile.ground(fn() { clip_color(r().title).unwrap_or(0L) })
-            .edge(fn() { (1.0, if ui::tree_theme().dark { 0xFFFFFFAAL } else { 0x00000033L }) })
+            .edge(fn() { (1.0, pal().swatch_edge) })
         }
         "image" => clip_picture(tile, k, fn() { r().image }, small=true)
         "pin" => {
@@ -104,10 +104,18 @@ fn clip_filter_bar(parent : view::View, k : Kite) -> Unit {
       let label = clip_filter_pill_label(kind)
       bar.box(fn(pill : view::View) {
         let active = fn() { k.clip_type.get() == kind }
-        pill.fill().min_width(0.0).height(24.0).radius(6.0)
+        pill.fill().min_width(0.0).height(24.0).radius(r_control)
           .lies_along(view::Lies::Middle).align_items(view::Along::Middle)
           .ground(fn() {
-            if active() { pal().bar } else if pill.pointed() { pal().tile } else { 0L }
+            if pill.pressed() {
+              pal().pressed
+            } else if active() {
+              pal().bar
+            } else if pill.pointed() {
+              pal().tile
+            } else {
+              0L
+            }
           })
           .edge(fn() {
             (1.0, if active() { pal().cap_edge } else { 0L })
@@ -115,7 +123,7 @@ fn clip_filter_bar(parent : view::View, k : Kite) -> Unit {
           .says(fn() { Some(view::said(view::Role::Button, label="筛选：" + label, selected=active())) })
           .on_press(fn() { k.set_clip_type(kind) })
         pill.box(fn(w : view::View) {
-          w.words(label, look=look(11.0, weight=500))
+          w.words(label, look=look(12.0, weight=500))
             .ink(fn() { if active() { pal().ink } else { pal().muted } })
         })
       })
@@ -178,16 +186,16 @@ fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pi
       let color = clip_color(literal).unwrap_or(0L)
       preview.padding((0.0, 32.0, 0.0, 0.0)).align_items(view::Along::Middle)
       preview.box(fn(card : view::View) {
-        card.fixed(188.0, 168.0).radius(8.0).ground(0xFFFFFFFFL)
-          .edge(fn() { (1.0, if ui::tree_theme().dark { 0L } else { 0x00000033L }) })
+        card.fixed(188.0, 168.0).radius(r_card).ground(fn() { pal().chip })
+          .edge(fn() { (1.0, pal().chip_edge) })
         card.box(fn(swatch : view::View) {
           swatch.fixed(180.0, 120.0).margin((4.0, 4.0, 4.0, 0.0))
-            .radius(4.0).ground(color)
+            .radius(r_badge).ground(color)
         })
         card.box(fn(label : view::View) {
           label.fill().padding((8.0, 0.0, 8.0, 0.0)).lies_along(view::Lies::Middle)
           label.box(fn(w : view::View) {
-            w.words(literal, look=look(12.0)).ink(0x000000FFL)
+            w.words(literal, look=look(12.0, tabular=true)).ink(fn() { pal().chip_ink })
           })
         })
       })
@@ -226,9 +234,11 @@ fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pi
 /// Pins the clip shown, or unpins it: the key is the one previewed, never the row behind a hover.
 fn pin_button(slot : view::View, k : Kite, key : String, pinned : Bool) -> Unit {
   slot.box(fn(b : view::View) {
-    b.rigid().height(24.0).row(true).padding((8.0, 0.0, 8.0, 0.0)).gap(4.0).radius(6.0)
+    b.rigid().height(24.0).row(true).padding((8.0, 0.0, 8.0, 0.0)).gap(4.0).radius(r_control)
       .align_items(view::Along::Middle)
-      .ground(fn() { if b.pointed() { pal().tile } else if pinned { pal().bar } else { 0L } })
+      .ground(fn() {
+        if b.pressed() { pal().pressed } else if b.pointed() { pal().tile } else if pinned { pal().bar } else { 0L }
+      })
       .edge(fn() { (1.0, pal().cap_edge) })
       .says(Some(view::said(view::Role::Button, label=if pinned { "取消置顶" } else { "置顶条目" }, selected=pinned)))
       .on_press(fn() { k.toggle_pin_key(key) })
@@ -269,7 +279,7 @@ fn detail_info(right : view::View, info : Array[(String, String)], header_extra~
         })
         row.box(fn(space : view::View) { space.fill() })
         row.box(fn(value : view::View) {
-          value.shrink(1.0).min_width(0.0).words(pair.1, look=look(12.0, weight=500))
+          value.shrink(1.0).min_width(0.0).words(pair.1, look=look(12.0, weight=500, tabular=true))
             .ellipsis_past(true).ink(fn() { pal().ink })
         })
       })
@@ -284,9 +294,9 @@ fn clip_type_button(v : view::View, k : Kite) -> Unit {
     if links() { link_type_label(k.link_type.get()) } else { clip_type_label(k.clip_type.get()) }
   }
   v.fixed(196.0, 32.0).row(true).padding((12.0, 0.0, 10.0, 0.0)).gap(6.0)
-    .align_items(view::Along::Middle).radius(7.0)
+    .align_items(view::Along::Middle).radius(r_control)
     .edge(fn() { (1.0, if k.types_open.get() || v.pointed() { pal().faint } else { pal().cap_edge }) })
-    .ground(fn() { if v.pointed() { pal().tile } else { 0L } })
+    .ground(fn() { if v.pressed() { pal().pressed } else if v.pointed() { pal().tile } else { 0L } })
     .says(fn() { Some(view::said(view::Role::Button, label=label(), expanded=k.types_open.get(), haspopup=view::SaidPopup::Menu)) })
     .on_press(fn() { k.toggle_types() })
   v.show(links, fn(icon : view::View) {
@@ -307,8 +317,9 @@ fn clip_type_overlay(layer : view::View, k : Kite) -> Unit {
   })
   layer.box(fn(menu : view::View) {
     menu.over(true, edges=(None, Some(56.0), Some(16.0), None)).width(196.0)
-      .radius(8.0).ground(fn() { pal().menu }).edge(fn() { (1.0, pal().menu_edge) })
-      .shadow((24.0, 8.0, 0x00000038L))
+      .radius(r_card).ground(fn() { pal().menu }).inset_shadows(fn() { top_light() })
+      .edge(fn() { (1.0, pal().menu_edge) })
+      .shadow(fn() { (24.0, 8.0, pal().shadow) })
       .says(Some(view::said(view::Role::Menu, label="筛选类型")))
       // As in Invar's popover, keep presses on the card's padding off the backdrop.
       .on_drag(fn(_) { })

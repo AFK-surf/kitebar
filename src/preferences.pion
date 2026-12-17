@@ -14,7 +14,7 @@ fn form_field(parent : view::View, label : String, f : ui::Field, placeholder : 
       col.box(fn(box : view::View) {
         box
         .padding((10.0, 7.0, 10.0, 7.0))
-        .radius(7.0)
+        .radius(r_control)
         .ground(fn() { pal().field })
         .edge(fn() { (1.0, if f.focused() { pal().accent } else { pal().field_edge }) })
         ui::field(
@@ -76,10 +76,10 @@ fn hotkey_button(parent : view::View, k : Kite, which : String) -> Unit {
       .min_width(128.0).max_width(300.0)
       .height(28.0)
       .padding((10.0, 0.0, 10.0, 0.0))
-      .radius(6.0)
+      .radius(r_control)
       .lies_along(view::Lies::Middle)
       .align_items(view::Along::Middle)
-      .ground(fn() { if b.pointed() { pal().bar } else { pal().field } })
+      .ground(fn() { if b.pressed() { pal().pressed } else if b.pointed() { pal().hover } else { pal().field } })
       .edge(fn() { (1.0, if rec() { pal().accent } else { pal().field_edge }) })
       .says(Some(view::said(view::Role::Button, label=if which == "launcher" { "更改打开 Kitebar 的快捷键" } else { "更改剪贴板历史的快捷键" })))
       .focusable(true).focus_ring_theme()
@@ -143,27 +143,41 @@ fn switch(parent : view::View, label : String, on : () -> Bool, flip : () -> Uni
       .focusable(true).focus_ring_theme()
       .on_press(flip)
     s.box(fn(knob : view::View) {
-      knob.width(18.0).height(18.0).radius(9.0).ground(0xFFFFFFFFL).shadow((2.0, 1.0, 0x00000033L))
+      knob.width(18.0).height(18.0).radius(9.0)
+        .ground(fn() { pal().knob }).shadow(fn() { (2.0, 1.0, pal().knob_shadow) })
     })
   })
 }
 
+// Each platform's own close: on the Mac an inset rounded button whose centre mirrors the mark's on the left; on
+// Windows the caption button flush with the corner, red under the pointer.
 fn settings_title(v : view::View, k : Kite) -> Unit {
+  let mac = k.sys.mac
   v.box(fn(header : view::View) {
-    header.row(true).height(32.0).rigid().padding((14.0, 0.0, 0.0, 0.0))
+    header.row(true).height(32.0).rigid().padding((14.0, 0.0, if mac { 10.0 } else { 0.0 }, 0.0))
       .align_items(view::Along::Middle).gap(14.0)
     brand_mark(header, 15.0)
     header.box(fn(w : view::View) {
       w.fill().words("Kitebar 设置", look=look(12.0)).ink(fn() { pal().ink })
     })
     header.box(fn(close : view::View) {
-      close.fixed(44.0, 32.0).center()
-        .ground(fn() { if close.pointed() { light_pal.danger } else { 0L } })
-        .says(Some(view::said(view::Role::Button, label="关闭设置")))
+      close.says(Some(view::said(view::Role::Button, label="关闭设置")))
         .on_press(fn() { k.open_page(Page::Search) })
-      glyph_node(close, "close", size=15.0, ink=fn() {
-        if close.pointed() { 0xFFFFFFFFL } else { pal().ink }
-      }) |> ignore
+      if mac {
+        close.fixed(24.0, 24.0).center().radius(r_control)
+          .ground(fn() { if close.pressed() { pal().pressed } else if close.pointed() { pal().hover } else { 0L } })
+        glyph_node(close, "close", size=14.0, ink=fn() {
+          if close.pointed() { pal().ink } else { pal().muted }
+        }) |> ignore
+      } else {
+        close.fixed(44.0, 32.0).center()
+          .ground(fn() {
+            if close.pressed() { pal().close_pressed } else if close.pointed() { pal().close_hover } else { 0L }
+          })
+        glyph_node(close, "close", size=15.0, ink=fn() {
+          if close.pressed() || close.pointed() { pal().on_close } else { pal().ink }
+        }) |> ignore
+      }
     })
   })
   v.box(fn(line : view::View) { line.height(1.0).rigid().ground(fn() { pal().line }) })
@@ -184,8 +198,18 @@ fn settings_jump(
   })
   nav.box(fn(row : view::View) {
     row.row(true).height(28.0).align_items(view::Along::Middle).gap(8.0)
-      .padding((4.0, 0.0, 4.0, 0.0)).radius(5.0)
-      .ground(fn() { if active.get() == title { pal().bar } else if row.pointed() { pal().tile } else { 0L } })
+      .padding((4.0, 0.0, 4.0, 0.0)).radius(r_control)
+      .ground(fn() {
+        if row.pressed() {
+          pal().pressed
+        } else if active.get() == title {
+          pal().bar
+        } else if row.pointed() {
+          pal().tile
+        } else {
+          0L
+        }
+      })
       .says(fn() { Some(view::said(view::Role::Button, label=title, selected=active.get() == title)) })
       .on_press(fn() {
         active.set(title)
@@ -199,11 +223,7 @@ fn settings_jump(
           None => ()
         }
       })
-    row.box(fn(tile : view::View) {
-      tile.fixed(18.0, 18.0).center().radius(4.0)
-        .ground(tile_color(if icon == "key" { "settings" } else { icon }))
-      glyph_node(tile, icon, size=13.0, ink=fn() { 0xFFFFFFFFL }) |> ignore
-    })
+    symbol_tile(row, icon, 18.0, 13.0)
     row.box(fn(t : view::View) {
       t.words(title, look=look(13.0)).ink(fn() { pal().ink })
     })
@@ -216,7 +236,7 @@ fn settings_hotkeys(group : view::View, k : Kite) -> Unit {
     t.words("快捷键", look=look(16.0, weight=500)).ink(fn() { pal().ink })
   })
   group.box(fn(card : view::View) {
-    card.padding((12.0, 2.0, 12.0, 2.0)).radius(5.0).ground(fn() { pal().tile })
+    card.padding((12.0, 2.0, 12.0, 2.0)).radius(r_card).ground(fn() { pal().tile })
     setting_row(card, "打开 Kitebar", fn(r) { hotkey_button(r, k, "launcher") })
     card.box(fn(line : view::View) { line.height(1.0).ground(fn() { pal().line }) })
     setting_row(card, "剪贴板历史", fn(r) { hotkey_button(r, k, "clip") })
@@ -225,7 +245,7 @@ fn settings_hotkeys(group : view::View, k : Kite) -> Unit {
 
 fn settings_launch_at_login(group : view::View, k : Kite) -> Unit {
   group.row(true).rigid().padding((12.0, 9.0, 12.0, 9.0)).gap(12.0)
-    .radius(5.0).ground(fn() { pal().tile }).align_items(view::Along::Start)
+    .radius(r_card).ground(fn() { pal().tile }).align_items(view::Along::Start)
   group.box(fn(text : view::View) {
     text.fill().min_width(0.0).gap(4.0)
     text.box(fn(t : view::View) {
@@ -242,7 +262,7 @@ fn settings_launch_at_login(group : view::View, k : Kite) -> Unit {
 
 fn settings_appearance(group : view::View, k : Kite) -> Unit {
   group.row(true).rigid().padding((12.0, 9.0, 12.0, 9.0)).gap(12.0)
-    .radius(5.0).ground(fn() { pal().tile }).align_items(view::Along::Middle)
+    .radius(r_card).ground(fn() { pal().tile }).align_items(view::Along::Middle)
   group.box(fn(text : view::View) {
     text.fill().min_width(0.0).gap(4.0)
     text.box(fn(t : view::View) {
@@ -253,30 +273,35 @@ fn settings_appearance(group : view::View, k : Kite) -> Unit {
     })
   })
   group.box(fn(seg : view::View) {
+    // A recessed neutral track; the chosen mode is a raised neutral pill on it, never the accent.
     seg.row(true).rigid().padding((2.0, 2.0, 2.0, 2.0)).gap(2.0)
-      .radius(6.0).ground(fn() { pal().field }).edge(fn() { (1.0, pal().field_edge) })
+      .radius(r_control).ground(fn() { pal().cap })
     for opt in [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")] {
       let (mode, label) = opt
       seg.box(fn(b : view::View) {
         let active = fn() { k.settings.get().theme == mode }
-        b.height(24.0).rigid().padding((9.0, 0.0, 9.0, 0.0)).radius(4.0)
+        b.height(24.0).rigid().padding((9.0, 0.0, 9.0, 0.0)).radius(r_badge)
           .lies_along(view::Lies::Middle).align_items(view::Along::Middle)
           .ground(fn() {
-            if active() { pal().accent } else if b.pointed() { pal().bar } else { 0L }
+            if active() {
+              pal().surface_raised
+            } else if b.pressed() {
+              pal().pressed
+            } else if b.pointed() {
+              pal().hover
+            } else {
+              0L
+            }
           })
+          .edge(fn() { (1.0, if active() { pal().cap_edge } else { 0L }) })
+          .inset_shadows(fn() { if active() { top_light() } else { [] } })
           .says(fn() {
             Some(view::said(view::Role::Radio, label=label, check=if active() { view::Check::On } else { view::Check::Off }))
           })
           .focusable(true).focus_ring_theme()
           .on_press(fn() { k.set_theme(mode) })
         b.box(fn(w : view::View) {
-          w.words(label, look=look(12.0, weight=500)).ink(fn() {
-            if active() {
-              if ui::tree_theme().dark { 0x101630FFL } else { 0xFFFFFFFFL }
-            } else {
-              pal().ink
-            }
-          })
+          w.words(label, look=look(12.0, weight=500)).ink(fn() { if active() { pal().ink } else { pal().muted } })
         })
       })
     }
@@ -285,7 +310,7 @@ fn settings_appearance(group : view::View, k : Kite) -> Unit {
 
 fn settings_history(group : view::View, k : Kite) -> Unit {
   group.row(true).rigid().padding((12.0, 9.0, 12.0, 9.0)).gap(12.0)
-    .radius(5.0).ground(fn() { pal().tile }).align_items(view::Along::Start)
+    .radius(r_card).ground(fn() { pal().tile }).align_items(view::Along::Start)
   group.box(fn(text : view::View) {
     text.fill().gap(4.0)
     text.box(fn(t : view::View) {
@@ -306,14 +331,14 @@ fn settings_links(group : view::View, k : Kite) -> Unit {
     t.words("快捷链接", look=look(13.0, weight=500)).ink(fn() { pal().ink })
   })
   group.box(fn(links : view::View) {
-    links.pad(4.0).radius(5.0).ground(fn() { pal().tile })
+    links.pad(4.0).radius(r_card).ground(fn() { pal().tile })
     links.each(
       fn() { k.settings.get().links },
       fn(l : Link) { l.id },
       fn(c : view::View, l : signals::Signal[Link]) {
         c.row(true).height(28.0).rigid().gap(12.0)
-          .padding((8.0, 0.0, 8.0, 0.0)).radius(4.0).align_items(view::Along::Middle)
-          .ground(fn() { if c.pointed() { pal().bar } else { 0L } })
+          .padding((8.0, 0.0, 8.0, 0.0)).radius(r_badge).align_items(view::Along::Middle)
+          .ground(fn() { if c.pressed() { pal().pressed } else if c.pointed() { pal().hover } else { 0L } })
           .says(fn() { Some(view::said(view::Role::Button, label="编辑 " + l.get().name)) })
           .focusable(true).focus_ring_theme()
           .on_press(fn() { k.edit_link(l.get()) })
@@ -331,8 +356,8 @@ fn settings_links(group : view::View, k : Kite) -> Unit {
     )
     links.box(fn(add : view::View) {
       add.row(true).height(28.0).rigid().gap(6.0).padding((8.0, 0.0, 8.0, 0.0))
-        .radius(4.0).align_items(view::Along::Middle)
-        .ground(fn() { if add.pointed() { pal().bar } else { 0L } })
+        .radius(r_badge).align_items(view::Along::Middle)
+        .ground(fn() { if add.pressed() { pal().pressed } else if add.pointed() { pal().hover } else { 0L } })
         .says(Some(view::said(view::Role::Button, label="新建快捷链接")))
         .focusable(true).focus_ring_theme()
         .on_press(fn() { k.command("cmd:new-link") })
@@ -381,7 +406,7 @@ fn settings_update(group : view::View, k : Kite) -> Unit {
     t.words("自动更新", look=look(13.0, weight=500)).ink(fn() { pal().ink })
   })
   group.box(fn(card : view::View) {
-    card.padding((12.0, 10.0, 12.0, 10.0)).gap(10.0).radius(5.0).ground(fn() { pal().tile })
+    card.padding((12.0, 10.0, 12.0, 10.0)).gap(10.0).radius(r_card).ground(fn() { pal().tile })
     card.box(fn(row : view::View) {
       row.row(true).gap(12.0).align_items(view::Along::Start)
       row.box(fn(info : view::View) {
@@ -391,7 +416,7 @@ fn settings_update(group : view::View, k : Kite) -> Unit {
         })
         info.box(fn(st : view::View) {
           st.words(fn() { update_status_text(k.update.get(), app_ver).0 },
-            look=view::WordsLook::of(12.0, wrap=true, line=16.0))
+            look=view::WordsLook::of(12.0, wrap=true, line=16.0, tabular=Some(true)))
             .ink(fn() {
               if update_status_text(k.update.get(), app_ver).1 { pal().danger } else { pal().faint }
             })
@@ -408,15 +433,15 @@ fn settings_update(group : view::View, k : Kite) -> Unit {
           UpdateUiState::Idle | UpdateUiState::UpToDate =>
             button(actions, "检查更新", fn() { k.check_for_updates(manual=true) })
           UpdateUiState::Checking =>
-            button(actions, "检查中…", fn() { () })
+            button(actions, "检查中…", fn() { () }, disabled=true)
           UpdateUiState::Available(u) =>
             button(actions, "立即下载", fn() { k.download_update(u, now=true) }, primary=true)
           UpdateUiState::Downloading(_, _) =>
-            button(actions, "下载中…", fn() { () })
+            button(actions, "下载中…", fn() { () }, disabled=true)
           UpdateUiState::Ready(_) =>
             button(actions, "重启并更新", fn() { k.apply_update() }, primary=true)
           UpdateUiState::Installing(_) =>
-            button(actions, "安装中…", fn() { () })
+            button(actions, "安装中…", fn() { () }, disabled=true)
           UpdateUiState::Failed(_, opt) =>
             button(actions, "重试", fn() {
               match opt {

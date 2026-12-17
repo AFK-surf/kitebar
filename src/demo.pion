@@ -196,7 +196,7 @@ fn demo_icon(path : String) -> Bytes {
 
 /// The pages the pictures show (shots/: one picture each, light and dark).
 pub fn demo_pages() -> Array[String] {
-  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "05-clips-pinned", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update"]
+  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "05-clips-pinned", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update", "settings-update-downloading"]
 }
 
 /// The panel's state for one picture, on the synthetic data (`real_icons`: the system's own icons of the apps shown,
@@ -334,7 +334,7 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
       k.settings.set(many_links(k.settings.get()))
       k.open_page(Page::Settings)
     }
-    "settings-update" => {
+    "settings-update" | "settings-update-downloading" => {
       let ready = VerifiedUpdate::{
         version: "0.1.2",
         build: 2,
@@ -345,7 +345,13 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
         notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.2",
       }
       k.update_candidate.v = Some(ready)
-      k.update.set(UpdateUiState::Ready(ready))
+      // (the second picture shows the busy, disabled button while the download runs)
+      let state = if page == "settings-update" {
+        UpdateUiState::Ready(ready)
+      } else {
+        UpdateUiState::Downloading(ready, 48)
+      }
+      k.update.set(state)
       k.open_page(Page::Settings, section="自动更新")
     }
     _ => ()

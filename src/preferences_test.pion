@@ -209,3 +209,126 @@ test "opening clipboard settings scrolls to the switch without activating it" {
   w.close()
   t.dispose()
 }
+
+test "settings close is an inset rounded button on the Mac and the caption button on Windows" {
+  for mac in [true, false] {
+    let (k, w) = demo_kite(Calls::new([]), mac=mac)
+    let t = panel_tester(k)
+    k.open_page(Page::Settings)
+    t.frame(ms=16.0)
+    let close = t.get(view::Role::Button, label="关闭设置").rect
+    let expected = if mac { (716.0, 4.0, 24.0, 24.0) } else { (706.0, 0.0, 44.0, 32.0) }
+    debug_assert(close == expected, "close at \{close.0},\{close.1} \{close.2}x\{close.3}")
+    t.move_to(close.0 + close.2 / 2.0, close.1 + close.3 / 2.0)
+    t.frame(ms=16.0)
+    let mut red = false
+    let mut quiet = false
+    for r in t.drawn_rect_corners() {
+      if (r.0, r.1, r.2, r.3) == close {
+        if r.4 == light_pal.close_hover { red = true }
+        if r.4 == light_pal.hover && r.5 == (r_control, r_control, r_control, r_control) { quiet = true }
+      }
+    }
+    debug_assert(red == !mac && quiet == mac, "mac=\{mac}: red=\{red} quiet=\{quiet}")
+    t.assert_ui_craft()
+    // Held down, the Windows caption button darkens; let go, it closes the settings.
+    let (cx, cy) = (close.0 + close.2 / 2.0, close.1 + close.3 / 2.0)
+    t.press_at(cx, cy)
+    t.frame(ms=16.0)
+    let mut held = false
+    for r in t.drawn_rect_corners() {
+      if (r.0, r.1, r.2, r.3) == close {
+        if r.4 == (if mac { light_pal.pressed } else { light_pal.close_pressed }) { held = true }
+      }
+    }
+    debug_assert(held && k.page.get() == Page::Settings, "mac=\{mac}: pressed close, still open")
+    t.release(cx, cy)
+    t.frame(ms=16.0)
+    debug_assert(k.page.get() == Page::Search, "mac=\{mac}: released close leaves the settings")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "an update in progress shows a disabled button that takes no focus or press" {
+  let u = VerifiedUpdate::{
+    version: "0.1.12", build: 1012, file: "Kitebar-0.1.12.zip", url: "https://example.com/Kitebar-0.1.12.zip",
+    sha256: "", size: 0L, notes_url: "https://example.com/notes",
+  }
+  for st in [UpdateUiState::Checking, UpdateUiState::Downloading(u, 48), UpdateUiState::Installing(u)] {
+    let label = match st {
+      UpdateUiState::Checking => "检查中…"
+      UpdateUiState::Downloading(_, _) => "下载中…"
+      _ => "安装中…"
+    }
+    let (k, w) = demo_kite(Calls::new([]), mac=false)
+    let t = panel_tester(k)
+    k.update.set(st)
+    k.open_page(Page::Settings)
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label="自动更新")
+    t.frame(ms=16.0)
+    let busy = t.get(view::Role::Button, label=label, disabled=true)
+    debug_assert(focused_label(t) != label, "\{label} takes no focus")
+    let mut dimmed = false
+    for r in t.drawn_rect_corners() {
+      if (r.0, r.1, r.2, r.3) == busy.rect && r.4 == light_pal.disabled_bg { dimmed = true }
+    }
+    debug_assert(dimmed, "\{label} drawn on the disabled ground")
+    let before = k.update.get()
+    t.tap(busy.rect.0 + busy.rect.2 / 2.0, busy.rect.1 + busy.rect.3 / 2.0)
+    t.frame(ms=16.0)
+    debug_assert(k.update.get() == before, "\{label} ignores a press")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "a busy update button is skipped by Tab and comes back once the update settles" {
+  let u = VerifiedUpdate::{
+    version: "0.1.12", build: 1012, file: "Kitebar-0.1.12.zip", url: "https://example.com/Kitebar-0.1.12.zip",
+    sha256: "", size: 0L, notes_url: "https://example.com/notes",
+  }
+  // A release build, so a retry may download.
+  let calls = Calls::new([])
+  calls.app_version.v = 1000
+  let (k, w) = demo_kite(calls, mac=false)
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  // The sidebar jump focuses the update group's first control, the notes button; Tab goes on from there.
+  let tab_from_notes = fn() -> String {
+    t.click(view::Role::Button, label="自动更新")
+    t.frame(ms=16.0)
+    debug_assert(focused_label(t) == "更新日志", "jump lands on the notes, got \{focused_label(t)}")
+    t.tab()
+    t.frame(ms=16.0)
+    focused_label(t)
+  }
+  k.update.set(UpdateUiState::Downloading(u, 48))
+  t.frame(ms=16.0)
+  t.get(view::Role::Button, label="下载中…", disabled=true) |> ignore
+  let skipped = tab_from_notes()
+  debug_assert(skipped == "自动下载更新", "Tab skips the busy button, got \{skipped}")
+  // The same tree, the download done: the button is live again.
+  k.update.set(UpdateUiState::Ready(u))
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Button, label="重启并更新", disabled=true).is_none(), "ready button enabled")
+  let ready = tab_from_notes()
+  debug_assert(ready == "重启并更新", "Tab reaches the restart button, got \{ready}")
+  // A failure offers a retry (with no notes button before it) that takes focus and a press.
+  k.update.set(UpdateUiState::Failed("网络错误", Some(u)))
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="自动更新")
+  t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "重试", "jump lands on retry, got \{focused_label(t)}")
+  t.click(view::Role::Button, label="重试")
+  t.frame(ms=16.0)
+  let downloading = match k.update.get() {
+    UpdateUiState::Downloading(_, _) => true
+    _ => false
+  }
+  debug_assert(downloading, "retry starts the download again")
+  w.close()
+  t.dispose()
+}
