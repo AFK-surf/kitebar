@@ -478,10 +478,25 @@ fn settings_page(v : view::View, k : Kite) -> Unit {
           settings_jump(nav, history, active, "剪贴板历史", "copy")
           settings_jump(nav, links, active, "快捷链接", "link")
           settings_jump(nav, upd, active, "自动更新", "refresh", on_jump=fn() { scroll.put(scroll.most()) })
-          if signals::untracked(fn() { active.get() }) == "自动更新" {
-            ui::after(upd, 32.0, fn() {
-              scroll.put(scroll.most())
-            }) |> ignore
+          let section = signals::untracked(fn() { active.get() })
+          if section == "自动更新" || section == "快捷链接" || section == "剪贴板历史" {
+            let group = match section {
+              "快捷链接" => links
+              "剪贴板历史" => history
+              _ => upd
+            }
+            // The scroll range is known only after layout. Stop before moving the content.
+            let stop : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+            group.owns(fn() { stop.v = fn() { } }) |> ignore
+            stop.v = group.on_layout(fn(_x, y, _w, _h) {
+              (stop.v)()
+              stop.v = fn() { }
+              if section == "自动更新" {
+                scroll.put(scroll.most())
+              } else {
+                scroll.put(y - main.rect().1)
+              }
+            })
           }
         }
         _ => ()

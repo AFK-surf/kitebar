@@ -1,2 +1,2 @@
 1 ICON "Kitebar.ico"
-MBUI_ENV RCDATA "Kitebar.env"
+INVAR_ENV RCDATA "Kitebar.env"

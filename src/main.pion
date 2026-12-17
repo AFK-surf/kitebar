@@ -120,7 +120,6 @@ fn native_sys(home : String) -> Sys {
     copy_text: fn(text) { desktop::copy_text(text) },
     put_text: fn(text, paste) { desktop::put_text(text, paste) },
     format_unix: fn(secs) { desktop::format_unix_local(secs) },
-    system_action: fn(action) { desktop::system_action(action) },
     retry_paste: fn() { desktop::retry_paste() },
     hotkey_set: fn(id, accel) { hostapi::hotkey_set(id, accel) },
     hotkey_clear: fn(id) { hostapi::hotkey_clear(id) },
@@ -216,7 +215,7 @@ fn run_app(
     hostapi::set_auto_launch(true) |> ignore
   }
   let k = bind_workers(native_sys(home), worker, timer, updater_worker, update_timer, update_sched)
-  ui::on_message("mbui.hotkey", fn(json : String, _b : Option[Bytes]) {
+  ui::on_message("invar.hotkey", fn(json : String, _b : Option[Bytes]) {
     match hotkey_id(json) {
       "launcher" => k.summon(Page::Search)
       "clip" => k.summon(Page::Clips)

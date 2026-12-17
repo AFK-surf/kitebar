@@ -251,12 +251,40 @@ static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *frontmost) {
   return c;
 }
 
+static dispatch_queue_t capture_queue(void) {
+  static dispatch_once_t once;
+  static dispatch_queue_t queue;
+  dispatch_once(&once, ^{
+    queue = dispatch_queue_create("surf.afk.kitebar.capture", DISPATCH_QUEUE_SERIAL);
+  });
+  return queue;
+}
+
+static id activationToken;
+static NSString *frontName;
+
+static void cache_front_name(NSString *name) {
+  lock_state();
+  frontName = name;
+  unlock_state();
+}
+
+static NSString *cached_front_name(void) {
+  lock_state();
+#ifdef KB_TEST_CAPTURE
+  ++frontReads;
+#endif
+  NSString *name = frontName;
+  unlock_state();
+  return name;
+}
+
 static void observe(NSPasteboard *pb, NSString *frontmost) {
   uint64_t g = ticket();
   if (!g) return;
   NSInteger seq = pb.changeCount;
   if (!begin_read(g, seq)) return;
-  Clip *c = read_clip(pb, seq, frontmost);
+  Clip *c = read_clip(pb, seq, frontmost ?: cached_front_name());
   finish_read(g, seq, pb.changeCount, c);
 }
 
@@ -265,22 +293,36 @@ void kb_clear(void) {
   clear_history(timer ? NSPasteboard.generalPasteboard.changeCount : 0);
 }
 int kb_monitor(int on) {
+  if (![NSThread isMainThread]) {
+    __block int result;
+    dispatch_sync(dispatch_get_main_queue(), ^{ result = kb_monitor(on); });
+    return result;
+  }
   if (!!on == !!timer) return 1;
   if (!on) {
     reset_monitor(0, 0);
     dispatch_source_cancel(timer);
     timer = nil;
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:activationToken];
+    activationToken = nil;
+    cache_front_name(nil);
     return 1;
   }
-  dispatch_queue_t queue = dispatch_queue_create("surf.afk.kitebar.capture", DISPATCH_QUEUE_SERIAL);
-  timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+  timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, capture_queue());
   if (!timer) return 0;
+  NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+  activationToken = [workspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
+      object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    cache_front_name(app.localizedName);
+  }];
+  cache_front_name(workspace.frontmostApplication.localizedName);
   reset_monitor(1, NSPasteboard.generalPasteboard.changeCount);
   dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
                             150 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
   dispatch_source_set_event_handler(timer, ^{
     @autoreleasepool {
-      observe(NSPasteboard.generalPasteboard, NSWorkspace.sharedWorkspace.frontmostApplication.localizedName);
+      observe(NSPasteboard.generalPasteboard, nil);
     }
   });
   dispatch_resume(timer);
@@ -534,42 +576,31 @@ static NSString *kb_known_folder_path(int which) {
   return NSSearchPathForDirectoriesInDomains(dir, NSUserDomainMask, YES).firstObject;
 }
 
-static void kb_spawn_async(NSString *launchPath, NSArray<NSString *> *args) {
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    @autoreleasepool {
-      NSTask *task = [NSTask new];
-      task.executableURL = [NSURL fileURLWithPath:launchPath];
-      task.arguments = args;
-      [task launchAndReturnError:nil];
-    }
-  });
+static int run_pmset(NSString *argument) {
+  NSTask *task = [NSTask new];
+  task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pmset"];
+  task.arguments = @[argument];
+  if (![task launchAndReturnError:NULL]) return 0;
+  [task waitUntilExit];
+  return task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
 }
 
 int kb_system_action(const char *action, int n) {
   @autoreleasepool {
     if (!action || n <= 0 || n > 64 || memchr(action, 0, n)) return 0;
     if (n == 4 && !memcmp(action, "lock", 4)) {
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool {
-          void *h = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
-          typedef void (*sac_lock_fn)(void);
-          sac_lock_fn fn = h ? (sac_lock_fn)dlsym(h, "SACLockScreenImmediate") : NULL;
-          if (fn) {
-            fn();
-          } else {
-            NSTask *task = [NSTask new];
-            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pmset"];
-            task.arguments = @[@"displaysleepnow"];
-            [task launchAndReturnError:nil];
-          }
-        }
+      typedef void (*sac_lock_fn)(void);
+      static sac_lock_fn lock_screen;
+      static dispatch_once_t once;
+      dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
+        if (h) lock_screen = (sac_lock_fn)dlsym(h, "SACLockScreenImmediate");
       });
+      if (!lock_screen) return run_pmset(@"displaysleepnow");
+      lock_screen();
       return 1;
     }
-    if (n == 5 && !memcmp(action, "sleep", 5)) {
-      kb_spawn_async(@"/usr/bin/pmset", @[@"sleepnow"]);
-      return 1;
-    }
+    if (n == 5 && !memcmp(action, "sleep", 5)) return run_pmset(@"sleepnow");
     if (n == 11 && !memcmp(action, "empty-trash", 11)) {
       NSURL *trash = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@".Trash"] isDirectory:YES];
       return [NSWorkspace.sharedWorkspace openURL:trash] ? 1 : 0;

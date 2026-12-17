@@ -5,4 +5,4 @@ version = "0.1.0"
 [dependencies]
 headless = { workspace = true }
 utf16 = { workspace = true }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.3", subdir = "packages/url" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.4", subdir = "packages/url" }

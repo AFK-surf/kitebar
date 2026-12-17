@@ -46,14 +46,26 @@ static int skip_title(const wchar_t *title) {
          (n > 10 && !_wcsicmp(title + n - 10, L" Uninstall")) ||
          !wcsncmp(title, L"\x5378\x8f7d", 2);
 }
-static void add_app(Rows *r, const wchar_t *title, const wchar_t *path) {
+// One scan owns a half-full-at-most table of 1-based row indices.
+// Reallocating Rows.items does not invalidate an index.
+typedef struct {
+  Rows *rows;
+  uint16_t slots[2 * KB_MAX_APPS];
+} AppScan;
+
+static void add_app(AppScan *scan, const wchar_t *title, const wchar_t *path) {
   if (!title || !*title || !path || !*path || skip_title(title)) return;
   char *name = utf8(title), *target = utf8(path);
   if (name && target) {
-    for (int i = 0; i < kb_count(r); ++i) {
-      if (!strcmp(kb_second(r, i), target)) goto done;
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)target; *p; ++p)
+      hash = (hash ^ *p) * 16777619u;
+    unsigned slot = hash % (2 * KB_MAX_APPS);
+    while (scan->slots[slot]) {
+      if (!strcmp(kb_second(scan->rows, scan->slots[slot] - 1), target)) goto done;
+      slot = (slot + 1) % (2 * KB_MAX_APPS);
     }
-    add_row(r, name, target, 0, 0);
+    if (add_row(scan->rows, name, target, 0, 0)) scan->slots[slot] = (uint16_t)kb_count(scan->rows);
   }
 done:
   free(name);
@@ -73,8 +85,8 @@ static wchar_t *join(const wchar_t *base, const wchar_t *file) {
   return path;
 }
 
-static void shortcuts(Rows *r, const wchar_t *dir, int depth) {
-  if (depth > 12 || kb_count(r) >= KB_MAX_APPS) return;
+static void shortcuts(AppScan *r, const wchar_t *dir, int depth) {
+  if (depth > 12 || kb_count(r->rows) >= KB_MAX_APPS) return;
   WIN32_FIND_DATAW fd;
   wchar_t *mask = join(dir, L"*");
   if (!mask) return;
@@ -97,13 +109,13 @@ static void shortcuts(Rows *r, const wchar_t *dir, int depth) {
       add_app(r, name, path);
     }
     free(path);
-  } while (kb_count(r) < KB_MAX_APPS && FindNextFileW(search, &fd));
+  } while (kb_count(r->rows) < KB_MAX_APPS && FindNextFileW(search, &fd));
   FindClose(search);
 }
 
 // The AppsFolder namespace also contains classic Start menu items. Only
 // packaged IDs ("package-family!app-id") complement the two shortcut trees.
-static void store_apps(Rows *r) {
+static void store_apps(AppScan *r) {
   IShellItem *root = NULL;
   HRESULT hr = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, NULL,
                                     &IID_IShellItem, (void **)&root);
@@ -112,7 +124,7 @@ static void store_apps(Rows *r) {
   hr = IShellItem_BindToHandler(root, NULL, &BHID_EnumItems, &IID_IEnumShellItems, (void **)&list);
   if (SUCCEEDED(hr) && list) {
     IShellItem *item = NULL;
-    while (kb_count(r) < KB_MAX_APPS && IEnumShellItems_Next(list, 1, &item, NULL) == S_OK) {
+    while (kb_count(r->rows) < KB_MAX_APPS && IEnumShellItems_Next(list, 1, &item, NULL) == S_OK) {
       PWSTR id = NULL, name = NULL;
       if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_PARENTRELATIVEPARSING, &id)) &&
           wcschr(id, L'!') && !wcspbrk(id, L"\\/:") &&
@@ -132,16 +144,17 @@ static void store_apps(Rows *r) {
 
 Rows *kb_apps(void) {
   HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-  Rows *rows = new_rows();
+  AppScan scan = {0};
+  scan.rows = new_rows();
   const KNOWNFOLDERID *roots[] = {&FOLDERID_Programs, &FOLDERID_CommonPrograms};
   for (int i = 0; i < 2; ++i) {
     PWSTR dir = NULL;
-    if (SUCCEEDED(SHGetKnownFolderPath(roots[i], 0, NULL, &dir))) shortcuts(rows, dir, 0);
+    if (SUCCEEDED(SHGetKnownFolderPath(roots[i], 0, NULL, &dir))) shortcuts(&scan, dir, 0);
     CoTaskMemFree(dir);
   }
-  store_apps(rows);
+  store_apps(&scan);
   if (SUCCEEDED(hr)) CoUninitialize();
-  return publish(rows);
+  return publish(scan.rows);
 }
 
 int kb_launch(const char *s, int n) {
@@ -931,12 +944,23 @@ static wchar_t *kb_known_folder_path(int which) {
   return copy;
 }
 
+// The shell owns the modal confirmation and cancellation. Keep the shared
+// launch/icon worker available while the dialog is open.
 static DWORD WINAPI empty_trash_worker(void *arg) {
   (void)arg;
   HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
   SHEmptyRecycleBinW(NULL, NULL, 0);
   if (SUCCEEDED(hr)) CoUninitialize();
   return 0;
+}
+
+static int open_known_folder(int which) {
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  wchar_t *path = kb_known_folder_path(which);
+  INT_PTR result = path ? (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL) : 0;
+  free(path);
+  if (SUCCEEDED(hr)) CoUninitialize();
+  return result > 32;
 }
 
 int kb_system_action(const char *action, int n) {
@@ -950,20 +974,8 @@ int kb_system_action(const char *action, int n) {
   if (n == 11 && !memcmp(action, "empty-trash", 11)) {
     return QueueUserWorkItem(empty_trash_worker, NULL, WT_EXECUTEDEFAULT) ? 1 : 0;
   }
-  if (n == 14 && !memcmp(action, "open-downloads", 14)) {
-    wchar_t *p = kb_known_folder_path(0);
-    if (!p) return 0;
-    INT_PTR r = (INT_PTR)ShellExecuteW(NULL, L"open", p, NULL, NULL, SW_SHOWNORMAL);
-    free(p);
-    return r > 32 ? 1 : 0;
-  }
-  if (n == 12 && !memcmp(action, "open-desktop", 12)) {
-    wchar_t *p = kb_known_folder_path(1);
-    if (!p) return 0;
-    INT_PTR r = (INT_PTR)ShellExecuteW(NULL, L"open", p, NULL, NULL, SW_SHOWNORMAL);
-    free(p);
-    return r > 32 ? 1 : 0;
-  }
+  if (n == 14 && !memcmp(action, "open-downloads", 14)) return open_known_folder(0);
+  if (n == 12 && !memcmp(action, "open-desktop", 12)) return open_known_folder(1);
   return 0;
 }
 

@@ -3,7 +3,8 @@
 // tests inject keys, base URLs, timestamps, and host hooks through explicit function arguments or `Sys`.
 
 import "codec"
-import "collections"
+import "engine"
+import "fetch"
 import "updater"
 import "updater_sys"
 
@@ -101,21 +102,11 @@ fn default_notes_url(version : String) -> String {
 }
 
 fn valid_https_url(url : String) -> Bool {
-  url.starts_with("https://") && url.length() > 8 && !url.contains(" ") && !url.contains("\n") && !url.contains("\r")
+  url.starts_with("https://") && !url.contains("{query}") && !url.contains(" ") && engine::quicklink(url, "").is_ok()
 }
 
-fn json_pos_i64(obj : collections::OrderedMap[String, codec::Json], key : String) -> Option[Int64] {
-  match obj.get(key) {
-    Some(codec::Json::Number(n, _)) => {
-      let i = n.to_int64()
-      if n > 0.0 && i.to_double() == n && i < 9007199254740992L {
-        Some(i)
-      } else {
-        None
-      }
-    }
-    _ => None
-  }
+fn release_notes_url(raw : String, version : String) -> String {
+  if valid_https_url(raw) { raw } else { default_notes_url(version) }
 }
 
 /// Verify a Kitebar release feed against pinned Ed25519 keys, platform kind, expiry, and monotonic build number.
@@ -141,14 +132,23 @@ pub fn verify_kitebar_feed(
     return Err("unsigned outer deltas are not allowed")
   }
   let expected_kind = update_expected_kind(mac)
-  match updater::verify_feed_signature(feed, pubkeys, expected_kind=expected_kind, now_unix=now_unix, require_expiry=true) {
-    Ok(_) => ()
-    // Expiry is checked only once the signature, kind and outer build's binding to the signed build hold: an expired
-    // feed for a build already installed still reads as up to date.
-    Err(e) if e.contains("has expired") =>
-    return if feed.version_code <= current_build { Ok(None) } else { Err("signed release manifest has expired") }
+  let verified = match updater::verify_release_feed(feed_json, pubkeys, expected_kind=expected_kind, now_unix=now_unix, require_expiry=true) {
+    Ok(v) => v.feed
+    Err(e) if e.contains("has expired") => {
+      // Reverify at the first positive timestamp solely to identify an installed build.
+      // Never produce a download candidate from this branch.
+      match updater::verify_release_feed(feed_json, pubkeys, expected_kind=expected_kind, now_unix=1L, require_expiry=true) {
+        Ok(v) if v.feed.version_code <= current_build => return Ok(None)
+        _ => return Err("signed release manifest has expired")
+      }
+    }
     Err(e) => return Err(e)
   }
+  if verified.version_code <= current_build {
+    return Ok(None)
+  }
+  // The verifier binds the basename but allows an outer directory prefix.
+  // Kitebar distributes flat release assets and accepts only the signed name.
   let signed = match feed.signed {
     Some(s) => s
     None => return Err("release is not signed")
@@ -162,111 +162,41 @@ pub fn verify_kitebar_feed(
     _ => return Err("signed release payload is not a JSON object")
   }
 
-  // Validate monotonic build first so already-up-to-date users still see "Up to date"
-  // even if no new release has been published past the manifest expiry window.
-  let signed_build = match json_pos_i64(obj, "build") {
-    Some(b) if b <= 2147483647L => b.to_int()
-    _ => return Err("signed release missing valid build")
-  }
-  if signed_build != feed.version_code {
-    return Err("signed release build does not match feed versionCode")
-  }
-  if signed_build <= current_build {
-    return Ok(None)
-  }
-
-  // Enforce anti-freeze expiry timestamp inside the signed payload for candidate upgrades.
-  let expires = match json_pos_i64(obj, "expires") {
-    Some(ts) => ts
-    None => return Err("signed release missing valid expires")
-  }
-  if now_unix <= 0L || now_unix > expires {
-    return Err("signed release manifest has expired")
-  }
-
-  let signed_version = jstr(obj, "version", "").trim()
-  if signed_version == "" || signed_version.contains(" ") || signed_version.contains("\n") || signed_version.contains("\r") {
-    return Err("signed release missing valid version")
-  }
-  if signed_version != feed.version {
-    return Err("signed release version does not match feed version")
-  }
-
   let signed_file = jstr(obj, "file", "")
-  if !updater::is_safe_rel_path(signed_file) || signed_file != feed.file {
+  if !updater::is_safe_rel_path(signed_file) || signed_file.contains("/") || signed_file != verified.file {
     return Err("signed release file failed validation")
   }
-
-  let signed_sha256 = jstr(obj, "sha256", "")
-  if !updater::is_lower_hex64(signed_sha256) || signed_sha256 != feed.sha256 {
-    return Err("signed release sha256 failed validation")
-  }
-
-  let signed_size = match json_pos_i64(obj, "size") {
-    Some(sz) if sz == feed.size => sz
-    _ => return Err("signed release size failed validation")
-  }
-
-  // Never fall back to unsigned outer `notes_url`.
-  let raw_notes = jstr(obj, "notes_url", "")
-  let notes_url = if valid_https_url(raw_notes) {
-    raw_notes
-  } else {
-    default_notes_url(signed_version)
-  }
-
-  Ok(
-    Some(
-      VerifiedUpdate::{
-        version: signed_version,
-        build: signed_build,
-        file: signed_file,
-        url: update_artifact_url(signed_version, signed_file, base_url=base_url),
-        sha256: signed_sha256,
-        size: signed_size,
-        notes_url,
-      },
-    ),
-  )
+  Ok(Some(VerifiedUpdate::{
+    version: verified.version,
+    build: verified.version_code,
+    file: signed_file,
+    url: update_artifact_url(verified.version, signed_file, base_url=base_url),
+    sha256: verified.sha256,
+    size: verified.size,
+    notes_url: release_notes_url(jstr(obj, "notes_url", ""), verified.version),
+  }))
 }
 
-fn update_temp_dir() -> String {
-  for key in ["TMPDIR", "TEMP", "TMP"] {
-    match updater_sys::getenv(key) {
-      Some(dir) if dir.trim() != "" => {
-        let d = dir.trim()
-        return if d.ends_with("/") || d.ends_with("\\") {
-          d.slice(0, d.length() - 1)
-        } else {
-          d
-        }
-      }
-      _ => ()
-    }
+pub fn fetch_feed_text(world : World, url : String) -> Result[String, String] {
+  if !valid_https_url(url) {
+    return Err("invalid HTTPS feed URL")
   }
-  "/tmp"
-}
-
-/// Download a release feed JSON to a unique temporary file, read its UTF-8 text, and remove the temp file.
-pub fn fetch_feed_text(url : String) -> Result[String, String] {
-  let nonce = updater_sys::random_hex(8)
-  let tag = if nonce != "" { nonce } else { updater_sys::mono_ms().to_string() }
-  let path = update_temp_dir() + "/kitebar-feed-" + updater_sys::pid().to_string() + "-" + tag + ".json"
-  let dl = updater_sys::http_download(url, path)
-  match dl {
-    Err(e) => {
-      updater_sys::rm_rf(path) |> ignore
-      updater_sys::rm_rf(path + ".part") |> ignore
-      Err(e)
-    }
-    Ok(_) => {
-      let text = updater_sys::read_file_text(path)
-      updater_sys::rm_rf(path) |> ignore
-      match text {
-        Some(s) => Ok(s)
-        None => Err("failed to read downloaded update feed")
-      }
-    }
+  // minimal keeps plaintext disabled across redirects.
+  let req = fetch::minimal("GET", url)
+  fetch::use_system_proxy(req)
+  fetch::follow_redirects(req, 5)
+  req.connect_timeout_ms = 5000
+  req.timeout_ms = 12000
+  req.read_timeout_ms = 5000
+  req.max_body_bytes = 262144L
+  match fetch::accept_gzip(req, 262144L) {
+    Err(e) => return Err(e.to_string())
+    Ok(_) => ()
+  }
+  match fetch::send(world, req) {
+    Err(e) => Err(e.to_string())
+    Ok(resp) if resp.status == 200 => Ok(resp.body.to_string())
+    Ok(resp) => Err("HTTP " + resp.status.to_string())
   }
 }
 

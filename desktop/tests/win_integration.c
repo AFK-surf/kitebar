@@ -316,7 +316,9 @@ int main(int argc, char **argv) {
   CHECK(pidl);
   ILFree(pidl);
   Rows *rows = new_rows();
-  shortcuts(rows, dir, 0);
+  AppScan scan = {0};
+  scan.rows = rows;
+  shortcuts(&scan, dir, 0);
   publish(rows);
   char *s = utf8(path);
   CHECK(s && kb_count(rows) == 1 && !strcmp(kb_second(rows, 0), s));
