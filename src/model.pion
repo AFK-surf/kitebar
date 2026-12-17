@@ -142,12 +142,18 @@ pub struct Kite {
   update_candidate : signals::Ref[Option[VerifiedUpdate]]
   update_scheduled : signals::Ref[Bool]
   update_polling : signals::Ref[Bool]
+  /// A `FetchUpdateFeed` is out: another check joins it instead of sending a second one.
+  update_checking : signals::Ref[Bool]
+  /// The check that is out answers the user (a manual check asked while it was out joins it).
+  update_check_manual : signals::Ref[Bool]
   update_poll_seq : signals::Ref[Int]
   update_installing_since_ms : signals::Ref[Double]
   launch_at_login : signals::Signal[Bool]
   apps_loaded_at_ms : signals::Ref[Option[Double]]
   apps_loading : signals::Ref[Bool]
   settings_section : signals::Signal[String]
+  /// Bumped each time the settings page is asked for, so a page already shown scrolls to the section again.
+  settings_jump_seq : signals::Signal[Int]
   catalog : signals::Computed[Catalog]
   rows : signals::Computed[Array[Row]]
   /// The selected row (`selected` within `rows`).
@@ -318,12 +324,15 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     update_candidate: signals::ref_new(None),
     update_scheduled: signals::ref_new(false),
     update_polling: signals::ref_new(false),
+    update_checking: signals::ref_new(false),
+    update_check_manual: signals::ref_new(false),
     update_poll_seq: signals::ref_new(0),
     update_installing_since_ms: signals::ref_new(0.0),
     launch_at_login: signals::signal((sys.launch_at_login_get)()),
     apps_loaded_at_ms: signals::ref_new(None),
     apps_loading: signals::ref_new(false),
     settings_section: signals::signal("快捷键"),
+    settings_jump_seq: signals::signal(0),
     catalog,
     rows,
     current_row,
@@ -1207,7 +1216,10 @@ pub fn Kite::open_page(self : Kite, page : Page, direct~ : Bool = false, section
     self.forget_clip_images()
   }
   signals::batch(fn() {
-    if page == Page::Settings { self.settings_section.set(section) }
+    if page == Page::Settings {
+      self.settings_section.set(section)
+      self.settings_jump_seq.set(self.settings_jump_seq.get() + 1)
+    }
     self.page.set(page)
     self.recording.set("")
     self.clip_type.set("all")
@@ -1763,6 +1775,16 @@ pub fn Kite::check_for_updates(self : Kite, manual~ : Bool = true, feed_url~ : S
     UpdateUiState::Checking | UpdateUiState::Downloading(_, _) | UpdateUiState::Installing(_) => return
     _ => ()
   }
+  if self.update_checking.v {
+    // (one already out: a manual check joins it and is answered by it)
+    if manual {
+      self.update_check_manual.v = true
+      self.set_update_state(UpdateUiState::Checking)
+    }
+    return
+  }
+  self.update_checking.v = true
+  self.update_check_manual.v = manual
   if manual {
     self.set_update_state(UpdateUiState::Checking)
   }
@@ -1779,8 +1801,17 @@ pub fn Kite::handle_update_feed(
   base_url~ : String = "",
   now_unix~ : Int64 = updater_sys::wall_unix(),
 ) -> Unit {
+  let is_manual = manual || self.update_check_manual.v
+  self.update_checking.v = false
+  self.update_check_manual.v = false
+  // (a late answer never overrides a download or install under way, nor an update already ready)
+  let ready_build = match self.update.get() {
+    UpdateUiState::Downloading(_, _) | UpdateUiState::Installing(_) => return
+    UpdateUiState::Ready(ready) => Some(ready.build)
+    _ => None
+  }
   if !ok {
-    if manual {
+    if is_manual && ready_build.is_none() {
       self.set_update_state(UpdateUiState::Failed(update_error_label(body), None))
     }
     return
@@ -1788,16 +1819,21 @@ pub fn Kite::handle_update_feed(
   let cur_build = (self.sys.app_version)()
   match verify_kitebar_feed(body, cur_build, self.sys.mac, pubkeys=pubkeys, base_url=base_url, now_unix=now_unix) {
     Ok(None) =>
-      if manual {
+      if is_manual && ready_build.is_none() {
         self.set_update_state(UpdateUiState::UpToDate)
       }
     Err(err) =>
-    if manual {
-      self.set_update_state(UpdateUiState::Failed(update_error_label(err), None))
-    }
+      if is_manual && ready_build.is_none() {
+        self.set_update_state(UpdateUiState::Failed(update_error_label(err), None))
+      }
     Ok(Some(u)) => {
+      match ready_build {
+        Some(b) if u.build <= b => return
+        _ => ()
+      }
       self.update_candidate.v = Some(u)
-      if cur_build >= UPDATE_MIN_AUTO_BUILD && (self.settings.get().auto_update || !manual) {
+      // (only while automatic downloads are on now: turned off while the check was out, it only offers the update)
+      if cur_build >= UPDATE_MIN_AUTO_BUILD && self.settings.get().auto_update {
         self.download_update(u, now=false)
       } else {
         self.set_update_state(UpdateUiState::Available(u))
