@@ -452,7 +452,7 @@ test "highlight gap in the Kitebar menu" {
       let k = demo_state("01-suggestions", windows=true)
       let t = panel_tester(k, dark=dark)
       t.click(view::Role::Button, label="Kitebar 菜单")
-      check_menu_gap(t, dark, upper, "Kitebar", "剪贴板历史", "新建快捷链接", radius=5.0)
+      check_menu_gap(t, dark, upper, "Kitebar", "剪贴板历史", "新建快捷链接")
       debug_assert(k.page.get() == (if upper { Page::Clips } else { Page::LinkForm }), "clicked command opened")
       t.dispose()
     }
@@ -1879,5 +1879,59 @@ test "hover preview updates quick links detail without changing selection" {
 
     w.close()
     t.dispose()
+  }
+}
+
+// WCAG 2.1 relative luminance and contrast, on 0..255 channels.
+fn wcag_channel(c : Double) -> Double {
+  let v = c / 255.0
+  if v <= 0.04045 { return v / 12.92 }
+  let x = (v + 0.055) / 1.055
+  // x^2.4 = x^2 * (x^2)^(1/5), the fifth root by Newton's method
+  let a = x * x
+  let mut y = 1.0
+  let mut n = 0
+  while n < 60 {
+    y = y - (y * y * y * y * y - a) / (5.0 * y * y * y * y)
+    n += 1
+  }
+  a * y
+}
+
+fn wcag_rgb(c : Int64) -> (Double, Double, Double) {
+  (((c >> 24) & 255L).to_double(), ((c >> 16) & 255L).to_double(), ((c >> 8) & 255L).to_double())
+}
+
+/// `c` (RRGGBBAA) composited over an opaque `base`.
+fn wcag_over(base : (Double, Double, Double), c : Int64) -> (Double, Double, Double) {
+  let a = (c & 255L).to_double() / 255.0
+  let (r, g, b) = wcag_rgb(c)
+  (r * a + base.0 * (1.0 - a), g * a + base.1 * (1.0 - a), b * a + base.2 * (1.0 - a))
+}
+
+fn wcag_contrast(fg : (Double, Double, Double), bg : (Double, Double, Double)) -> Double {
+  let l = fn(c : (Double, Double, Double)) -> Double {
+    0.2126 * wcag_channel(c.0) + 0.7152 * wcag_channel(c.1) + 0.0722 * wcag_channel(c.2)
+  }
+  let (a, b) = (l(fg), l(bg))
+  if a > b { (a + 0.05) / (b + 0.05) } else { (b + 0.05) / (a + 0.05) }
+}
+
+test "danger words keep 4.5:1 contrast on every surface they sit on" {
+  debug_assert(wcag_contrast(wcag_rgb(0x000000FFL), wcag_rgb(0xFFFFFFFFL)) > 20.9, "black on white is 21:1")
+  for dark in [false, true] {
+    let p = if dark { dark_pal } else { light_pal }
+    let ground = wcag_rgb(p.ground)
+    let menu = wcag_rgb(p.menu)
+    let surfaces = [
+      ("ground", ground), ("Windows ground", wcag_rgb(p.win_ground)), ("card", wcag_over(ground, p.tile)),
+      ("menu", menu), ("menu selected", wcag_over(menu, p.bar)), ("menu hover", wcag_over(menu, p.hover)),
+      ("menu pointed", wcag_over(menu, p.tile)), ("button", wcag_over(ground, p.tile)),
+      ("button hover", wcag_over(ground, p.hover)), ("button pressed", wcag_over(ground, p.pressed)),
+    ]
+    for s in surfaces {
+      let ratio = wcag_contrast(wcag_rgb(p.danger), s.1)
+      debug_assert(ratio >= 4.5, "dark=\{dark} danger on \{s.0}: \{ratio}:1")
+    }
   }
 }

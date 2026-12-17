@@ -9,6 +9,8 @@ pub let toast_w : Double = 300.0
 pub let toast_h : Double = 48.0
 let toast_spec : String = "{\"panel\":true,\"noActivate\":true,\"ignoresMouseEvents\":true,\"borderless\":true,\"clear\":true,\"level\":\"floating\",\"visible\":false,\"w\":300,\"h\":48,\"title\":\"Kitebar\",\"what\":\"kitebar-toast\"}"
 let toast_wid : signals::Ref[Int] = signals::ref_new(0)
+// How long the toast fades out once its time is up: quick, eased out, drawn each frame by the compositor.
+let toast_fade_ms : Double = 180.0
 let toast_state : signals::Signal[(Int, String)] = signals::signal((0, ""))
 
 fn show_toast(text : String) -> Unit {
@@ -29,11 +31,14 @@ fn show_toast(text : String) -> Unit {
 fn toast_view(root : view::View, state : signals::Signal[(Int, String)], hide : () -> Unit) -> Unit {
   root.pick(fn() { state.get() }, fn(box : view::View, current : (Int, String)) {
     if current.1 == "" { return }
-    let opacity = signals::signal(1.0)
+    // The moment the fade starts (none yet: -1). Its opacity is a function of the time it is drawn at, so every
+    // frame of the fade is drawn at its own moment, with no step of the logic per frame.
+    let fade_at = signals::signal(-1.0)
     box.fill().row(true).padding((14.0, 0.0, 14.0, 0.0)).gap(10.0)
       .align_items(view::Along::Middle).lies_along(view::Lies::Middle)
-      .radius(12.0).clips(true).ground(fn() { pal().ground }).edge(fn() { (1.0, pal().edge) })
-      .alpha(fn() { opacity.get() })
+      .radius(r_panel).clips(true).ground(fn() { pal().menu }).inset_shadows(fn() { top_light() })
+      .edge(fn() { (1.0, pal().menu_edge) })
+      .alpha(fn() { toast_alpha(box, fade_at.get()) })
     brand_mark(box, 18.0)
     box.box(fn(w : view::View) {
       w.shrink(1.0).min_width(0.0)
@@ -42,12 +47,23 @@ fn toast_view(root : view::View, state : signals::Signal[(Int, String)], hide : 
         .ink(fn() { pal().ink })
     })
     ui::after(box, 1440.0, fn() {
-      box.steps(60, 10, fn(i : Int, _at : Double) {
-        opacity.set((9 - i).to_double() / 10.0)
-        if i == 9 && state.get().0 == current.0 { hide() }
+      let start = box.cause_at()
+      fade_at.set(start)
+      box.at_moment(start + toast_fade_ms, fn() {
+        if state.get().0 == current.0 { hide() }
       }) |> ignore
     }) |> ignore
   }, at_once=true)
+}
+
+/// Opaque till the fade starts at `start` (-1: not yet), then eased out (cubic) to clear over toast_fade_ms.
+fn toast_alpha(box : view::View, start : Double) -> Double {
+  if start < 0.0 { return 1.0 }
+  let end = start + toast_fade_ms
+  let at = box.drawn_while(fn(now : Double) { now < end })
+  let u = if at >= end { 1.0 } else if at <= start { 0.0 } else { (at - start) / toast_fade_ms }
+  let rest = 1.0 - u
+  rest * rest * rest
 }
 
 pub fn demo_toast(root : view::View, mac : Bool, stopped~ : Bool = false) -> Unit {
