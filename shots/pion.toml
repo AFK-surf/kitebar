@@ -6,12 +6,12 @@ version = "0.1.0"
 
 [dependencies]
 kitebar = { path = ".." }
-film = { git = "https://github.com/AFK-surf/invar.git", rev = "7b8b4c327a404288b45672f48b1b6639b64a71c3", subdir = "packages/film" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "7b8b4c327a404288b45672f48b1b6639b64a71c3", subdir = "packages/host" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "7b8b4c327a404288b45672f48b1b6639b64a71c3", subdir = "packages/hostapi" }
-pixels = { git = "https://github.com/AFK-surf/invar.git", rev = "7b8b4c327a404288b45672f48b1b6639b64a71c3", subdir = "packages/pixels" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "7b8b4c327a404288b45672f48b1b6639b64a71c3", subdir = "packages/ui" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "7b8b4c327a404288b45672f48b1b6639b64a71c3", subdir = "packages/view" }
+film = { git = "https://github.com/AFK-surf/invar.git", rev = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74", subdir = "packages/film" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74", subdir = "packages/host" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74", subdir = "packages/hostapi" }
+pixels = { git = "https://github.com/AFK-surf/invar.git", rev = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74", subdir = "packages/pixels" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74", subdir = "packages/view" }
 
 [link.macos]
 frameworks = [
