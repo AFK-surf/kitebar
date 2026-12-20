@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
 PIN = "594cdf34dab2c0664adfa86540970d74c70db8b1"
 # Every Invar package comes from this revision through Pion's git cache (pion.toml, engine/ and shots/).
-INVAR_PIN = "7b8b4c327a404288b45672f48b1b6639b64a71c3"
+INVAR_PIN = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74"
 INVAR_GIT = "https://github.com/AFK-surf/invar.git"
 RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-5"
 # Pion's runtime builder and the helper it runs, from the same revision.
