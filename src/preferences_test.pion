@@ -1,3 +1,4 @@
+import "signals"
 import "ui"
 import "utf16"
 import "view"
@@ -158,6 +159,75 @@ test "preferences form fields take focus in both directions with a single footer
   t.assert_ui_craft()
   w.close()
   t.dispose()
+}
+
+test "Mac login status arriving after settings opens updates the switch on the next frame" {
+  let calls = Calls::new([])
+  ui::run_let_go()
+  let (k, w) = demo_kite(calls, mac=true)
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  t.get(view::Role::Switch, label="登录时自动启动", checked=view::Check::Off) |> ignore
+  calls.launch_at_login.v = true
+  t.frame(ms=16.0)
+  debug_assert(k.launch_at_login.get(), "probe reached the model")
+  t.get(view::Role::Switch, label="登录时自动启动", checked=view::Check::On) |> ignore
+  w.close()
+  t.dispose()
+}
+
+test "Windows reads login status only at startup, settings entry and toggle" {
+  let calls = Calls::new([])
+  let reads = signals::ref_new(0)
+  let sys = Sys::{ ..fixture_sys(calls, mac=false),
+    launch_at_login_get: fn() {
+      reads.v = reads.v + 1
+      calls.launch_at_login.v
+    },
+  }
+  ui::run_let_go()
+  let k = Kite::new(sys, fn(_cmd : Cmd) { () })
+  k.settings_came("")
+  let t = panel_tester(k)
+  debug_assert(reads.v == 1, "one initial read")
+  k.open_page(Page::Settings)
+  debug_assert(reads.v == 2, "one read on entry")
+  for _ in 0..<3 { t.frame(ms=16.0) }
+  debug_assert(reads.v == 2, "no registry reads during frames")
+  k.toggle_launch_at_login()
+  t.frame(ms=16.0)
+  debug_assert(reads.v == 3 && k.launch_at_login.get(), "one read after toggling")
+  t.dispose()
+}
+
+test "failed login toggle reports the error and reads back the system state" {
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), launch_at_login_set: fn(_on) { false } }
+  ui::run_let_go()
+  let k = Kite::new(sys, fn(_cmd : Cmd) { () })
+  k.settings_came("")
+  let t = panel_tester(k)
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  k.toggle_launch_at_login()
+  debug_assert(!k.launch_at_login.get(), "rejected change leaves the switch off")
+  calls.launch_at_login.v = true
+  k.toggle_launch_at_login()
+  debug_assert(k.notice.get() == "未能更改登录时自动启动设置", "failure notice")
+  debug_assert(k.launch_at_login.get(), "external change read back despite failure")
+  t.frame(ms=16.0)
+  t.get(view::Role::Switch, label="登录时自动启动", checked=view::Check::On) |> ignore
+  t.dispose()
+}
+
+test "launch at login searches lead to settings" {
+  let (k, w) = demo_kite(Calls::new([]))
+  for query in ["开机自启", "autostart"] {
+    k.set_query(query)
+    debug_assert(cur(k) == "cmd:settings" && cur(k, title=true) == "Kitebar 设置", query)
+  }
+  w.close()
 }
 
 test "preferences launch at login switch toggles system state and passes ui craft" {

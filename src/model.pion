@@ -343,7 +343,10 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     primary_label,
     actions_shown,
   }
-  ui::on_before_frame(fn() { k.pending_tick() }) |> ignore
+  ui::on_before_frame(fn() {
+    k.pending_tick()
+    k.sync_launch_at_login_if_needed()
+  }) |> ignore
   k
 }
 
@@ -390,7 +393,10 @@ fn core_builtins(mac : Bool) -> Array[Builtin] {
       title: "Kitebar 设置",
       subtitle: "快捷键、快捷链接与剪贴板",
       icon: "settings",
-      keywords: ["settings", "preferences", "hotkey", "偏好"],
+      keywords: [
+        "settings", "preferences", "hotkey", "偏好", "开机", "自启", "开机自启", "登录", "自动启动",
+        "autostart", "startup", "launch at login",
+      ],
     },
     Builtin::{
       id: "cmd:check-update",
@@ -1733,6 +1739,15 @@ pub fn Kite::set_update_state(self : Kite, next : UpdateUiState) -> Unit {
   self.update.set(next)
   if prev_ready != next_ready {
     (self.sys.update_tray_menu)(next_ready)
+  }
+}
+
+// The Mac host requests a frame when its cached login status arrives. Windows reads the registry synchronously.
+fn Kite::sync_launch_at_login_if_needed(self : Kite) -> Unit {
+  if !self.sys.mac || self.page.untracked() != Page::Settings { return }
+  let cur = (self.sys.launch_at_login_get)()
+  if self.launch_at_login.untracked() != cur {
+    self.launch_at_login.set(cur)
   }
 }
 
