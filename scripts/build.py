@@ -18,21 +18,21 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
-PIN = "594cdf34dab2c0664adfa86540970d74c70db8b1"
+PIN = "ad7ef8e33706a26537716b6cec6e76bf8cbf8cf0"
 # Every Invar package comes from this revision through Pion's git cache (pion.toml, engine/ and shots/).
 INVAR_PIN = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74"
 INVAR_GIT = "https://github.com/AFK-surf/invar.git"
-RELEASE = "https://github.com/AFK-surf/pion/releases/download/ci-toolchains-5"
+RELEASE = f"https://github.com/AFK-surf/pion/releases/download/ci-toolchains-{PIN[0]}"
 # Pion's runtime builder and the helper it runs, from the same revision.
 RUNTIME_SCRIPTS = {
-    "build-runtime.sh": "3e6e1a0b56eeecafe447c20dca1e9f9917d1a7593dc057a4621fdc3f1aa7c588",
+    "build-runtime.sh": "515701824d656139518eb98b00e58356603b0e752f5539fe1cae43adcbc589a5",
     "macos-version.sh": "011074b3f6f9aee3d4e359db556fe36a4cfb6fed89b777612280def7d72fcbea",
 }
 CCACHE = "ccache-4.14.4-windows-x86_64"
 CCACHE_SHA256 = "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
 ARCHIVES = {
-    "darwin": ("darwin-arm64.tar.gz", "186827ad8066f1a30aa6cf11181bfb677051b82beb78980ceba825e8efb2ad3c"),
-    "win32": ("windows-x86_64.zip", "5ac04516a5f9ea69b51f4beb0e33e0219552667bae64bd35cdb72c11e18edc6a"),
+    "darwin": ("darwin-arm64.tar.gz", "eb67f69b423751c3db56966affe2aa64805a061ac835bac8ef7203b27f08436c"),
+    "win32": ("windows-x86_64.zip", "a3ba0550d8c889ab3e75bbc843c5a52ddf67e6aa9eaafed24517156e37d98f2c"),
 }
 WIN_LIBS = ["user32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "uuid.lib",
             "windowscodecs.lib", "shlwapi.lib", "cabinet.lib", "advapi32.lib", "powrprof.lib"]
