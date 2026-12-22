@@ -26,7 +26,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 3
     env:
-      PION_REV: 594cdf34dab2c0664adfa86540970d74c70db8b1
+      PION_REV: ad7ef8e33706a26537716b6cec6e76bf8cbf8cf0
       INVAR_REV: 3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74
     steps:
       - name: Record job start

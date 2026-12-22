@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@594cdf34dab2c0664adfa86540970d74c70db8b1
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@ad7ef8e33706a26537716b6cec6e76bf8cbf8cf0
     with:
-      policy-ref: 594cdf34dab2c0664adfa86540970d74c70db8b1
+      policy-ref: ad7ef8e33706a26537716b6cec6e76bf8cbf8cf0
       default-branch: main
       max-timeout: 3
       require-timing: true
