@@ -5,7 +5,6 @@ app=out/Kitebar.app
 helper="$app/Contents/Helpers/invar-updater"
 version="${KITEBAR_VERSION:-0.1.0}"
 build="${KITEBAR_BUILD:-1}"
-archive="${KITEBAR_ARCHIVE_NAME:-Kitebar-macOS-arm64.zip}"
 
 cp packaging/macos/Info.plist "$app/Contents/"
 cp packaging/macos/Kitebar.icns "$app/Contents/Resources/"
@@ -24,4 +23,3 @@ lipo "$helper" -verify_arch arm64
 codesign --force --sign - --timestamp=none "$helper"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
-ditto -c -k --keepParent "$app" "out/$archive"

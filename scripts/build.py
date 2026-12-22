@@ -475,6 +475,18 @@ def verify_updater_helper(helper):
     print("Updater helper:", result.stdout.strip(), flush=True)
 
 
+def write_archive(archive, bundle, *, keep_parent):
+    root = bundle.parent if keep_parent else bundle
+    with zipfile.ZipFile(archive, "w") as zf:
+        for path in sorted(bundle.rglob("*")):
+            if path.is_file():
+                # ZipInfo defaults to the ZIP epoch, regardless of local time or mtime.
+                entry = zipfile.ZipInfo(path.relative_to(root).as_posix())
+                entry.create_system = 3
+                entry.external_attr = (0o100755 if path.stat().st_mode & 0o111 else 0o100644) << 16
+                zf.writestr(entry, path.read_bytes(), zipfile.ZIP_DEFLATED)
+
+
 def verify_windows_zip(archive, expected_build):
     with zipfile.ZipFile(archive, "r") as zf:
         names = set(zf.namelist())
@@ -703,12 +715,15 @@ def main():
             licenses(home, invar, bundle / "Licenses")
             archive_name = os.environ.get("KITEBAR_ARCHIVE_NAME", "Kitebar-Windows-x64.zip")
             archive_stem = archive_name[:-4] if archive_name.endswith(".zip") else archive_name
-            archive_path = Path(shutil.make_archive(str(OUT / archive_stem), "zip", bundle))
+            archive_path = OUT / f"{archive_stem}.zip"
+            write_archive(archive_path, bundle, keep_parent=False)
             verify_windows_zip(archive_path, build)
         else:
             licenses(home, invar, bundle / "Contents/Resources/Licenses")
             mac_env = dict(os.environ, KITEBAR_VERSION=version, KITEBAR_BUILD=str(build))
             run("bash", "scripts/package-mac.sh", env=mac_env)
+            archive_name = os.environ.get("KITEBAR_ARCHIVE_NAME", "Kitebar-macOS-arm64.zip")
+            write_archive(OUT / archive_name, bundle, keep_parent=True)
         if ci:
             if windows:
                 # Both smoke and the later hosted hotkey test use this extraction.

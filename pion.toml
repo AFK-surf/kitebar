@@ -49,6 +49,8 @@ os = { std = true }
 svg = { workspace = true }
 
 [link.macos]
+# Avoid order-dependent Objective-C dispatch stubs in the Apple linker.
+flags = ["-Wl,-objc_stubs_small"]
 frameworks = [
   "Foundation",
   "Cocoa",
