@@ -483,3 +483,45 @@ test "panel model protects IME and focus when switching menus on both platforms"
     t.dispose()
   }
 }
+
+test "panel model disambiguates duplicate app names with concise path subtitles" {
+  let subtitle_of = fn(by_id : Map[String, Row], id : String) -> String {
+    match by_id.get(id) {
+      Some(r) => r.subtitle
+      None => "<missing>"
+    }
+  }
+  let (k_win, w_win) = demo_kite(Calls::new([]), mac=false)
+  k_win.apps.set([
+    ("Zen", "C:\\Users\\demo\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Zen.lnk"),
+    ("Zen", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Zen.lnk"),
+    ("Unique", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Unique.lnk"),
+    ("Tool", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Tools\\Tool.lnk"),
+    ("Tool", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Tools\\Tool2.lnk"),
+    ("StoreApp", "shell:AppsFolder\\Example.App_abc!App"),
+    ("StoreApp", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StoreApp.lnk"),
+  ])
+  let by_id_win : Map[String, Row] = Map::new()
+  for r in k_win.catalog.get().rows { by_id_win.set(r.id, r) }
+  debug_assert(subtitle_of(by_id_win, "app:C:\\Users\\demo\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Zen.lnk") == "用户开始菜单", "user start menu")
+  debug_assert(subtitle_of(by_id_win, "app:C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Zen.lnk") == "公共开始菜单", "common start menu")
+  debug_assert(subtitle_of(by_id_win, "app:C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Unique.lnk") == "", "unique app stays clean")
+  debug_assert(subtitle_of(by_id_win, "app:C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Tools\\Tool.lnk") == "公共开始菜单\\Tools\\Tool.lnk", "same folder appends filename")
+  debug_assert(subtitle_of(by_id_win, "app:C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Tools\\Tool2.lnk") == "公共开始菜单\\Tools\\Tool2.lnk", "same folder appends second filename")
+  debug_assert(subtitle_of(by_id_win, "app:shell:AppsFolder\\Example.App_abc!App") == "Example.App_abc!App", "store app id")
+  w_win.close()
+
+  let (k_mac, w_mac) = demo_kite(Calls::new([]), mac=true)
+  let home = k_mac.sys.home
+  k_mac.apps.set([
+    ("Notes", "/Applications/Notes.app"),
+    ("Notes", home + "/Applications/Notes.app"),
+    ("Solo", "/Applications/Solo.app"),
+  ])
+  let by_id_mac : Map[String, Row] = Map::new()
+  for r in k_mac.catalog.get().rows { by_id_mac.set(r.id, r) }
+  debug_assert(subtitle_of(by_id_mac, "app:/Applications/Notes.app") == "/Applications", "system applications")
+  debug_assert(subtitle_of(by_id_mac, "app:" + home + "/Applications/Notes.app") == "~/Applications", "user applications")
+  debug_assert(subtitle_of(by_id_mac, "app:/Applications/Solo.app") == "", "unique mac app stays clean")
+  w_mac.close()
+}

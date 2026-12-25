@@ -408,7 +408,8 @@ test "highlight gap in clipboard and quicklink results" {
         tap_row_edge(t, second, upper)
         if page == Page::Clips {
           let id = if upper { 9 } else { 8 }
-          debug_assert(has(calls.log, "put \{id} plain=false paste=true"), "clicked clip pasted")
+          debug_assert(cur(k) == "clip:\{id}", "clicked clip selected")
+          debug_assert(!has(calls.log, "put \{id} plain=false paste=true"), "clicked clip not pasted")
         } else {
           debug_assert(k.query.get() == (if upper { "g " } else { "bd " }), "clicked link trigger")
         }
@@ -1811,7 +1812,7 @@ test "hover preview updates clipboard detail without changing selection and rest
     t.key(ui::key_escape)
     t.frame(ms=16.0)
 
-    // 5. Enter still pastes selected row 0 while hovering row 1; clicking row 1 pastes row 1.
+    // 5. Enter still pastes selected row 0 while hovering row 1; clicking row 1 selects row 1 without pasting.
     hover_row(t, "会议纪要正文内容")
     debug_assert(t.find("备忘录").is_some() && k.selected.get() == 0, "hovering row 1 before Enter")
     t.key(ui::key_code_enter)
@@ -1825,7 +1826,11 @@ test "hover preview updates clipboard detail without changing selection and rest
     t.frame(ms=16.0)
     t.tap(r1.0 + r1.2 / 2.0, r1.1 + r1.3 / 2.0)
     t.frame(ms=16.0)
-    debug_assert(has(calls.log, "put 102 plain=false paste=true"), "click pastes clicked row 1")
+    debug_assert(k.selected.get() == 1 && cur(k) == "clip:102", "click selects clicked row 1")
+    debug_assert(!has(calls.log, "put 102 plain=false paste=true"), "click does not paste clicked row 1")
+    t.key(ui::key_code_enter)
+    t.frame(ms=16.0)
+    debug_assert(has(calls.log, "put 102 plain=false paste=true"), "Enter pastes selected row 1")
 
     // 6. Removing or filtering out the hovered item falls back to k.current().
     k.summon(Page::Clips)

@@ -572,12 +572,15 @@ fn list(v : view::View, k : Kite) -> Unit {
 fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
   let r = fn() { e.get().1 }
   let on = fn() { k.selected.get() == e.get().0 }
+  let clips_page = signals::untracked(fn() { k.page.get() == Page::Clips })
   // Keep the full 38-point hit target. Only the highlight is inset.
   rv.height(38.0).rigid().padding((0.0, 1.0, 0.0, 1.0))
     .says(fn() { Some(view::said(view::Role::Button, label=r().title, selected=on())) })
     .on_press(fn() {
       k.select(e.get().0)
-      k.choose("default")
+      if !clips_page {
+        k.choose("default")
+      }
     })
     .on_menu(fn(_m : view::Menu) { k.open_actions_for(e.get().0) })
   rv.reacts(fn() { r().image }, fn(key : String) { k.want_picture(key) })
@@ -617,7 +620,7 @@ fn row_content(rv : view::View, k : Kite, r : () -> Row) -> Unit {
           .ink(fn() { pal().ink })
       })
       if page == Page::Search {
-        line.show(fn() { r().subtitle != "" && (k.query.get() != "" || r().kind == "link") }, fn(s : view::View) {
+        line.show(fn() { r().subtitle != "" && (k.query.get() != "" || r().kind == "link" || r().kind == "app") }, fn(s : view::View) {
           s.shrink(100.0).min_width(0.0)
             .words(fn() { r().subtitle }, look=look(13.0, tabular=figures))
             .ellipsis_past(true).ink(fn() { pal().faint })
