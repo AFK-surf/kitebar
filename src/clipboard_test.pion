@@ -204,7 +204,7 @@ test "clipboard view holds the color card and information in place in both theme
   }
 }
 
-test "clicking a clipboard history row selects it without pasting" {
+test "clicking a clipboard history row selects it without pasting, and double-clicking pastes" {
   let calls = Calls::new([
     desktop::Clip::{ id: 1, text: "第一条", source: "记事本", image: false },
     desktop::Clip::{ id: 2, text: "第二条", source: "浏览器", image: false },
@@ -216,11 +216,31 @@ test "clicking a clipboard history row selects it without pasting" {
   debug_assert(cur(k) == "clip:1" && t.find("记事本").is_some(), "first row selected initially")
   t.click(view::Role::Button, label="第二条")
   t.frame(ms=16.0)
-  debug_assert(k.shown.get(), "panel remains open after click")
-  debug_assert(cur(k) == "clip:2" && t.find("浏览器").is_some(), "click selects the row and updates preview")
+  debug_assert(k.shown.get(), "panel remains open after single click")
+  debug_assert(cur(k) == "clip:2" && t.find("浏览器").is_some(), "single click selects the row and updates preview")
   for line in calls.log {
-    debug_assert(!line.starts_with("put "), "click must not paste")
+    debug_assert(!line.starts_with("put "), "single click must not paste")
   }
+  // Clicking a different row quickly does not trigger a paste.
+  k.click_row(0, now_ms=1000.0)
+  k.click_row(1, now_ms=1100.0)
+  debug_assert(k.shown.get() && cur(k) == "clip:2", "switching rows quickly never pastes")
+  // Clicking the same row again after >500ms only re-selects without pasting.
+  k.click_row(1, now_ms=1700.0)
+  debug_assert(k.shown.get(), "slow second click (>500ms) does not paste")
+  // Double-clicking the same row within 500ms pastes into the target app and dismisses.
+  k.click_row(1, now_ms=1900.0)
+  debug_assert(!k.shown.get(), "double click dismisses panel after pasting")
+  debug_assert(calls.log.contains("put 2 plain=false paste=true"), "double click pastes the selected clip")
+  // Also verify rapid UI double-click via view::on_press pastes cleanly.
+  k.summon(Page::Clips)
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="第一条")
+  t.frame(ms=16.0)
+  debug_assert(k.shown.get(), "first UI click only selects")
+  t.click(view::Role::Button, label="第一条")
+  t.frame(ms=16.0)
+  debug_assert(!k.shown.get() && calls.log.contains("put 1 plain=false paste=true"), "rapid UI double click pastes clip 1")
   w.close()
   t.dispose()
 }
