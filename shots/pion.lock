@@ -88,8 +88,8 @@ subdir = "packages/jpeg"
 [[package]]
 name = "keyring"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:keyring-v0.3.2"
-rev = "35bbf1d846ee0b55b90666a9085a73ea581b84f4"
+ref = "tag:keyring-v0.3.1"
+rev = "14d4f30247db3116d2683dc9f3402e6d0983d724"
 subdir = "packages/keyring"
 
 [[package]]
