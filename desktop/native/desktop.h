@@ -5,16 +5,24 @@
 #include <string.h>
 
 #ifdef _WIN32
+#define KB_PLATFORM_ID 1u
 #define kb_strdup _strdup
 static SRWLOCK mutex = SRWLOCK_INIT;
 static void lock_state(void) { AcquireSRWLockExclusive(&mutex); }
 static void unlock_state(void) { ReleaseSRWLockExclusive(&mutex); }
+static CONDITION_VARIABLE handoff_cv = CONDITION_VARIABLE_INIT;
+static void wait_handoff_locked(void) { SleepConditionVariableSRW(&handoff_cv, &mutex, INFINITE, 0); }
+static void wake_handoff_locked(void) { WakeAllConditionVariable(&handoff_cv); }
 #else
 #include <pthread.h>
+#define KB_PLATFORM_ID 0u
 #define kb_strdup strdup
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static void lock_state(void) { pthread_mutex_lock(&mutex); }
 static void unlock_state(void) { pthread_mutex_unlock(&mutex); }
+static pthread_cond_t handoff_cv = PTHREAD_COND_INITIALIZER;
+static void wait_handoff_locked(void) { pthread_cond_wait(&handoff_cv, &mutex); }
+static void wake_handoff_locked(void) { pthread_cond_broadcast(&handoff_cv); }
 #endif
 
 enum {
@@ -135,6 +143,33 @@ static size_t used;
 static int length, next_id, enabled;
 static uint64_t generation, seen;
 
+enum { KB_HANDOFF_CAP = 64 };
+static int handoff_mode;
+static int handoff_stopped;
+static uint64_t handoff_seq;
+static Clip *handoff_q[KB_HANDOFF_CAP];
+static int handoff_head, handoff_count;
+static int prepared_ticket_id, next_ticket_id;
+static Clip *prepared_clip;
+
+static void put_u32_le(unsigned char *p, uint32_t v) {
+  p[0] = (unsigned char)(v & 0xffu);
+  p[1] = (unsigned char)((v >> 8) & 0xffu);
+  p[2] = (unsigned char)((v >> 16) & 0xffu);
+  p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static uint32_t get_u32_le(const unsigned char *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static Blob *blob_alloc(size_t n) {
+  if (!n || n > (size_t)KB_MAX_HISTORY + (1u << 20)) return NULL;
+  Blob *b = malloc(sizeof(*b) + n);
+  if (b) b->size = (int)n;
+  return b;
+}
+
 // Match a whole-text PEM or OpenSSH private key block (leading/trailing whitespace allowed).
 // Never match arbitrary prefixes, entropy, JWTs or code snippets to avoid false positives.
 static int is_private_key_block(const char *s, size_t n) {
@@ -235,6 +270,24 @@ static void insert(Clip *c) {
     drop(c);
     return;
   }
+  if (handoff_mode) {
+    if (handoff_stopped) {
+      drop(c);
+      return;
+    }
+    if (handoff_count >= KB_HANDOFF_CAP) {
+      drop(handoff_q[handoff_head]);
+      handoff_q[handoff_head] = NULL;
+      handoff_head = (handoff_head + 1) % KB_HANDOFF_CAP;
+      --handoff_count;
+    }
+    int tail = (handoff_head + handoff_count) % KB_HANDOFF_CAP;
+    handoff_q[tail] = c;
+    ++handoff_count;
+    ++handoff_seq;
+    wake_handoff_locked();
+    return;
+  }
   for (int i = 0; i < length; ++i) {
     if (duplicate(c, history[i])) {
       c->id = history[i]->id;
@@ -318,13 +371,209 @@ void kb_delete(int id) {
     if (history[i]->id == id) { remove_at(i); break; }
   unlock_state();
 }
+static size_t payload_byte_size(Clip *c) {
+  size_t total = 16;
+  for (int i = 0; i < KB_FMT_FORMATS; ++i) total += 4 + (size_t)kb_size(c->parts[i]);
+  return total;
+}
+
+static void write_payload_bytes(unsigned char *out, Clip *c) {
+  memcpy(out, "KBPF", 4);
+  put_u32_le(out + 4, 1u);
+  put_u32_le(out + 8, KB_PLATFORM_ID);
+#ifdef _WIN32
+  put_u32_le(out + 12, c->dib_bytes > 0 ? (uint32_t)c->dib_bytes : 0u);
+#else
+  put_u32_le(out + 12, 0u);
+#endif
+  size_t off = 16;
+  for (int i = 0; i < KB_FMT_FORMATS; ++i) {
+    int n = kb_size(c->parts[i]);
+    put_u32_le(out + off, (uint32_t)n);
+    off += 4;
+    if (n > 0) {
+      memcpy(out + off, c->parts[i]->bytes, (size_t)n);
+      off += (size_t)n;
+    }
+  }
+}
+
+static Blob *serialize_payload(Clip *c) {
+  if (!c) return NULL;
+  size_t n = payload_byte_size(c);
+  Blob *b = blob_alloc(n);
+  if (!b) return NULL;
+  write_payload_bytes(b->bytes, c);
+  return b;
+}
+
+static Blob *serialize_captured_clip(Clip *c) {
+  if (!c) return NULL;
+  size_t text_len = strlen(c->text);
+  size_t src_len = strlen(c->source);
+  size_t thumb_len = (size_t)kb_size(c->thumb);
+  size_t pay_len = payload_byte_size(c);
+  size_t total = 28 + text_len + src_len + thumb_len + pay_len;
+  Blob *b = blob_alloc(total);
+  if (!b) return NULL;
+  unsigned char *p = b->bytes;
+  memcpy(p, "KBCP", 4);
+  put_u32_le(p + 4, 1u);
+  put_u32_le(p + 8, c->thumb ? 1u : 0u);
+  size_t off = 12;
+  put_u32_le(p + off, (uint32_t)text_len); off += 4;
+  if (text_len) { memcpy(p + off, c->text, text_len); off += text_len; }
+  put_u32_le(p + off, (uint32_t)src_len); off += 4;
+  if (src_len) { memcpy(p + off, c->source, src_len); off += src_len; }
+  put_u32_le(p + off, (uint32_t)thumb_len); off += 4;
+  if (thumb_len) { memcpy(p + off, c->thumb->bytes, thumb_len); off += thumb_len; }
+  put_u32_le(p + off, (uint32_t)pay_len); off += 4;
+  write_payload_bytes(p + off, c);
+  return b;
+}
+
+static Clip *deserialize_payload(const unsigned char *buf, size_t n, const unsigned char *thumb, size_t tn) {
+  if (!buf || n < 16 + KB_FMT_FORMATS * 4) return NULL;
+  if (memcmp(buf, "KBPF", 4) != 0) return NULL;
+  if (get_u32_le(buf + 4) != 1u || get_u32_le(buf + 8) != KB_PLATFORM_ID) return NULL;
+  uint32_t dib = get_u32_le(buf + 12);
+  if (dib > KB_MAX_HISTORY) return NULL;
+  Clip *c = new_clip(NULL);
+  if (!c) return NULL;
+  size_t off = 16;
+  for (int i = 0; i < KB_FMT_FORMATS; ++i) {
+    if (off + 4 > n) { drop(c); return NULL; }
+    uint32_t len = get_u32_le(buf + off);
+    off += 4;
+    if (len > n - off) { drop(c); return NULL; }
+    if (len > 0) {
+      if (!add_part(c, i, buf + off, (size_t)len)) { drop(c); return NULL; }
+      off += (size_t)len;
+    }
+  }
+  if (off != n) { drop(c); return NULL; }
+#ifdef _WIN32
+  if (dib > 0 && c->parts[KB_FMT_BITMAP]) c->dib_bytes = (int)dib;
+#else
+  if (dib > 0) { drop(c); return NULL; }
+#endif
+  if (thumb && tn > 0) {
+    if (tn > KB_MAX_PREVIEW) { drop(c); return NULL; }
+    c->thumb = blob(thumb, tn);
+    if (!c->thumb) { drop(c); return NULL; }
+  }
+  if (!c->parts[KB_FMT_TEXT] && !c->parts[KB_FMT_PNG] && !c->parts[KB_FMT_BITMAP] && !c->thumb) {
+    drop(c);
+    return NULL;
+  }
+  return c;
+}
+
+void kb_set_handoff(int on) {
+  lock_state();
+  handoff_mode = !!on;
+  if (handoff_mode) {
+    handoff_stopped = 0;
+  } else {
+    while (handoff_count > 0) {
+      drop(handoff_q[handoff_head]);
+      handoff_q[handoff_head] = NULL;
+      handoff_head = (handoff_head + 1) % KB_HANDOFF_CAP;
+      --handoff_count;
+    }
+  }
+  unlock_state();
+}
+
+void kb_stop_clip_handoff(void) {
+  lock_state();
+  handoff_stopped = 1;
+  wake_handoff_locked();
+  unlock_state();
+}
+
+int64_t kb_wait_clip_event(int64_t seen_seq) {
+  lock_state();
+  while ((uint64_t)seen_seq == handoff_seq && !handoff_stopped) {
+    wait_handoff_locked();
+  }
+  int64_t out = ((uint64_t)seen_seq != handoff_seq) ? (int64_t)handoff_seq : 0;
+  unlock_state();
+  return out;
+}
+
+Blob *kb_take_captured_clip(void) {
+  lock_state();
+  Clip *c = NULL;
+  if (handoff_count > 0) {
+    c = handoff_q[handoff_head];
+    handoff_q[handoff_head] = NULL;
+    handoff_head = (handoff_head + 1) % KB_HANDOFF_CAP;
+    --handoff_count;
+  }
+  unlock_state();
+  if (!c) return NULL;
+  Blob *b = serialize_captured_clip(c);
+  drop(c);
+  return b;
+}
+
+int kb_prepare_clip(const unsigned char *payload, int n, const unsigned char *thumb, int tn) {
+  if (!payload || n <= 0) return 0;
+  Clip *c = deserialize_payload(payload, (size_t)n, thumb, tn > 0 ? (size_t)tn : 0);
+  if (!c) return 0;
+  lock_state();
+  Clip *old = prepared_clip;
+  if (next_ticket_id == INT32_MAX) next_ticket_id = 0;
+  int tid = ++next_ticket_id;
+  prepared_ticket_id = tid;
+  prepared_clip = c;
+  unlock_state();
+  drop(old);
+  return tid;
+}
+
+void kb_discard_ticket(int ticket_id) {
+  lock_state();
+  Clip *old = NULL;
+  if (prepared_clip && (ticket_id <= 0 || prepared_ticket_id == ticket_id)) {
+    old = prepared_clip;
+    prepared_clip = NULL;
+    prepared_ticket_id = 0;
+  }
+  unlock_state();
+  drop(old);
+}
+
+static Clip *take_prepared_ticket(int ticket_id) {
+  lock_state();
+  Clip *c = NULL;
+  if (ticket_id > 0 && prepared_clip && prepared_ticket_id == ticket_id) {
+    c = prepared_clip;
+    prepared_clip = NULL;
+    prepared_ticket_id = 0;
+  }
+  unlock_state();
+  return c;
+}
+
 static void clear_history(uint64_t current) {
   cancel_paste();
   lock_state();
   ++generation;
   if (current) seen = current;
   while (length) remove_at(length - 1);
+  while (handoff_count > 0) {
+    drop(handoff_q[handoff_head]);
+    handoff_q[handoff_head] = NULL;
+    handoff_head = (handoff_head + 1) % KB_HANDOFF_CAP;
+    --handoff_count;
+  }
+  Clip *old_ticket = prepared_clip;
+  prepared_clip = NULL;
+  prepared_ticket_id = 0;
   unlock_state();
+  drop(old_ticket);
 }
 
 // Main-thread only. Once the target is seen, a move away (even back to

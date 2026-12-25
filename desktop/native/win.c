@@ -1107,6 +1107,27 @@ int kb_put(int id, int plain, int paste) {
   return result;
 }
 
+int kb_put_ticket(int ticket_id, int plain, int paste) {
+  Target before = target;
+  cancel_paste();
+  Clip *c = take_prepared_ticket(ticket_id);
+  int result = c ? restore(c, plain, paste, before) : 0;
+  drop(c);
+  return result;
+}
+
+Blob *kb_encode_text_payload(const char *s, int n) {
+  if (!s || n <= 0 || n > KB_MAX_ENTRY || memchr(s, 0, n)) return NULL;
+  wchar_t *text = wide(s, n);
+  if (!text) return NULL;
+  Clip *c = new_clip(NULL);
+  Blob *out = (c && add_part(c, KB_FMT_TEXT, text, (wcslen(text) + 1) * sizeof(wchar_t)))
+              ? serialize_payload(c) : NULL;
+  free(text);
+  drop(c);
+  return out;
+}
+
 int kb_copy_text(const char *s, int n) {
   cancel_paste();
   if (!s || n <= 0 || n > KB_MAX_ENTRY || memchr(s, 0, n)) return 0;
@@ -1289,6 +1310,21 @@ int kb_open_clip_image(int id) {
   wchar_t path[MAX_PATH] = {0};
   int wrote = write_clip_image(c, path, MAX_PATH);
   release_clip(c);
+  if (!wrote) return 0;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  INT_PTR result = (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+  if (SUCCEEDED(hr)) CoUninitialize();
+  return result > 32 ? 1 : 0;
+}
+
+int kb_open_clip_payload(int clip_id, const unsigned char *payload, int n, const unsigned char *thumb, int tn) {
+  if (!payload || n <= 0) return 0;
+  Clip *c = deserialize_payload(payload, (size_t)n, thumb, tn > 0 ? (size_t)tn : 0);
+  if (!c) return 0;
+  c->id = clip_id > 0 ? clip_id : 1;
+  wchar_t path[MAX_PATH] = {0};
+  int wrote = write_clip_image(c, path, MAX_PATH);
+  drop(c);
   if (!wrote) return 0;
   HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
   INT_PTR result = (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);

@@ -19,15 +19,22 @@ pub fn main(world : World) -> Int {
   }
   scope(world, fn(s : Scope) -> Unit {
     let worker = start_worker(world, s, data_root)
+    let storage_worker = start_storage_worker(world, s, data_root)
+    let capture_worker = start_clip_capture_worker(s)
     let timer = start_worker(world, s, data_root)
     let updater_worker = start_worker(world, s, data_root)
     let update_timer = start_worker(world, s, data_root)
     let update_sched = start_worker(world, s, data_root)
-    run_app(worker, timer, updater_worker, update_timer, update_sched, home)
+    run_app(worker, storage_worker, capture_worker, timer, updater_worker, update_timer, update_sched, home)
+    desktop::monitor(false) |> ignore
+    desktop::stop_clip_handoff()
+    capture_worker.close()
+    storage_worker.send(Cmd::FlushClips) |> ignore
     update_sched.close()
     update_timer.close()
     updater_worker.close()
     timer.close()
+    storage_worker.close()
     worker.close()
   })
   0
@@ -109,6 +116,9 @@ fn native_sys(home : String) -> Sys {
     delete_clip: fn(id) { desktop::delete_clip(id) },
     clear_clips: fn() { desktop::clear_clips() },
     put_clip: fn(id, plain, paste) { desktop::put_clip(id, plain, paste) },
+    put_ticket: fn(tid, plain, paste) { desktop::put_ticket(tid, plain, paste) },
+    discard_ticket: fn(tid) { desktop::discard_ticket(tid) },
+    persistent_clips: true,
     show_panel: fn() { show_panel() },
     hide_panel: fn() {
       if panel_wid.v > 0 {
@@ -205,6 +215,8 @@ fn install_window_tree(k : Kite) -> Unit {
 
 fn run_app(
   worker : ui::Worker[Cmd, Ev],
+  storage_worker : ui::Worker[Cmd, Ev],
+  capture_worker : ui::Worker[Cmd, Ev],
   timer : ui::Worker[Cmd, Ev],
   updater_worker : ui::Worker[Cmd, Ev],
   update_timer : ui::Worker[Cmd, Ev],
@@ -215,7 +227,16 @@ fn run_app(
   if desktop::take_legacy_run_entry() && !hostapi::auto_launch() {
     hostapi::set_auto_launch(true) |> ignore
   }
-  let k = bind_workers(native_sys(home), worker, timer, updater_worker, update_timer, update_sched)
+  let k = bind_workers(
+    native_sys(home),
+    worker,
+    timer,
+    updater_worker,
+    update_timer,
+    update_sched,
+    storage_worker=Some(storage_worker),
+    capture_worker=Some(capture_worker),
+  )
   ui::on_message("invar.hotkey", fn(json : String, _b : Option[Bytes]) {
     match hotkey_id(json) {
       "launcher" => k.summon(Page::Search)
@@ -256,7 +277,8 @@ fn run_app(
   })
   hostapi::set_dock_visible(false)
   hostapi::menu_setup(tray_menu(k.sys.mac))
-  worker.send(Cmd::LoadSettings) |> ignore
+  capture_worker.send(Cmd::WatchClips) |> ignore
+  storage_worker.send(Cmd::LoadSettings) |> ignore
   k.start_apps_load()
   // Launch once after the first host window exists. show_panel also creates
   // the panel again on demand after the OS closes it.

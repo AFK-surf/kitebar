@@ -641,7 +641,7 @@ fn row_content(rv : view::View, k : Kite, r : () -> Row) -> Unit {
       tag.rigid().words(fn() { r().tag }, look=look(13.0)).ink(fn() { pal().muted })
     })
   } else if page == Page::Clips {
-    rv.show(fn() { r().id.starts_with("pin:") }, fn(pin_tag : view::View) {
+    rv.show(fn() { r().id.starts_with("pin:") || r().tag == "置顶" }, fn(pin_tag : view::View) {
       pin_tag.rigid().words("置顶", look=look(11.0, weight=500)).ink(fn() { pal().accent })
     }, at_once=true)
   }
@@ -726,7 +726,7 @@ fn clips_off(v : view::View, k : Kite) -> Unit {
   })
   v.box(fn(w : view::View) {
     w.words(
-      "普通历史仅存内存，最多保留 100 条，关闭或退出时清空；主动置顶的文本条目会持久保存。",
+      "开启后本地加密持久化保存剪贴板历史（默认保留 3 个月，置顶条目永不过期），自动忽略密码管理器与私钥。",
       look=view::WordsLook::of(13.0, wrap=true, line=20.0),
     ).words_centered(true).ink(fn() { pal().muted })
   })

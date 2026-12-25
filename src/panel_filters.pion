@@ -155,7 +155,7 @@ fn link_catalog(links : Array[Link], kind : String) -> Catalog {
       items.push(engine::item(row.id, l.name, l.url, "link", [l.trigger], 0, 0))
     }
   }
-  Catalog::{ items, rows, initial: [], favorite_count: 0 }
+  Catalog::{ items, rows, initial: [], favorite_count: 0, clip_cache: Map::new() }
 }
 
 fn link_rows(c : Catalog, q : String) -> Array[Row] {

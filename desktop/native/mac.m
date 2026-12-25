@@ -652,6 +652,27 @@ int kb_put(int id, int plain, int paste) {
   return result;
 }
 
+int kb_put_ticket(int ticket_id, int plain, int paste) {
+  @autoreleasepool {
+    if (attempt.written) cancel_paste();
+    Clip *c = take_prepared_ticket(ticket_id);
+    int result = c ? restore(NSPasteboard.generalPasteboard, c, plain, paste) : 0;
+    drop(c);
+    if (result != 3) cancel_paste();
+    return result;
+  }
+}
+
+Blob *kb_encode_text_payload(const char *s, int n) {
+  @autoreleasepool {
+    if (!s || n <= 0 || n > KB_MAX_ENTRY || memchr(s, 0, n) || !utf8(s, n)) return NULL;
+    Clip *c = new_clip(NULL);
+    Blob *out = (c && add_part(c, KB_FMT_TEXT, s, (size_t)n)) ? serialize_payload(c) : NULL;
+    drop(c);
+    return out;
+  }
+}
+
 static int copy_text(NSPasteboard *pb, const char *s, int n) {
   cancel_paste();
   if (!s || n <= 0 || n > KB_MAX_ENTRY || memchr(s, 0, n) || !utf8(s, n)) return 0;
@@ -775,6 +796,19 @@ int kb_open_clip_image(int id) {
     if (!c) return 0;
     NSString *path = write_clip_image(c);
     release_clip(c);
+    if (!path.length) return 0;
+    return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]] ? 1 : 0;
+  }
+}
+
+int kb_open_clip_payload(int clip_id, const unsigned char *payload, int n, const unsigned char *thumb, int tn) {
+  @autoreleasepool {
+    if (!payload || n <= 0) return 0;
+    Clip *c = deserialize_payload(payload, (size_t)n, thumb, tn > 0 ? (size_t)tn : 0);
+    if (!c) return 0;
+    c->id = clip_id > 0 ? clip_id : 1;
+    NSString *path = write_clip_image(c);
+    drop(c);
     if (!path.length) return 0;
     return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]] ? 1 : 0;
   }

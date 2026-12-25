@@ -309,19 +309,67 @@ fn settings_appearance(group : view::View, k : Kite) -> Unit {
 }
 
 fn settings_history(group : view::View, k : Kite) -> Unit {
-  group.row(true).rigid().padding((12.0, 9.0, 12.0, 9.0)).gap(12.0)
-    .radius(r_card).ground(fn() { pal().tile }).align_items(view::Along::Start)
-  group.box(fn(text : view::View) {
-    text.fill().gap(4.0)
-    text.box(fn(t : view::View) {
-      t.words("记录剪贴板历史", look=look(13.0)).ink(fn() { pal().ink })
+  group.rigid().padding((12.0, 2.0, 12.0, 2.0)).radius(r_card).ground(fn() { pal().tile })
+  group.box(fn(top : view::View) {
+    top.row(true).rigid().padding((0.0, 7.0, 0.0, 7.0)).gap(12.0).align_items(view::Along::Start)
+    top.box(fn(text : view::View) {
+      text.fill().min_width(0.0).gap(4.0)
+      text.box(fn(t : view::View) {
+        t.words("记录剪贴板历史", look=look(13.0)).ink(fn() { pal().ink })
+      })
+      text.box(fn(t : view::View) {
+        t.words("本地加密持久化保存，自动过滤密码管理器与私钥；置顶条目永不过期。", look=look(12.0)).ink(fn() { pal().faint })
+      })
     })
-    text.box(fn(t : view::View) {
-      t.words("普通历史仅存内存，关闭或退出清空；主动置顶文本会持久保存。", look=look(12.0)).ink(fn() { pal().faint })
+    switch(top, "记录剪贴板历史", fn() { k.settings.get().clip_on }, fn() {
+      if k.settings.get().clip_on { k.disable_clips() } else { k.enable_clips() }
     })
   })
-  switch(group, "记录剪贴板历史", fn() { k.settings.get().clip_on }, fn() {
-    if k.settings.get().clip_on { k.disable_clips() } else { k.enable_clips() }
+  group.box(fn(line : view::View) { line.height(1.0).ground(fn() { pal().line }) })
+  group.box(fn(ret : view::View) {
+    ret.row(true).rigid().padding((0.0, 7.0, 0.0, 7.0)).gap(12.0).align_items(view::Along::Middle)
+    ret.box(fn(text : view::View) {
+      text.fill().min_width(0.0).gap(4.0)
+      text.box(fn(t : view::View) {
+        t.words("历史保留期限", look=look(13.0)).ink(fn() { pal().ink })
+      })
+      text.box(fn(t : view::View) {
+        t.words("不限条数，仅按时间清理未置顶历史。", look=look(12.0)).ink(fn() { pal().faint })
+      })
+    })
+    ret.box(fn(seg : view::View) {
+      seg.row(true).rigid().padding((2.0, 2.0, 2.0, 2.0)).gap(2.0)
+        .radius(r_control).ground(fn() { pal().cap })
+      for opt in [("7d", "7 天"), ("30d", "30 天"), ("3m", "3 个月"), ("forever", "永久")] {
+        let (mode, label) = opt
+        seg.box(fn(b : view::View) {
+          let active = fn() { k.settings.get().clip_retention == mode }
+          b.height(24.0).rigid().padding((8.0, 0.0, 8.0, 0.0)).radius(r_badge)
+            .lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+            .ground(fn() {
+              if active() {
+                pal().surface_raised
+              } else if b.pressed() {
+                pal().pressed
+              } else if b.pointed() {
+                pal().hover
+              } else {
+                0L
+              }
+            })
+            .edge(fn() { (1.0, if active() { pal().cap_edge } else { 0L }) })
+            .inset_shadows(fn() { if active() { top_light() } else { [] } })
+            .says(fn() {
+              Some(view::said(view::Role::Radio, label=label, check=if active() { view::Check::On } else { view::Check::Off }))
+            })
+            .focusable(true).focus_ring_theme()
+            .on_press(fn() { k.set_clip_retention(mode) })
+          b.box(fn(w : view::View) {
+            w.words(label, look=look(12.0, weight=500)).ink(fn() { if active() { pal().ink } else { pal().muted } })
+          })
+        })
+      }
+    })
   })
 }
 

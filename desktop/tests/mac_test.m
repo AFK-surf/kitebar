@@ -321,6 +321,31 @@ int main(int argc, const char *argv[]) {
       cache_front_name(nil);
       puts("sensitive filtering passed");
     }
+    {
+      // Stateless handoff queue + KBPF payload encode + one-shot restore ticket roundtrip.
+      NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+      kb_clear();
+      kb_set_handoff(1);
+      reset_monitor(1, pb.changeCount);
+      [pb clearContents];
+      assert([pb setString:@"handoff-alpha" forType:NSPasteboardTypeString]);
+      observe(pb, @"Notes");
+      assert(length == 0);
+      Blob *env = kb_take_captured_clip();
+      assert(env && env->size > 28 && memcmp(env->bytes, "KBCP", 4) == 0);
+      kb_free(env);
+      assert(kb_take_captured_clip() == NULL);
+      Blob *encoded = kb_encode_text_payload("migrated-pin", 12);
+      assert(encoded && encoded->size > 16 && memcmp(encoded->bytes, "KBPF", 4) == 0);
+      int tid = kb_prepare_clip(encoded->bytes, encoded->size, NULL, 0);
+      assert(tid > 0);
+      kb_discard_ticket(tid);
+      assert(kb_put_ticket(tid, 0, 0) == 0);
+      kb_free(encoded);
+      kb_set_handoff(0);
+      kb_clear();
+      puts("stateless handoff and one-shot ticket passed");
+    }
     puts("no legacy launch-at-login entry, timestamp, folder paths and invalid targets passed");
   }
   return 0;

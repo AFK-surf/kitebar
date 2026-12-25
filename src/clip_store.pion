@@ -1,0 +1,1226 @@
+// Persistent encrypted clipboard history engine (Architecture B):
+// - Unlimited item count, time-based retention (default 3m; 7d / 30d / 3m / forever; pinned never expire).
+// - Unified `clips` table in `kitebar.db` for both normal and pinned clips (including images & >4 KiB text).
+// - Non-image payloads <= 64 KiB encrypted in `clip_small_payload`; images and > 64 KiB payloads in
+//   atomic `clips/<rand>.enc` files; 256px thumbnails in `clips/<rand>.thumb.enc` (lazy loaded).
+// - Single-writer `ClipStore` lives exclusively on the dedicated storage worker thread.
+
+import "desktop"
+import "fs"
+import "rand"
+import "sqlite"
+
+pub let CLIP_SMALL_THRESHOLD : Int = 65536
+
+pub let CLIP_MAX_BLOB_BYTES : Int = 34603008
+
+pub let CLIPS_SUBDIR : String = "clips"
+
+pub struct ClipRecord {
+  pub id : Int
+  pub text : String
+  pub source : String
+  pub image : Bool
+  pub pinned : Bool
+  pub copied_at : Int64
+  pub pinned_at : Int64
+}
+
+pub struct ParsedCapture {
+  pub has_image : Bool
+  pub text : String
+  pub source : String
+  pub thumb : Bytes
+  pub payload : Bytes
+}
+
+fn read_u32_le(b : Bytes, off : Int) -> Int {
+  (b[off].to_int() & 255) |
+  ((b[off + 1].to_int() & 255) << 8) |
+  ((b[off + 2].to_int() & 255) << 16) |
+  ((b[off + 3].to_int() & 255) << 24)
+}
+
+fn write_u32_le(out : Bytes, off : Int, v : Int) -> Unit {
+  out[off] = (v & 255).to_byte()
+  out[off + 1] = ((v >> 8) & 255).to_byte()
+  out[off + 2] = ((v >> 16) & 255).to_byte()
+  out[off + 3] = ((v >> 24) & 255).to_byte()
+}
+
+fn parse_int64_str(s : String) -> Int64 {
+  if s == "" {
+    return 0L
+  }
+  let mut neg = false
+  let mut i = 0
+  if s.code_unit_at(0) == 45 {
+    neg = true
+    i = 1
+  }
+  let mut v = 0L
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return 0L
+    }
+    v = v * 10L + (c - 48).to_int64()
+    i += 1
+  }
+  if neg { -v } else { v }
+}
+
+pub fn clip_kind_raw(text : String, image : Bool) -> String {
+  if image {
+    "image"
+  } else {
+    clip_kind(desktop::Clip::{ id: 0, text, source: "", image: false })
+  }
+}
+
+/// Parse a native `KBCP` capture envelope produced by `desktop::take_captured_clip()`.
+pub fn parse_capture_envelope(raw : Bytes) -> Option[ParsedCapture] {
+  let n = raw.length()
+  if n < 28 {
+    return None
+  }
+  if (raw[0].to_int() & 255) != 75 || (raw[1].to_int() & 255) != 66 ||
+     (raw[2].to_int() & 255) != 67 || (raw[3].to_int() & 255) != 80 {
+    return None
+  }
+  let ver = read_u32_le(raw, 4)
+  if ver != 1 {
+    return None
+  }
+  let flags = read_u32_le(raw, 8)
+  let mut off = 12
+  if off + 4 > n { return None }
+  let text_len = read_u32_le(raw, off)
+  off += 4
+  if text_len < 0 || text_len > n - off { return None }
+  let text = if text_len > 0 { raw.slice(off, off + text_len).to_string() } else { "" }
+  off += text_len
+
+  if off + 4 > n { return None }
+  let src_len = read_u32_le(raw, off)
+  off += 4
+  if src_len < 0 || src_len > n - off { return None }
+  let source = if src_len > 0 { raw.slice(off, off + src_len).to_string() } else { "" }
+  off += src_len
+
+  if off + 4 > n { return None }
+  let thumb_len = read_u32_le(raw, off)
+  off += 4
+  if thumb_len < 0 || thumb_len > n - off { return None }
+  let thumb = if thumb_len > 0 { raw.slice(off, off + thumb_len) } else { Bytes::new(0) }
+  off += thumb_len
+
+  if off + 4 > n { return None }
+  let pay_len = read_u32_le(raw, off)
+  off += 4
+  if pay_len <= 0 || pay_len > n - off { return None }
+  let payload = raw.slice(off, off + pay_len)
+  off += pay_len
+  if off != n {
+    return None
+  }
+  Some(ParsedCapture::{ has_image: (flags & 1) != 0, text, source, thumb, payload })
+}
+
+/// Build a synthetic `KBCP` envelope (for tests and legacy pin migration).
+pub fn build_capture_envelope(has_image : Bool, text : String, source : String, thumb : Bytes, payload : Bytes) -> Bytes {
+  let tb = text.to_bytes()
+  let sb = source.to_bytes()
+  let total = 28 + tb.length() + sb.length() + thumb.length() + payload.length()
+  let out = Bytes::new(total)
+  out[0] = 75.to_byte()
+  out[1] = 66.to_byte()
+  out[2] = 67.to_byte()
+  out[3] = 80.to_byte()
+  write_u32_le(out, 4, 1)
+  write_u32_le(out, 8, if has_image { 1 } else { 0 })
+  let mut off = 12
+  write_u32_le(out, off, tb.length()); off += 4
+  for i in 0..<tb.length() { out[off + i] = tb[i] }
+  off += tb.length()
+  write_u32_le(out, off, sb.length()); off += 4
+  for i in 0..<sb.length() { out[off + i] = sb[i] }
+  off += sb.length()
+  write_u32_le(out, off, thumb.length()); off += 4
+  for i in 0..<thumb.length() { out[off + i] = thumb[i] }
+  off += thumb.length()
+  write_u32_le(out, off, payload.length()); off += 4
+  for i in 0..<payload.length() { out[off + i] = payload[i] }
+  out
+}
+
+/// Fast length-prefixed serialization of `Array[ClipRecord]` into one immutable String for worker→UI transfer.
+pub fn encode_clip_records(records : Array[ClipRecord]) -> String {
+  let sb = StringBuilder::new()
+  for r in records {
+    let img = if r.image { 1 } else { 0 }
+    sb.write_string("\{r.id}|\{r.copied_at}|\{r.pinned_at}|\{img}|\{r.text.length()}|\{r.source.length()}\n")
+    sb.write_string(r.text)
+    sb.write_string(r.source)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
+  let out : Array[ClipRecord] = []
+  let n = wire.length()
+  let mut pos = 0
+  while pos < n {
+    let mut nl = pos
+    while nl < n && wire.code_unit_at(nl) != 10 {
+      nl += 1
+    }
+    if nl >= n {
+      break
+    }
+    let header = wire.slice(pos, nl)
+    pos = nl + 1
+    let parts = header.split("|")
+    if parts.length() != 6 {
+      break
+    }
+    let id = parse_int64_str(parts[0]).to_int()
+    let copied_at = parse_int64_str(parts[1])
+    let pinned_at = parse_int64_str(parts[2])
+    let image = parts[3] == "1"
+    let tlen = parse_int64_str(parts[4]).to_int()
+    let slen = parse_int64_str(parts[5]).to_int()
+    if tlen < 0 || slen < 0 || pos + tlen + slen > n {
+      break
+    }
+    let text = if tlen > 0 { wire.slice(pos, pos + tlen) } else { "" }
+    pos += tlen
+    let source = if slen > 0 { wire.slice(pos, pos + slen) } else { "" }
+    pos += slen
+    if pos < n && wire.code_unit_at(pos) == 10 {
+      pos += 1
+    }
+    out.push(ClipRecord::{
+      id,
+      text,
+      source,
+      image,
+      pinned: pinned_at > 0L,
+      copied_at,
+      pinned_at,
+    })
+  }
+  out
+}
+
+fn hex_nibble(v : Int) -> Byte {
+  let x = v & 15
+  if x < 10 { (48 + x).to_byte() } else { (87 + x).to_byte() }
+}
+
+fn random_hex_name(world : World, suffix : String) -> Option[String] {
+  let raw = match rand::random_bytes(world, 16) {
+    Ok(b) if b.length() == 16 => b
+    _ => return None
+  }
+  let hex = Bytes::new(32)
+  for i in 0..<16 {
+    let v = raw[i].to_int() & 255
+    hex[i * 2] = hex_nibble(v >> 4)
+    hex[i * 2 + 1] = hex_nibble(v & 15)
+  }
+  Some(hex.to_string() + suffix)
+}
+
+fn ensure_clips_dir(world : World, data_root : String) -> Option[String] {
+  if !ensure_data_dir(world, data_root) {
+    return None
+  }
+  let dir = fs::join(data_root, CLIPS_SUBDIR)
+  match fs::create_dir_mode(world, dir, 448) {
+    Ok(_) => ()
+    Err(_) => return None
+  }
+  match is_dir(world, dir) {
+    Ok(true) => ()
+    _ => return None
+  }
+  if !fs::is_windows() {
+    fs::set_permissions(world, dir, 448) |> ignore
+  }
+  Some(dir)
+}
+
+fn write_ext_blob(world : World, data_root : String, key : Bytes, rel_name : String, plain : Bytes) -> Result[Unit, String] {
+  let dir = match ensure_clips_dir(world, data_root) {
+    Some(d) => d
+    None => return Err("clips dir unavailable")
+  }
+  let aad = "kitebar:blob:v1:\{rel_name}".to_bytes()
+  let sealed = match seal_clip_data(world, key, aad, plain) {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  let path = fs::join(dir, rel_name)
+  match fs::write_atomic(world, path, sealed) {
+    Ok(_) => ()
+    Err(_) => return Err("write_atomic failed")
+  }
+  if !fs::is_windows() {
+    fs::set_permissions(world, path, 384) |> ignore
+  }
+  Ok(())
+}
+
+fn read_ext_blob(world : World, data_root : String, key : Bytes, rel_name : String) -> Option[Bytes] {
+  if rel_name == "" || rel_name.contains("/") || rel_name.contains("\\") || rel_name.contains("..") {
+    return None
+  }
+  let path = fs::join(fs::join(data_root, CLIPS_SUBDIR), rel_name)
+  let f = match fs::open_read_nofollow(world, path) {
+    Ok(f) => f
+    Err(_) => return None
+  }
+  let raw = match fs::file_metadata(world, f) {
+    Ok(m) =>
+      match m.kind {
+        fs::FileKind::File if m.size >= 40L && m.size <= CLIP_MAX_BLOB_BYTES.to_int64() =>
+          read_bytes(world, f, m.size.to_int())
+        _ => None
+      }
+    Err(_) => None
+  }
+  fs::close(world, f) |> ignore
+  match raw {
+    Some(sealed) =>
+      match open_clip_data(key, "kitebar:blob:v1:\{rel_name}".to_bytes(), sealed) {
+        Ok(plain) => Some(plain)
+        Err(_) => None
+      }
+    None => None
+  }
+}
+
+fn remove_ext_file(world : World, data_root : String, rel_name : String) -> Bool {
+  if rel_name == "" || rel_name.contains("/") || rel_name.contains("\\") || rel_name.contains("..") {
+    return true
+  }
+  let path = fs::join(fs::join(data_root, CLIPS_SUBDIR), rel_name)
+  match fs::remove_file(world, path) {
+    Ok(_) => true
+    Err(e) => not_found(e)
+  }
+}
+
+fn seal_meta(world : World, key : Bytes, id : Int, text : String, source : String) -> Result[Bytes, String] {
+  let tb = text.to_bytes()
+  let sb = source.to_bytes()
+  let plain = Bytes::new(8 + tb.length() + sb.length())
+  write_u32_le(plain, 0, tb.length())
+  for i in 0..<tb.length() { plain[4 + i] = tb[i] }
+  write_u32_le(plain, 4 + tb.length(), sb.length())
+  for i in 0..<sb.length() { plain[8 + tb.length() + i] = sb[i] }
+  seal_clip_data(world, key, "kitebar:meta:v1:\{id}".to_bytes(), plain)
+}
+
+fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String)] {
+  let plain = match open_clip_data(key, "kitebar:meta:v1:\{id}".to_bytes(), sealed) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let n = plain.length()
+  if n < 8 {
+    return None
+  }
+  let tlen = read_u32_le(plain, 0)
+  if tlen < 0 || 4 + tlen + 4 > n {
+    return None
+  }
+  let slen = read_u32_le(plain, 4 + tlen)
+  if slen < 0 || 8 + tlen + slen != n {
+    return None
+  }
+  let text = if tlen > 0 { plain.slice(4, 4 + tlen).to_string() } else { "" }
+  let source = if slen > 0 { plain.slice(8 + tlen, n).to_string() } else { "" }
+  Some((text, source))
+}
+
+fn drain_pending_deletes(world : World, db : sqlite::Db, data_root : String) -> Unit {
+  let paths : Array[String] = []
+  match db.prepare("SELECT rel_path FROM pending_deletes") {
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) =>
+            match st.column_text(0) {
+              Ok(p) => paths.push(p)
+              Err(_) => ()
+            }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return
+  }
+  if paths.length() == 0 {
+    return
+  }
+  let done : Array[String] = []
+  for p in paths {
+    if remove_ext_file(world, data_root, p) {
+      done.push(p)
+    }
+  }
+  if done.length() == 0 {
+    return
+  }
+  db.transaction(fn(d : sqlite::Db) {
+    let del = d.prepare("DELETE FROM pending_deletes WHERE rel_path = ?1")?
+    for p in done {
+      del.reset()?
+      del.clear_bindings()?
+      del.bind_text(1, p)?
+      let _ = del.step()?
+    }
+    del.finalize()
+  }) |> ignore
+}
+
+/// Only called after `kitebar.db` has opened cleanly. Removes orphan `.enc` files in `clips/`
+/// that are referenced by neither `clips` nor `pending_deletes`.
+fn sweep_orphan_files(world : World, db : sqlite::Db, data_root : String) -> Unit {
+  let dir = fs::join(data_root, CLIPS_SUBDIR)
+  let entries = match fs::read_dir(world, dir) {
+    Ok(xs) => xs
+    Err(_) => return
+  }
+  if entries.length() == 0 {
+    return
+  }
+  let live : Map[String, Bool] = Map::new()
+  match db.prepare("SELECT COALESCE(payload_ext, ''), COALESCE(thumb_ext, '') FROM clips") {
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) => {
+            match st.column_text(0) {
+              Ok(p) if p != "" => live.set(p, true)
+              _ => ()
+            }
+            match st.column_text(1) {
+              Ok(p) if p != "" => live.set(p, true)
+              _ => ()
+            }
+          }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return
+  }
+  match db.prepare("SELECT rel_path FROM pending_deletes") {
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) =>
+            match st.column_text(0) {
+              Ok(p) if p != "" => live.set(p, true)
+              _ => ()
+            }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return
+  }
+  for e in entries {
+    match e.kind {
+      fs::FileKind::File if e.name.ends_with(".enc") && !live.contains(e.name) =>
+        fs::remove_file(world, fs::join(dir, e.name)) |> ignore
+      _ => ()
+    }
+  }
+}
+
+pub struct ClipStore {
+  data_root : String
+  file_only_key : Bool
+  mut db : Option[sqlite::Db]
+  mut key : Option[Bytes]
+  mut key_failed : Bool
+  mut swept : Bool
+}
+
+pub fn ClipStore::new(data_root : String, file_only_key~ : Bool = false) -> ClipStore {
+  ClipStore::{
+    data_root,
+    file_only_key,
+    db: None,
+    key: None,
+    key_failed: false,
+    swept: false,
+  }
+}
+
+pub fn ClipStore::close(self : ClipStore, world : World) -> Unit {
+  match self.db {
+    Some(d) => {
+      drain_pending_deletes(world, d, self.data_root)
+      d.close() |> ignore
+      self.db = None
+    }
+    None => ()
+  }
+}
+
+fn ClipStore::db_file_exists(self : ClipStore, world : World) -> Bool {
+  if self.data_root == "" {
+    return false
+  }
+  match fs::lstat(world, fs::join(self.data_root, STORAGE_DB_FILE)) {
+    Ok(m) =>
+      match m.kind {
+        fs::FileKind::File => true
+        _ => false
+      }
+    Err(_) => false
+  }
+}
+
+fn ClipStore::ensure_db(self : ClipStore, world : World) -> Option[sqlite::Db] {
+  match self.db {
+    Some(d) => Some(d)
+    None =>
+      match open_kitebar_db(world, self.data_root) {
+        Ok(d) => {
+          self.db = Some(d)
+          drain_pending_deletes(world, d, self.data_root)
+          if !self.swept {
+            self.swept = true
+            sweep_orphan_files(world, d, self.data_root)
+          }
+          Some(d)
+        }
+        Err(_) => None
+      }
+  }
+}
+
+fn ClipStore::ensure_key(self : ClipStore, world : World) -> Option[Bytes] {
+  if self.key_failed {
+    return None
+  }
+  match self.key {
+    Some(k) => Some(k)
+    None =>
+      match ensure_clip_key(world, self.data_root, file_only=self.file_only_key) {
+        Ok(k) => {
+          self.key = Some(k)
+          Some(k)
+        }
+        Err(_) => {
+          self.key_failed = true
+          None
+        }
+      }
+  }
+}
+
+/// Persist settings using the single open DB connection when already open (zero reopen overhead).
+pub fn ClipStore::load_settings(self : ClipStore, world : World, legacy~ : Bool = false) -> String {
+  match self.db {
+    Some(d) => {
+      match read_meta_migrated(d) {
+        Ok((true, seq, next_link)) =>
+          match read_settings_from_db(d, seq, next_link) {
+            Ok(s) => settings_text(s)
+            Err(_) => ""
+          }
+        _ => ""
+      }
+    }
+    None => load_settings_db(world, self.data_root, legacy=legacy)
+  }
+}
+
+pub fn ClipStore::save_settings(self : ClipStore, world : World, text : String) -> Bool {
+  let bytes = text.to_bytes()
+  if self.data_root == "" || bytes.length() == 0 || bytes.length() > SETTINGS_MAX_BYTES {
+    return false
+  }
+  let s = parse_settings(text)
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return false
+  }
+  write_settings_tx(db, s, 1).is_ok()
+}
+
+pub fn ClipStore::record_use(self : ClipStore, world : World, id : String, count : Int, last_seq : Int, seq : Int) -> Bool {
+  if self.data_root == "" || id == "" {
+    return false
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return false
+  }
+  match read_meta_migrated(db) {
+    Ok((true, _, _)) => ()
+    _ =>
+      if write_settings_tx(db, default_settings(), 1).is_err() {
+        return false
+      }
+  }
+  let res = db.transaction(fn(d : sqlite::Db) {
+    let st = d.prepare(
+      "INSERT INTO uses (id, count, last_seq) VALUES (?1, ?2, ?3) " +
+      "ON CONFLICT(id) DO UPDATE SET count = excluded.count, last_seq = excluded.last_seq",
+    )?
+    st.bind_text(1, id)?
+    st.bind_int64(2, count.to_int64())?
+    st.bind_int64(3, last_seq.to_int64())?
+    let _ = st.step()?
+    st.finalize()?
+
+    let ms = d.prepare("UPDATE meta SET seq = ?1 WHERE id = 1")?
+    ms.bind_int64(1, seq.to_int64())?
+    let _ = ms.step()?
+    ms.finalize()?
+
+    d.exec("DELETE FROM uses WHERE id NOT IN (SELECT id FROM uses ORDER BY last_seq DESC LIMIT 400)")?
+    Ok(())
+  })
+  res.is_ok()
+}
+
+/// One-time migration of `pinned_clips_legacy` rows into unified `clips` (`pinned_at` set).
+fn ClipStore::migrate_legacy_pins(
+  self : ClipStore,
+  world : World,
+  db : sqlite::Db,
+  now_sec : Int64,
+  encode_text : (String) -> Bytes,
+) -> Unit {
+  let legacy : Array[(String, String, Int)] = []
+  match db.prepare("SELECT text, source, position FROM pinned_clips_legacy ORDER BY position ASC") {
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) => {
+            let text = match st.column_text(0) { Ok(v) => v, Err(_) => "" }
+            let src = match st.column_text(1) { Ok(v) => v, Err(_) => "" }
+            let pos = match st.column_int64(2) { Ok(v) => v.to_int(), Err(_) => 0 }
+            if text != "" {
+              legacy.push((text, src, pos))
+            }
+          }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return
+  }
+  if legacy.length() == 0 {
+    return
+  }
+  let mut all_ok = true
+  for item in legacy {
+    let (text, source, pos) = item
+    let payload = encode_text(text)
+    if payload.length() == 0 {
+      all_ok = false
+      continue
+    }
+    let ts = now_sec - pos.to_int64()
+    let env = build_capture_envelope(false, text, source, Bytes::new(0), payload)
+    match self.ingest_envelope_pinned(world, env, ts, ts) {
+      Some(_) => ()
+      None => all_ok = false
+    }
+  }
+  if all_ok {
+    db.exec("DELETE FROM pinned_clips_legacy;") |> ignore
+  }
+}
+
+/// Remove expired non-pinned clips according to `retention` (`7d` / `30d` / `3m` / `forever`).
+pub fn ClipStore::prune_expired(self : ClipStore, world : World, retention : String, now_sec : Int64) -> Int {
+  let secs = retention_seconds(retention)
+  if secs <= 0L {
+    return 0
+  }
+  if !self.db_file_exists(world) && self.db.is_none() {
+    return 0
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return 0
+  }
+  let cutoff = now_sec - secs
+  let files : Array[String] = []
+  let mut count = 0
+  match db.prepare("SELECT COALESCE(payload_ext, ''), COALESCE(thumb_ext, '') FROM clips WHERE pinned_at IS NULL AND copied_at < ?1") {
+    Ok(st) => {
+      st.bind_int64(1, cutoff) |> ignore
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) => {
+            count += 1
+            match st.column_text(0) {
+              Ok(p) if p != "" => files.push(p)
+              _ => ()
+            }
+            match st.column_text(1) {
+              Ok(p) if p != "" => files.push(p)
+              _ => ()
+            }
+          }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return 0
+  }
+  if count == 0 {
+    return 0
+  }
+  let tx = db.transaction(fn(d : sqlite::Db) {
+    if files.length() > 0 {
+      let ins = d.prepare("INSERT OR IGNORE INTO pending_deletes (rel_path, created_at) VALUES (?1, ?2)")?
+      for p in files {
+        ins.reset()?
+        ins.clear_bindings()?
+        ins.bind_text(1, p)?
+        ins.bind_int64(2, now_sec)?
+        let _ = ins.step()?
+      }
+      ins.finalize()?
+    }
+    let d1 = d.prepare("DELETE FROM clip_small_payload WHERE clip_id IN (SELECT id FROM clips WHERE pinned_at IS NULL AND copied_at < ?1)")?
+    d1.bind_int64(1, cutoff)?
+    let _ = d1.step()?
+    d1.finalize()?
+
+    let d2 = d.prepare("DELETE FROM clips WHERE pinned_at IS NULL AND copied_at < ?1")?
+    d2.bind_int64(1, cutoff)?
+    let _ = d2.step()?
+    d2.finalize()?
+    Ok(())
+  })
+  if tx.is_ok() {
+    drain_pending_deletes(world, db, self.data_root)
+    count
+  } else {
+    0
+  }
+}
+
+/// Load & decrypt the lightweight metadata index for all non-expired clips (pinned first, then newest first).
+/// Does NOT create `kitebar.db` eagerly on a fresh install.
+pub fn ClipStore::load_index(
+  self : ClipStore,
+  world : World,
+  retention : String,
+  now_sec : Int64,
+  encode_text~ : (String) -> Bytes = fn(t) { desktop::encode_text_payload(t) },
+) -> Array[ClipRecord] {
+  if !self.db_file_exists(world) && self.db.is_none() {
+    return []
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return []
+  }
+  let key = match self.ensure_key(world) {
+    Some(k) => k
+    None => return []
+  }
+  self.migrate_legacy_pins(world, db, now_sec, encode_text)
+  self.prune_expired(world, retention, now_sec) |> ignore
+
+  let out : Array[ClipRecord] = []
+  let sql =
+    "SELECT id, copied_at, COALESCE(pinned_at, 0), kind, sealed_meta FROM clips " +
+    "ORDER BY CASE WHEN pinned_at IS NOT NULL THEN 0 ELSE 1 END ASC, COALESCE(pinned_at, 0) DESC, copied_at DESC, id DESC"
+  match db.prepare(sql) {
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) => {
+            let id = match st.column_int64(0) { Ok(v) => v.to_int(), Err(_) => 0 }
+            let copied_at = match st.column_int64(1) { Ok(v) => v, Err(_) => 0L }
+            let pinned_at = match st.column_int64(2) { Ok(v) => v, Err(_) => 0L }
+            let kind = match st.column_text(3) { Ok(v) => v, Err(_) => "text" }
+            let sealed = match st.column_blob(4) { Ok(v) => v, Err(_) => Bytes::new(0) }
+            match open_meta(key, id, sealed) {
+              Some((text, source)) =>
+                out.push(ClipRecord::{
+                  id,
+                  text,
+                  source,
+                  image: kind == "image",
+                  pinned: pinned_at > 0L,
+                  copied_at,
+                  pinned_at,
+                })
+              None => ()
+            }
+          }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+/// Ingest a raw `KBCP` captured clip envelope into `kitebar.db` (+ `clips/<rand>.enc` for images / > 64 KiB).
+/// Deduplicates by keyed HMAC-SHA256 fingerprint, updating `copied_at` and `source` while preserving `pinned_at`.
+pub fn ClipStore::ingest_envelope(self : ClipStore, world : World, raw : Bytes, now_sec : Int64) -> Option[ClipRecord] {
+  self.ingest_envelope_pinned(world, raw, now_sec, 0L)
+}
+
+fn ClipStore::ingest_envelope_pinned(
+  self : ClipStore,
+  world : World,
+  raw : Bytes,
+  now_sec : Int64,
+  force_pinned_at : Int64,
+) -> Option[ClipRecord] {
+  let cap = match parse_capture_envelope(raw) {
+    Some(c) => c
+    None => return None
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return None
+  }
+  let key = match self.ensure_key(world) {
+    Some(k) => k
+    None => return None
+  }
+  let fp = clip_fingerprint(key, cap.payload)
+  let kind = clip_kind_raw(cap.text, cap.has_image)
+
+  // Check duplicate by keyed fingerprint (indexed via idx_clips_fp).
+  let mut existing_id = 0
+  let mut existing_pinned = 0L
+  match db.prepare("SELECT id, COALESCE(pinned_at, 0) FROM clips WHERE fingerprint = ?1 LIMIT 1") {
+    Ok(st) => {
+      st.bind_blob(1, fp) |> ignore
+      match st.step() {
+        Ok(sqlite::StepResult::Row) => {
+          existing_id = match st.column_int64(0) { Ok(v) => v.to_int(), Err(_) => 0 }
+          existing_pinned = match st.column_int64(1) { Ok(v) => v, Err(_) => 0L }
+        }
+        _ => ()
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return None
+  }
+
+  if existing_id > 0 {
+    let next_pinned = if existing_pinned > 0L { existing_pinned } else { force_pinned_at }
+    let sealed_m = match seal_meta(world, key, existing_id, cap.text, cap.source) {
+      Ok(b) => b
+      Err(_) => return None
+    }
+    let tx = db.transaction(fn(d : sqlite::Db) {
+      let mut next_seq = 1L
+      let sq = d.prepare("SELECT COALESCE(MAX(copied_seq), 0) + 1 FROM clips")?
+      match sq.step()? {
+        sqlite::StepResult::Row => next_seq = sq.column_int64(0)?
+        sqlite::StepResult::Done => ()
+      }
+      sq.finalize()?
+
+      let up = d.prepare(
+        "UPDATE clips SET copied_at = ?1, copied_seq = ?2, pinned_at = ?3, kind = ?4, sealed_meta = ?5 WHERE id = ?6",
+      )?
+      up.bind_int64(1, now_sec)?
+      up.bind_int64(2, next_seq)?
+      if next_pinned > 0L { up.bind_int64(3, next_pinned)? } else { up.bind_null(3)? }
+      up.bind_text(4, kind)?
+      up.bind_blob(5, sealed_m)?
+      up.bind_int64(6, existing_id.to_int64())?
+      let _ = up.step()?
+      up.finalize()
+    })
+    if tx.is_ok() {
+      return Some(ClipRecord::{
+        id: existing_id,
+        text: cap.text,
+        source: cap.source,
+        image: cap.has_image,
+        pinned: next_pinned > 0L,
+        copied_at: now_sec,
+        pinned_at: next_pinned,
+      })
+    }
+    return None
+  }
+
+  // New entry: write external encrypted files atomically BEFORE DB commit so crash never leaves dangling rows.
+  let use_ext = cap.has_image || cap.payload.length() > CLIP_SMALL_THRESHOLD
+  let payload_ext = if use_ext {
+    match random_hex_name(world, ".enc") {
+      Some(name) => {
+        match write_ext_blob(world, self.data_root, key, name, cap.payload) {
+          Ok(_) => name
+          Err(_) => return None
+        }
+      }
+      None => return None
+    }
+  } else {
+    ""
+  }
+  let thumb_ext = if cap.thumb.length() > 0 {
+    match random_hex_name(world, ".thumb.enc") {
+      Some(name) => {
+        match write_ext_blob(world, self.data_root, key, name, cap.thumb) {
+          Ok(_) => name
+          Err(_) => {
+            if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
+            return None
+          }
+        }
+      }
+      None => {
+        if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
+        return None
+      }
+    }
+  } else {
+    ""
+  }
+
+  let mut new_id = 1
+  let mut next_seq = 1L
+  match db.prepare("SELECT COALESCE(MAX(id), 0) + 1, COALESCE(MAX(copied_seq), 0) + 1 FROM clips") {
+    Ok(sq) => {
+      match sq.step() {
+        Ok(sqlite::StepResult::Row) => {
+          new_id = match sq.column_int64(0) { Ok(v) => v.to_int(), Err(_) => 1 }
+          next_seq = match sq.column_int64(1) { Ok(v) => v, Err(_) => 1L }
+        }
+        _ => ()
+      }
+      sq.finalize() |> ignore
+    }
+    Err(_) => {
+      if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
+      if thumb_ext != "" { remove_ext_file(world, self.data_root, thumb_ext) |> ignore }
+      return None
+    }
+  }
+  let sealed_m = match seal_meta(world, key, new_id, cap.text, cap.source) {
+    Ok(b) => b
+    Err(_) => {
+      if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
+      if thumb_ext != "" { remove_ext_file(world, self.data_root, thumb_ext) |> ignore }
+      return None
+    }
+  }
+  let sealed_small = if !use_ext {
+    match seal_clip_data(world, key, "kitebar:small:v1:\{new_id}".to_bytes(), cap.payload) {
+      Ok(b) => b
+      Err(_) => {
+        if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
+        if thumb_ext != "" { remove_ext_file(world, self.data_root, thumb_ext) |> ignore }
+        return None
+      }
+    }
+  } else {
+    Bytes::new(0)
+  }
+
+  let tx = db.transaction(fn(d : sqlite::Db) {
+    let ins = d.prepare(
+      "INSERT INTO clips (id, copied_at, copied_seq, pinned_at, kind, fingerprint, cost, payload_ext, thumb_ext, sealed_meta) " +
+      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?
+    ins.bind_int64(1, new_id.to_int64())?
+    ins.bind_int64(2, now_sec)?
+    ins.bind_int64(3, next_seq)?
+    if force_pinned_at > 0L { ins.bind_int64(4, force_pinned_at)? } else { ins.bind_null(4)? }
+    ins.bind_text(5, kind)?
+    ins.bind_blob(6, fp)?
+    ins.bind_int64(7, (cap.payload.length() + cap.thumb.length()).to_int64())?
+    if payload_ext != "" { ins.bind_text(8, payload_ext)? } else { ins.bind_null(8)? }
+    if thumb_ext != "" { ins.bind_text(9, thumb_ext)? } else { ins.bind_null(9)? }
+    ins.bind_blob(10, sealed_m)?
+    let _ = ins.step()?
+    ins.finalize()?
+
+    if !use_ext {
+      let sp = d.prepare("INSERT INTO clip_small_payload (clip_id, sealed_blob) VALUES (?1, ?2)")?
+      sp.bind_int64(1, new_id.to_int64())?
+      sp.bind_blob(2, sealed_small)?
+      let _ = sp.step()?
+      sp.finalize()?
+    }
+    Ok(())
+  })
+  if tx.is_ok() && new_id > 0 {
+    Some(ClipRecord::{
+      id: new_id,
+      text: cap.text,
+      source: cap.source,
+      image: cap.has_image,
+      pinned: force_pinned_at > 0L,
+      copied_at: now_sec,
+      pinned_at: force_pinned_at,
+    })
+  } else {
+    if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
+    if thumb_ext != "" { remove_ext_file(world, self.data_root, thumb_ext) |> ignore }
+    None
+  }
+}
+
+/// O(1) lazy read & decrypt of a single clip's full format payload (+ optional thumb).
+pub fn ClipStore::read_payload(self : ClipStore, world : World, id : Int) -> Option[(Bytes, Bytes)] {
+  if id <= 0 {
+    return None
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return None
+  }
+  let key = match self.ensure_key(world) {
+    Some(k) => k
+    None => return None
+  }
+  let mut payload_ext = ""
+  let mut thumb_ext = ""
+  let mut found = false
+  match db.prepare("SELECT COALESCE(payload_ext, ''), COALESCE(thumb_ext, '') FROM clips WHERE id = ?1") {
+    Ok(st) => {
+      st.bind_int64(1, id.to_int64()) |> ignore
+      match st.step() {
+        Ok(sqlite::StepResult::Row) => {
+          found = true
+          payload_ext = match st.column_text(0) { Ok(v) => v, Err(_) => "" }
+          thumb_ext = match st.column_text(1) { Ok(v) => v, Err(_) => "" }
+        }
+        _ => ()
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return None
+  }
+  if !found {
+    return None
+  }
+  let payload = if payload_ext != "" {
+    match read_ext_blob(world, self.data_root, key, payload_ext) {
+      Some(b) => b
+      None => return None
+    }
+  } else {
+    let mut sealed = Bytes::new(0)
+    match db.prepare("SELECT sealed_blob FROM clip_small_payload WHERE clip_id = ?1") {
+      Ok(st) => {
+        st.bind_int64(1, id.to_int64()) |> ignore
+        match st.step() {
+          Ok(sqlite::StepResult::Row) =>
+            sealed = match st.column_blob(0) { Ok(v) => v, Err(_) => Bytes::new(0) }
+          _ => ()
+        }
+        st.finalize() |> ignore
+      }
+      Err(_) => return None
+    }
+    match open_clip_data(key, "kitebar:small:v1:\{id}".to_bytes(), sealed) {
+      Ok(b) => b
+      Err(_) => return None
+    }
+  }
+  let thumb = if thumb_ext != "" {
+    match read_ext_blob(world, self.data_root, key, thumb_ext) {
+      Some(b) => b
+      None => Bytes::new(0)
+    }
+  } else {
+    Bytes::new(0)
+  }
+  Some((payload, thumb))
+}
+
+/// O(1) lazy read & decrypt of a single clip's 256px thumbnail without opening the full image payload.
+pub fn ClipStore::read_thumb(self : ClipStore, world : World, id : Int) -> Bytes {
+  if id <= 0 {
+    return Bytes::new(0)
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return Bytes::new(0)
+  }
+  let key = match self.ensure_key(world) {
+    Some(k) => k
+    None => return Bytes::new(0)
+  }
+  let mut thumb_ext = ""
+  match db.prepare("SELECT COALESCE(thumb_ext, '') FROM clips WHERE id = ?1") {
+    Ok(st) => {
+      st.bind_int64(1, id.to_int64()) |> ignore
+      match st.step() {
+        Ok(sqlite::StepResult::Row) =>
+          thumb_ext = match st.column_text(0) { Ok(v) => v, Err(_) => "" }
+        _ => ()
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return Bytes::new(0)
+  }
+  if thumb_ext == "" {
+    return Bytes::new(0)
+  }
+  match read_ext_blob(world, self.data_root, key, thumb_ext) {
+    Some(b) => b
+    None => Bytes::new(0)
+  }
+}
+
+pub fn ClipStore::set_pinned(self : ClipStore, world : World, id : Int, pinned : Bool, now_sec : Int64) -> Option[Int64] {
+  if id <= 0 {
+    return None
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return None
+  }
+  let ts = if pinned { now_sec } else { 0L }
+  let tx = db.transaction(fn(d : sqlite::Db) {
+    let st = d.prepare("UPDATE clips SET pinned_at = ?1 WHERE id = ?2")?
+    if pinned { st.bind_int64(1, ts)? } else { st.bind_null(1)? }
+    st.bind_int64(2, id.to_int64())?
+    let _ = st.step()?
+    st.finalize()
+  })
+  if tx.is_ok() { Some(ts) } else { None }
+}
+
+pub fn ClipStore::delete_clip(self : ClipStore, world : World, id : Int, now_sec : Int64) -> Bool {
+  if id <= 0 {
+    return false
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return false
+  }
+  let files : Array[String] = []
+  match db.prepare("SELECT COALESCE(payload_ext, ''), COALESCE(thumb_ext, '') FROM clips WHERE id = ?1") {
+    Ok(st) => {
+      st.bind_int64(1, id.to_int64()) |> ignore
+      match st.step() {
+        Ok(sqlite::StepResult::Row) => {
+          match st.column_text(0) {
+            Ok(p) if p != "" => files.push(p)
+            _ => ()
+          }
+          match st.column_text(1) {
+            Ok(p) if p != "" => files.push(p)
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return false
+  }
+  let tx = db.transaction(fn(d : sqlite::Db) {
+    if files.length() > 0 {
+      let ins = d.prepare("INSERT OR IGNORE INTO pending_deletes (rel_path, created_at) VALUES (?1, ?2)")?
+      for p in files {
+        ins.reset()?
+        ins.clear_bindings()?
+        ins.bind_text(1, p)?
+        ins.bind_int64(2, now_sec)?
+        let _ = ins.step()?
+      }
+      ins.finalize()?
+    }
+    let d1 = d.prepare("DELETE FROM clip_small_payload WHERE clip_id = ?1")?
+    d1.bind_int64(1, id.to_int64())?
+    let _ = d1.step()?
+    d1.finalize()?
+
+    let d2 = d.prepare("DELETE FROM clips WHERE id = ?1")?
+    d2.bind_int64(1, id.to_int64())?
+    let _ = d2.step()?
+    d2.finalize()
+  })
+  if tx.is_ok() {
+    drain_pending_deletes(world, db, self.data_root)
+    true
+  } else {
+    false
+  }
+}
+
+/// Clear all non-pinned clips while preserving every pinned entry (text, long text, or image).
+pub fn ClipStore::clear_unpinned(self : ClipStore, world : World, now_sec : Int64) -> Bool {
+  if !self.db_file_exists(world) && self.db.is_none() {
+    return true
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return false
+  }
+  let files : Array[String] = []
+  match db.prepare("SELECT COALESCE(payload_ext, ''), COALESCE(thumb_ext, '') FROM clips WHERE pinned_at IS NULL") {
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) => {
+            match st.column_text(0) {
+              Ok(p) if p != "" => files.push(p)
+              _ => ()
+            }
+            match st.column_text(1) {
+              Ok(p) if p != "" => files.push(p)
+              _ => ()
+            }
+          }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return false
+  }
+  let tx = db.transaction(fn(d : sqlite::Db) {
+    if files.length() > 0 {
+      let ins = d.prepare("INSERT OR IGNORE INTO pending_deletes (rel_path, created_at) VALUES (?1, ?2)")?
+      for p in files {
+        ins.reset()?
+        ins.clear_bindings()?
+        ins.bind_text(1, p)?
+        ins.bind_int64(2, now_sec)?
+        let _ = ins.step()?
+      }
+      ins.finalize()?
+    }
+    d.exec("DELETE FROM clip_small_payload WHERE clip_id IN (SELECT id FROM clips WHERE pinned_at IS NULL)")?
+    d.exec("DELETE FROM clips WHERE pinned_at IS NULL")?
+    Ok(())
+  })
+  if tx.is_ok() {
+    drain_pending_deletes(world, db, self.data_root)
+    true
+  } else {
+    false
+  }
+}

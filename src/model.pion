@@ -54,6 +54,9 @@ pub struct Sys {
   delete_clip : (Int) -> Unit
   clear_clips : () -> Unit
   put_clip : (Int, Bool, Bool) -> Int
+  put_ticket : (Int, Bool, Bool) -> Int
+  discard_ticket : (Int) -> Unit
+  persistent_clips : Bool
   /// The panel shown; whether it took the keys.
   show_panel : () -> Bool
   hide_panel : () -> Unit
@@ -89,6 +92,18 @@ struct Catalog {
   /// Empty-query rows cached only when favorites need a separate ranking.
   initial : Array[Row]
   favorite_count : Int
+  /// Optional incremental cache of lowercased clip items keyed by clip id (pure reactive carry-over via `old`).
+  clip_cache : Map[Int, CachedClipEntry]
+}
+
+/// Cached lowercased search entry for O(1) incremental clipboard catalog updates on 10k+ histories.
+struct CachedClipEntry {
+  text : String
+  source : String
+  image : Bool
+  pinned : Bool
+  item : engine::Item
+  row : Row
 }
 
 pub struct Kite {
@@ -102,6 +117,7 @@ pub struct Kite {
   settings : signals::Signal[Settings]
   loaded : signals::Signal[Bool]
   clips : signals::Signal[Array[desktop::Clip]]
+  clip_records : signals::Signal[Array[ClipRecord]]
   /// Pictures made for the rows (app icons, clip thumbnails), the most recently wanted last: bounded.
   pictures : signals::Ref[Array[String]]
   /// Pictures asked of the worker and not come yet.
@@ -136,6 +152,12 @@ pub struct Kite {
   smoke : signals::Ref[Bool]
   /// A paste asked while a modifier was still down (⇧Enter / Ctrl+1..9): (clip id or -1 for pinned, pinned text, plain, until when it waits).
   pending : signals::Ref[Option[(Int, String, Bool, Double)]]
+  /// Request generation for async persistent paste preparation (stale results are discarded without touching clipboard).
+  paste_req_id : signals::Ref[Int]
+  /// Prepared one-shot restore ticket waiting for held modifiers to release: `(ticket_id, plain, until_ms)`.
+  pending_ticket : signals::Ref[Option[(Int, Bool, Double)]]
+  /// Pending quit / update-apply action waiting for `Cmd::FlushClips` to finish cleanly.
+  pending_exit_action : signals::Ref[Option[String]]
   /// Only the current wake may retry a paste. No clip data crosses the worker boundary.
   paste_wake : signals::Ref[Option[(String, Double)]]
   paste_seq : signals::Ref[Int]
@@ -185,6 +207,7 @@ fn secondary_catalogs(
   settings : signals::Signal[Settings],
   clips : signals::Signal[Array[desktop::Clip]],
   link_type : signals::Signal[String],
+  clip_records~ : Option[signals::Signal[Array[ClipRecord]]] = None,
 ) -> (signals::Computed[Catalog], signals::Computed[Catalog]) {
   let settings_links = signals::computed_by(fn(_old) { settings.get().links }, same=fn(a, b) { a == b })
   let settings_pinned = signals::computed_by(fn(_old) { settings.get().pinned_clips }, same=fn(a, b) { a == b })
@@ -193,7 +216,12 @@ fn secondary_catalogs(
     same=fn(_a, _b) { false },
   )
   let clip_index = signals::computed_by(
-    fn(_old) { clip_catalog(clips.get(), settings_pinned.get()) },
+    fn(old) {
+      match clip_records {
+        Some(recs) => clip_catalog_persistent(recs.get(), old)
+        None => clip_catalog(clips.get(), settings_pinned.get())
+      }
+    },
     same=fn(_a, _b) { false },
   )
   (links, clip_index)
@@ -205,9 +233,15 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let apps : signals::Signal[Array[(String, String)]] = signals::signal_by([], same=fn(_a, _b) { false })
   let settings = signals::signal_by(default_settings(), same=fn(a, b) { a == b })
   let clips : signals::Signal[Array[desktop::Clip]] = signals::signal_by([], same=fn(_a, _b) { false })
+  let clip_records : signals::Signal[Array[ClipRecord]] = signals::signal_by([], same=fn(_a, _b) { false })
   let clip_type = signals::signal("all")
   let link_type = signals::signal("all")
-  let (links, clip_index) = secondary_catalogs(settings, clips, link_type)
+  let (links, clip_index) = secondary_catalogs(
+    settings,
+    clips,
+    link_type,
+    clip_records=if sys.persistent_clips { Some(clip_records) } else { None },
+  )
   let catalog = signals::computed_by(
     fn(old) { make_catalog(apps.get(), settings.get(), sys.mac, sys.home, old) },
     same=fn(_a, _b) { false },
@@ -262,10 +296,11 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let delete_ok = fn() {
     query.get() == "" && action_query.get() == "" && !types_open.get() && !field.composing() && !action_field.composing()
   }
+  let persistent_clips = sys.persistent_clips
   let acts_list = signals::computed_by(
     fn(_old) {
       let s = settings.get()
-      acts_matching(row_actions_of(mac, current_row.get(), page.get(), s.clip_on, s.favorites, watching.get(), delete_ok), action_query.get())
+      acts_matching(row_actions_of(mac, current_row.get(), page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips), action_query.get())
     },
     same=fn(a, b) { a == b },
   )
@@ -291,6 +326,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     settings,
     loaded: signals::signal(false),
     clips,
+    clip_records,
     pictures: signals::ref_new([]),
     asked: signals::ref_new([]),
     watching,
@@ -321,6 +357,9 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     shown: signals::signal(false),
     smoke: signals::ref_new(false),
     pending: signals::ref_new(None),
+    paste_req_id: signals::ref_new(0),
+    pending_ticket: signals::ref_new(None),
+    pending_exit_action: signals::ref_new(None),
     paste_wake: signals::ref_new(None),
     paste_seq: signals::ref_new(0),
     update: signals::signal_by(UpdateUiState::Idle, same=fn(a, b) { a == b }),
@@ -675,7 +714,7 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, home :
     add_app(rest[i])
   }
   if s.favorites.length() == 0 {
-    return Catalog::{ items, rows, initial: [], favorite_count: 0 }
+    return Catalog::{ items, rows, initial: [], favorite_count: 0, clip_cache: Map::new() }
   }
   // Claim each ID once, first in saved order, then in registration order.
   // Rank only the remaining items, with the same cap as an unpinned list.
@@ -706,7 +745,7 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, home :
     }
   }
   for i in engine::search(ordinary, "", result_cap) { initial.push(rows[indices[i]]) }
-  Catalog::{ items, rows, initial, favorite_count }
+  Catalog::{ items, rows, initial, favorite_count, clip_cache: Map::new() }
 }
 
 /// A path typed as one (`/…`, `~/…`, `C:\…`): the full path it names ("" none).
@@ -1092,25 +1131,110 @@ fn clip_catalog(clips : Array[desktop::Clip], pinned : Array[PinnedClip]) -> Cat
       hint: kind,
     })
   }
-  Catalog::{ items, rows, initial: [], favorite_count: 0 }
+  Catalog::{ items, rows, initial: [], favorite_count: 0, clip_cache: Map::new() }
+}
+
+fn clip_catalog_persistent(records : Array[ClipRecord], old : Option[Catalog]) -> Catalog {
+  let prev = match old {
+    Some(c) => c.clip_cache
+    None => Map::new()
+  }
+  let next : Map[Int, CachedClipEntry] = Map::new()
+  let items : Array[engine::Item] = []
+  let rows : Array[Row] = []
+  for r in records {
+    match prev.get(r.id) {
+      Some(hit) if hit.text == r.text && hit.source == r.source && hit.image == r.image && hit.pinned == r.pinned => {
+        next.set(r.id, hit)
+        items.push(hit.item)
+        rows.push(hit.row)
+      }
+      _ => {
+        let kind = clip_kind_raw(r.text, r.image)
+        let title = if r.image { if r.text != "" { r.text } else { "图片" } } else { clip_title(r.text) }
+        let id = "clip:\{r.id}"
+        let it = engine::item(id, title, r.source, "clip", if r.image { [] } else { [r.text] }, 0, 0)
+        let row = Row::{
+          id,
+          title,
+          subtitle: r.source,
+          kind: "clip",
+          icon: if r.image { "image" } else if kind == "link" { "link" } else { "file-text" },
+          image: if r.image { id } else { "" },
+          tag: if r.pinned { "置顶" } else { clip_type_label(kind) },
+          hint: kind,
+        }
+        next.set(r.id, CachedClipEntry::{
+          text: r.text,
+          source: r.source,
+          image: r.image,
+          pinned: r.pinned,
+          item: it,
+          row,
+        })
+        items.push(it)
+        rows.push(row)
+      }
+    }
+  }
+  Catalog::{ items, rows, initial: [], favorite_count: 0, clip_cache: next }
+}
+
+fn clip_row_matches(row : Row, kind : String) -> Bool {
+  if kind == "all" {
+    true
+  } else if kind == "pinned" {
+    row.id.starts_with("pin:") || row.tag == "置顶"
+  } else {
+    row.hint == kind || row.tag == clip_type_label(kind)
+  }
 }
 
 fn clip_rows(c : Catalog, q : String, kind : String) -> Array[Row] {
-  let out : Array[Row] = []
-  for i in engine::search(c.items, q, 100) {
-    if i >= 0 && i < c.rows.length() {
-      let row = c.rows[i]
-      let matches = if kind == "all" {
-        true
-      } else if kind == "pinned" {
-        row.id.starts_with("pin:")
-      } else {
-        row.hint == kind || row.tag == clip_type_label(kind)
-      }
-      if matches {
+  if q.trim() == "" {
+    if kind == "all" {
+      return c.rows
+    }
+    let out : Array[Row] = []
+    for row in c.rows {
+      if clip_row_matches(row, kind) {
         out.push(row)
       }
     }
+    return out
+  }
+  let out : Array[Row] = []
+  let indices = engine::search_where(c.items, q, 200, fn(i : Int) {
+    i >= 0 && i < c.rows.length() && clip_row_matches(c.rows[i], kind)
+  })
+  for i in indices {
+    out.push(c.rows[i])
+  }
+  out
+}
+
+fn insert_clip_record(records : Array[ClipRecord], rec : ClipRecord) -> Array[ClipRecord] {
+  let out : Array[ClipRecord] = []
+  let mut inserted = false
+  for r in records {
+    if r.id == rec.id {
+      continue
+    }
+    if !inserted {
+      let before = if rec.pinned {
+        !r.pinned || rec.pinned_at >= r.pinned_at
+      } else {
+        !r.pinned && (rec.copied_at > r.copied_at || (rec.copied_at == r.copied_at && rec.id >= r.id))
+      }
+      if before {
+        out.push(rec)
+        inserted = true
+      }
+    }
+    out.push(r)
+  }
+  if !inserted {
+    out.push(rec)
   }
   out
 }
@@ -1174,7 +1298,7 @@ pub fn Kite::scroll_by(self : Kite, by : Int) -> Unit {
 }
 
 pub fn Kite::select(self : Kite, i : Int) -> Unit {
-  self.pending.v = None
+  self.cancel_pending_paste()
   self.hovered.set(None)
   self.selected.set(i)
   let top = self.top.get()
@@ -1237,6 +1361,9 @@ pub fn Kite::settings_came(self : Kite, text : String) -> Unit {
   self.apply_hotkey("launcher", s.launcher_key)
   self.apply_hotkey("clip", s.clip_key)
   self.loaded.set(true)
+  if self.sys.persistent_clips {
+    (self.send)(Cmd::LoadClips(s.clip_retention))
+  }
   if s.clip_on {
     let ok = (self.sys.monitor)(true)
     self.watching.set(ok)
@@ -1308,12 +1435,24 @@ pub fn Kite::summon(self : Kite, page : Page, toggle~ : Bool = true, section~ : 
   self.field.focus()
 }
 
+fn Kite::cancel_pending_paste(self : Kite) -> Unit {
+  self.pending.v = None
+  self.paste_req_id.v = self.paste_req_id.v + 1
+  match self.pending_ticket.v {
+    Some((tid, _, _)) => {
+      self.pending_ticket.v = None
+      (self.sys.discard_ticket)(tid)
+    }
+    None => ()
+  }
+}
+
 pub fn Kite::dismiss(self : Kite) -> Unit {
   if !self.shown.get() {
     return
   }
   (self.sys.hide_panel)()
-  self.pending.v = None
+  self.cancel_pending_paste()
   self.close_menus(refocus=false)
   signals::batch(fn() {
     self.shown.set(false)
@@ -1332,7 +1471,7 @@ pub fn Kite::dismiss(self : Kite) -> Unit {
 pub fn Kite::open_page(self : Kite, page : Page, direct~ : Bool = false, section~ : String = "快捷键") -> Unit {
   self.close_menus(refocus=false)
   self.direct_clips.v = direct
-  self.pending.v = None
+  self.cancel_pending_paste()
   if page != Page::Clips {
     self.forget_clip_images()
   }
@@ -1370,6 +1509,13 @@ fn Kite::forget_clip_images(self : Kite) -> Unit {
     }
   }
   self.pictures.v = kept
+  let kept_asked : Array[String] = []
+  for key in self.asked.v {
+    if !key.starts_with("clip:") {
+      kept_asked.push(key)
+    }
+  }
+  self.asked.v = kept_asked
 }
 
 /// Pictures kept at most: past it the least recently wanted are let go of.
@@ -1421,13 +1567,27 @@ pub fn Kite::want_picture(self : Kite, key : String) -> Unit {
   } else if key.starts_with("clip:") {
     let id = digits(key.slice(5, key.length()))
     if id >= 0 {
-      self.keep_picture(key, (self.sys.preview)(id))
+      if self.sys.persistent_clips {
+        self.asked.v.push(key)
+        (self.send)(Cmd::LoadClipThumb(id))
+      } else {
+        self.keep_picture(key, (self.sys.preview)(id))
+      }
     }
   }
 }
 
-/// The clips read again from the desktop package (its memory only), pictures of the images among them made.
+/// Sync clips for the clips view. In persistent mode the warm in-memory index is already hot (0ms disk I/O);
+/// only clamp selection and ask the storage worker to drain any in-flight native handoff.
 pub fn Kite::refresh_clips(self : Kite) -> Unit {
+  if self.sys.persistent_clips {
+    (self.send)(Cmd::DrainCapturedClips)
+    let n = self.rows.get().length()
+    if self.selected.get() >= n {
+      self.select(if n > 0 { n - 1 } else { 0 })
+    }
+    return
+  }
   let clips = (self.sys.clips)()
   // (thumbnails of clips no longer there let go of; the rest made as their rows show)
   let kept : Array[String] = []
@@ -1625,7 +1785,7 @@ fn Kite::command(self : Kite, id : String) -> Unit {
       self.start_apps_load()
       self.notice.set("正在重新载入应用…")
     }
-    "cmd:quit" => (self.sys.quit)()
+    "cmd:quit" => self.request_quit()
     "cmd:lock-screen" => self.run_system_action("lock", "无法锁定屏幕")
     "cmd:sleep" => self.run_system_action("sleep", "无法进入睡眠")
     "cmd:empty-trash" => self.run_system_action("empty-trash", if self.sys.mac { "无法打开废纸篓" } else { "无法清空回收站" })
@@ -1642,7 +1802,11 @@ pub fn Kite::enable_clips(self : Kite) -> Unit {
   let ok = (self.sys.monitor)(true)
   self.watching.set(ok)
   if ok {
-    self.save(Settings::{ ..self.settings.get(), clip_on: true })
+    let s = Settings::{ ..self.settings.get(), clip_on: true }
+    self.save(s)
+    if self.sys.persistent_clips {
+      (self.send)(Cmd::LoadClips(s.clip_retention))
+    }
     self.refresh_clips()
     if self.page.get() == Page::Clips { self.field.focus() }
   } else {
@@ -1652,11 +1816,20 @@ pub fn Kite::enable_clips(self : Kite) -> Unit {
 
 pub fn Kite::disable_clips(self : Kite) -> Unit {
   if self.page.get() == Page::Clips { self.close_menus() }
+  self.cancel_pending_paste()
   self.clip_type.set("all")
   (self.sys.monitor)(false) |> ignore
   self.watching.set(false)
   (self.sys.clear_clips)()
   self.forget_clip_images()
+  if self.sys.persistent_clips {
+    (self.send)(Cmd::ClearStoredClips)
+    let pinned_only : Array[ClipRecord] = []
+    for r in self.clip_records.get() {
+      if r.pinned { pinned_only.push(r) }
+    }
+    self.clip_records.set(pinned_only)
+  }
   self.save(Settings::{ ..self.settings.get(), clip_on: false })
   self.refresh_clips()
 }
@@ -1673,10 +1846,23 @@ pub fn Kite::toggle_pause(self : Kite) -> Unit {
 }
 
 fn Kite::clip_is_image(self : Kite, id : Int) -> Bool {
+  if self.sys.persistent_clips {
+    for r in self.clip_records.get() {
+      if r.id == id { return r.image }
+    }
+    return false
+  }
   for c in self.clips.get() {
     if c.id == id {
       return c.image
     }
+  }
+  false
+}
+
+fn Kite::clip_is_pinned(self : Kite, id : Int) -> Bool {
+  for r in self.clip_records.get() {
+    if r.id == id { return r.pinned }
   }
   false
 }
@@ -1691,8 +1877,24 @@ fn Kite::pinned_of(self : Kite, id : String) -> Option[PinnedClip] {
 }
 
 fn Kite::clear_history_keep_pinned(self : Kite) -> Unit {
+  self.cancel_pending_paste()
   (self.sys.clear_clips)()
   self.forget_clip_images()
+  if self.sys.persistent_clips {
+    (self.send)(Cmd::ClearStoredClips)
+    let pinned_only : Array[ClipRecord] = []
+    for r in self.clip_records.get() {
+      if r.pinned { pinned_only.push(r) }
+    }
+    self.clip_records.set(pinned_only)
+    self.refresh_clips()
+    if pinned_only.length() > 0 {
+      self.notice.set("已清空剪贴板历史（保留置顶条目）")
+    } else {
+      self.notice.set("已清空剪贴板历史")
+    }
+    return
+  }
   self.refresh_clips()
   if self.settings.get().pinned_clips.length() > 0 {
     self.notice.set("已清空剪贴板历史（保留置顶条目）")
@@ -1758,6 +1960,28 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
   }
   match act {
     "open" if self.clip_is_image(id) => self.open_clip_image(id)
+    "pin" | "unpin" if self.sys.persistent_clips => {
+      let want_pin = act == "pin"
+      let now = updater_sys::wall_unix()
+      let next_ts = if want_pin { now } else { 0L }
+      let cur = self.clip_records.get()
+      let mut updated : Option[ClipRecord] = None
+      for r in cur {
+        if r.id == id {
+          updated = Some(ClipRecord::{ ..r, pinned: want_pin, pinned_at: next_ts })
+          break
+        }
+      }
+      match updated {
+        Some(rec) => {
+          self.clip_records.set(insert_clip_record(cur, rec))
+          (self.send)(Cmd::SetClipPinned(id, want_pin))
+          self.select_id("clip:\{id}") |> ignore
+          self.notice.set(if want_pin { "已置顶条目" } else { "已取消置顶" })
+        }
+        None => ()
+      }
+    }
     "pin" => {
       for c in self.clips.get() {
         if c.id == id && !c.image {
@@ -1774,8 +1998,22 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
       }
     }
     "delete" => {
-      (self.sys.delete_clip)(id)
-      self.refresh_clips()
+      self.cancel_pending_paste()
+      if self.sys.persistent_clips {
+        (self.send)(Cmd::DeleteStoredClip(id))
+        let left : Array[ClipRecord] = []
+        for r in self.clip_records.get() {
+          if r.id != id { left.push(r) }
+        }
+        self.clip_records.set(left)
+        ui::forget_image("clip:\{id}")
+        self.pictures.v = remove_word(self.pictures.v, "clip:\{id}")
+        self.asked.v = remove_word(self.asked.v, "clip:\{id}")
+        self.refresh_clips()
+      } else {
+        (self.sys.delete_clip)(id)
+        self.refresh_clips()
+      }
     }
     "clear" => self.clear_history_keep_pinned()
     "pause" => self.toggle_pause()
@@ -1783,6 +2021,12 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
     _ => {
       let plain = act == "plain"
       let paste = act != "copy"
+      if self.sys.persistent_clips {
+        self.cancel_pending_paste()
+        let req = self.paste_req_id.v
+        (self.send)(Cmd::PreparePaste(req, id, plain, paste))
+        return
+      }
       if paste && ui::mods_held() != 0 {
         // (a modifier still down would reach the app pasted into with the paste: waited for, the panel still up)
         self.pending.v = Some((id, "", plain, hostapi::now() + paste_wait_ms))
@@ -1799,6 +2043,20 @@ pub let paste_wait_ms : Double = 500.0
 
 /// Each frame while a paste waits: made once no modifier is down, a copy alone past its moment.
 fn Kite::pending_tick(self : Kite) -> Unit {
+  match self.pending_ticket.v {
+    None => ()
+    Some((tid, plain, until)) =>
+      if !self.shown.get() {
+        self.pending_ticket.v = None
+        (self.sys.discard_ticket)(tid)
+      } else if ui::mods_held() == 0 {
+        self.consume_ticket(tid, plain, true)
+      } else if hostapi::now() >= until {
+        self.consume_ticket(tid, plain, false)
+      } else {
+        ui::wake_after(16.0)
+      }
+  }
   match self.pending.v {
     None => ()
     Some((id, pinned_text, plain, until)) =>
@@ -1833,6 +2091,9 @@ fn Kite::start_update_polling(self : Kite) -> Unit {
 pub fn Kite::handle_update_tick(self : Kite, tag : String) -> Unit {
   if tag == "update-boot" || tag == "update-daily" {
     if !self.smoke.v && self.update_scheduled.v {
+      if tag == "update-daily" && self.sys.persistent_clips && self.loaded.get() {
+        (self.send)(Cmd::PruneExpiredClips(self.settings.get().clip_retention))
+      }
       if self.loaded.get() && self.settings.get().auto_update && (self.sys.app_version)() >= UPDATE_MIN_AUTO_BUILD {
         self.check_for_updates(manual=false)
       }
@@ -1903,6 +2164,9 @@ pub fn Kite::set_clip_retention(self : Kite, mode : String) -> Unit {
   let s = self.settings.get()
   if s.clip_retention != next {
     self.save(Settings::{ ..s, clip_retention: next })
+    if self.sys.persistent_clips {
+      (self.send)(Cmd::PruneExpiredClips(next))
+    }
   }
 }
 
@@ -2054,20 +2318,69 @@ pub fn Kite::sync_update_state(self : Kite) -> Unit {
   }
 }
 
+fn Kite::request_quit(self : Kite) -> Unit {
+  if !self.sys.persistent_clips {
+    (self.sys.quit)()
+    return
+  }
+  if self.pending_exit_action.v.is_some() {
+    return
+  }
+  self.pending_exit_action.v = Some("quit")
+  (self.sys.monitor)(false) |> ignore
+  (self.send)(Cmd::FlushClips)
+}
+
 pub fn Kite::apply_update(self : Kite) -> Unit {
   match self.update.get() {
     UpdateUiState::Ready(u) => {
-      self.set_update_state(UpdateUiState::Installing(u))
-      self.update_installing_since_ms.v = hostapi::now()
-      (self.sys.update_apply)("已更新至最新版")
-      self.sync_update_state()
-      match self.update.get() {
-        UpdateUiState::Installing(_) => self.start_update_polling()
-        _ => ()
+      if self.sys.persistent_clips && self.pending_exit_action.v.is_none() {
+        self.pending_exit_action.v = Some("apply-update")
+        (self.sys.monitor)(false) |> ignore
+        (self.send)(Cmd::FlushClips)
+        return
       }
+      self.run_apply_update(u)
     }
     _ => ()
   }
+}
+
+fn Kite::run_apply_update(self : Kite, u : VerifiedUpdate) -> Unit {
+  self.set_update_state(UpdateUiState::Installing(u))
+  self.update_installing_since_ms.v = hostapi::now()
+  (self.sys.update_apply)("已更新至最新版")
+  self.sync_update_state()
+  match self.update.get() {
+    UpdateUiState::Installing(_) => self.start_update_polling()
+    _ => ()
+  }
+}
+
+fn Kite::consume_ticket(self : Kite, ticket_id : Int, plain : Bool, paste : Bool) -> Unit {
+  self.paste_wake.v = None
+  self.pending_ticket.v = None
+  self.dismiss()
+  let deadline = hostapi::now() + 200.0
+  let got = (self.sys.put_ticket)(ticket_id, plain, paste)
+  self.finish_put(got, paste, deadline)
+}
+
+fn Kite::handle_paste_ready(self : Kite, req_id : Int, ticket_id : Int, plain : Bool, paste : Bool) -> Unit {
+  if req_id != self.paste_req_id.v || !self.shown.get() || self.page.get() != Page::Clips {
+    if ticket_id > 0 { (self.sys.discard_ticket)(ticket_id) }
+    return
+  }
+  if ticket_id <= 0 {
+    (self.sys.notify)("未能复制此条目，请重新选择")
+    return
+  }
+  if paste && ui::mods_held() != 0 {
+    self.pending_ticket.v = Some((ticket_id, plain, hostapi::now() + paste_wait_ms))
+    ui::wake_after(16.0)
+    return
+  }
+  self.consume_ticket(ticket_id, plain, paste)
 }
 
 /// The clip put on the clipboard, the panel put away first (and, `paste`, pasted into the app it was over).
@@ -2139,7 +2452,7 @@ fn Kite::retry_after(self : Kite, tag : String) -> Unit {
 fn Kite::row_actions(self : Kite) -> Array[Act] {
   let s = self.settings.get()
   row_actions_of(self.sys.mac, self.current(), self.page.get(), s.clip_on, s.favorites, self.watching.get(),
-    fn() { self.clip_delete_enabled() })
+    fn() { self.clip_delete_enabled() }, persistent_clips=self.sys.persistent_clips)
 }
 
 /// The actions of row `current` (none selected: the clips page's own), `can_delete` asked only of a clip.
@@ -2151,6 +2464,7 @@ fn row_actions_of(
   favorites : Array[String],
   watching : Bool,
   can_delete : () -> Bool,
+  persistent_clips~ : Bool = false,
 ) -> Array[Act] {
   let cmd = if mac { "⌘" } else { "Ctrl+" }
   let enter = if mac { "↵" } else { "Enter" }
@@ -2206,21 +2520,21 @@ fn row_actions_of(
             Act::{ id: "copy", title: "复制路径", keys: "", icon: "copy", danger: false },
           ]
         "clip" => {
-          let pinned = r.id.starts_with("pin:")
+          let pinned = r.id.starts_with("pin:") || r.tag == "置顶"
+          let is_image = r.hint == "image" || r.tag == "图片"
           let pin_keys = if mac { "⇧⌘P" } else { "Ctrl+Shift+P" }
           let out = [
             Act::{ id: "default", title: "粘贴", keys: enter, icon: "arrow-up-right", danger: false },
             Act::{ id: "copy", title: "仅复制", keys: cmd + enter, icon: "copy", danger: false },
           ]
-          if r.tag == "图片" {
+          if is_image {
             out.push(Act::{ id: "open", title: "用默认应用打开", keys: "", icon: "external-link", danger: false })
-          }
-          if r.tag != "图片" {
+          } else {
             out.push(Act::{ id: "plain", title: "粘贴为纯文本", keys: if mac { "⇧↵" } else { "Shift+Enter" }, icon: "file-text", danger: false })
           }
           if pinned {
             out.push(Act::{ id: "unpin", title: "取消置顶", keys: pin_keys, icon: "pin", danger: false })
-          } else if r.tag != "图片" {
+          } else if persistent_clips || !is_image {
             out.push(Act::{ id: "pin", title: "置顶条目", keys: pin_keys, icon: "pin", danger: false })
           }
           out.push(Act::{ id: "pause", title: if watching { "暂停记录" } else { "继续记录" }, keys: "", icon: if watching { "pause" } else { "play" }, danger: false })
@@ -2264,11 +2578,13 @@ fn Kite::open_actions(self : Kite) -> Unit {
 
 /// The clip shown by key (`pin:<id>` or `clip:<id>`) pinned or unpinned, whatever row is selected or hovered.
 pub fn Kite::toggle_pin_key(self : Kite, key : String) -> Unit {
-  self.pending.v = None
+  self.cancel_pending_paste()
   if key.starts_with("pin:") {
     self.pinned_act(key.slice(4, key.length()), "unpin")
   } else if key.starts_with("clip:") {
-    self.clip_act(digits(key.slice(5, key.length())), "pin")
+    let id = digits(key.slice(5, key.length()))
+    let act = if self.sys.persistent_clips && self.clip_is_pinned(id) { "unpin" } else { "pin" }
+    self.clip_act(id, act)
   }
 }
 
@@ -2694,6 +3010,59 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
 pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
   match ev {
     Ev::Settings(text) => self.settings_came(text)
+    Ev::ClipsAvailable => (self.send)(Cmd::DrainCapturedClips)
+    Ev::ClipsLoaded(wire) => {
+      self.clip_records.set(decode_clip_records(wire))
+      let n = self.rows.get().length()
+      if self.selected.get() >= n {
+        self.select(if n > 0 { n - 1 } else { 0 })
+      }
+    }
+    Ev::ClipUpserted(id, copied_at, pinned_at, text, source, image) => {
+      let prev_id = match self.current() { Some(r) => r.id, None => "" }
+      let rec = ClipRecord::{
+        id,
+        text,
+        source,
+        image,
+        pinned: pinned_at > 0L,
+        copied_at,
+        pinned_at,
+      }
+      self.clip_records.set(insert_clip_record(self.clip_records.get(), rec))
+      if self.page.get() == Page::Clips && prev_id != "" {
+        self.select_id(prev_id) |> ignore
+      }
+    }
+    Ev::ClipThumb(id, png64) => {
+      let key = "clip:\{id}"
+      self.asked.v = remove_word(self.asked.v, key)
+      self.keep_picture(key, codec::from_base64(png64))
+    }
+    Ev::PasteReady(req_id, ticket_id, plain, paste) => self.handle_paste_ready(req_id, ticket_id, plain, paste)
+    Ev::ClipPinned(id, pinned_at) => {
+      let cur = self.clip_records.get()
+      for r in cur {
+        if r.id == id {
+          let next = ClipRecord::{ ..r, pinned: pinned_at > 0L, pinned_at }
+          self.clip_records.set(insert_clip_record(cur, next))
+          break
+        }
+      }
+    }
+    Ev::ClipsFlushed => {
+      let action = self.pending_exit_action.v
+      self.pending_exit_action.v = None
+      match action {
+        Some("quit") => (self.sys.quit)()
+        Some("apply-update") =>
+          match self.update.get() {
+            UpdateUiState::Ready(u) => self.run_apply_update(u)
+            _ => ()
+          }
+        _ => ()
+      }
+    }
     Ev::Apps(text) => {
       let apps = apps_of_text(text)
       self.apps.set(apps)
