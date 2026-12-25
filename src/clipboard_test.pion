@@ -202,3 +202,24 @@ test "clipboard view holds the color card and information in place in both theme
     t.dispose()
   }
 }
+
+test "clicking a clipboard history row selects it without pasting" {
+  let calls = Calls::new([
+    desktop::Clip::{ id: 1, text: "第一条", source: "记事本", image: false },
+    desktop::Clip::{ id: 2, text: "第二条", source: "浏览器", image: false },
+  ])
+  let (k, w) = demo_kite(calls, mac=false)
+  k.enable_clips()
+  k.summon(Page::Clips)
+  let t = panel_tester(k)
+  debug_assert(cur(k) == "clip:1" && t.find("记事本").is_some(), "first row selected initially")
+  t.click(view::Role::Button, label="第二条")
+  t.frame(ms=16.0)
+  debug_assert(k.shown.get(), "panel remains open after click")
+  debug_assert(cur(k) == "clip:2" && t.find("浏览器").is_some(), "click selects the row and updates preview")
+  for line in calls.log {
+    debug_assert(!line.starts_with("put "), "click must not paste")
+  }
+  w.close()
+  t.dispose()
+}

@@ -206,7 +206,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let link_type = signals::signal("all")
   let (links, clip_index) = secondary_catalogs(settings, clips, link_type)
   let catalog = signals::computed_by(
-    fn(old) { make_catalog(apps.get(), settings.get(), sys.mac, old) },
+    fn(old) { make_catalog(apps.get(), settings.get(), sys.mac, sys.home, old) },
     same=fn(_a, _b) { false },
   )
   let rows = signals::computed_by(
@@ -488,9 +488,72 @@ fn host_of(url : String) -> String {
   if i >= 0 { s.slice(0, i) } else { s }
 }
 
+fn split_dir_file(path : String) -> (String, String) {
+  let mut cut = -1
+  let mut end = path.length()
+  while end > 1 && (path.code_unit_at(end - 1) == 47 || path.code_unit_at(end - 1) == 92) {
+    end = end - 1
+  }
+  for i in 0..<end {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 {
+      cut = i
+    }
+  }
+  if cut < 0 { ("", path.slice(0, end)) } else { (path.slice(0, cut), path.slice(cut + 1, end)) }
+}
+
+fn app_subtitle(path : String, home : String, mac : Bool, with_name : Bool) -> String {
+  let low = utf16::to_lower(path)
+  if low.starts_with("shell:") {
+    let (_, file) = split_dir_file(path)
+    return if file == "" { "Microsoft Store" } else { file }
+  }
+  let (dir, file) = split_dir_file(path)
+  let sep = if mac { "/" } else { "\\" }
+  let label = if !mac {
+    let norm = utf16::to_lower(dir.replace("/", "\\"))
+    let marker = "\\microsoft\\windows\\start menu\\programs"
+    let idx = norm.index_of(marker)
+    if idx >= 0 {
+      let prefix = norm.slice(0, idx)
+      let rest_start = idx + marker.length()
+      let raw_rest = if rest_start < dir.length() { dir.slice(rest_start, dir.length()) } else { "" }
+      let rest = if raw_rest.starts_with("\\") || raw_rest.starts_with("/") {
+        raw_rest.slice(1, raw_rest.length())
+      } else {
+        raw_rest
+      }
+      let root = if prefix.contains("\\appdata\\roaming") {
+        "用户开始菜单"
+      } else if prefix.contains("\\programdata") {
+        "公共开始菜单"
+      } else {
+        "开始菜单"
+      }
+      if rest == "" { root } else { root + "\\" + rest }
+    } else if home != "" && norm.starts_with(utf16::to_lower(home.replace("/", "\\"))) &&
+      (dir.length() == home.length() || dir.code_unit_at(home.length()) == 92 || dir.code_unit_at(home.length()) == 47) {
+      "~" + dir.slice(home.length(), dir.length())
+    } else {
+      dir
+    }
+  } else if home != "" && dir.starts_with(home) &&
+    (dir.length() == home.length() || dir.code_unit_at(home.length()) == 47) {
+    "~" + dir.slice(home.length(), dir.length())
+  } else {
+    dir
+  }
+  if with_name && file != "" {
+    if label == "" { file } else { label + sep + file }
+  } else {
+    label
+  }
+}
+
 // Retain the indexed app and row together. Only the entry whose name or usage
 // changed needs another pass through alias folding and phonetics.
-fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, old : Option[Catalog]) -> Catalog {
+fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, home : String, old : Option[Catalog]) -> Catalog {
   let history : Map[String, Use] = Map::new()
   for u in s.uses {
     history.set(u.id, u)
@@ -499,6 +562,20 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, old : 
     match history.get(id) {
       Some(u) => (u.count, u.last)
       None => (0, 0)
+    }
+  }
+  let title_counts : Map[String, Int] = Map::new()
+  for a in apps {
+    let key = utf16::to_lower(a.0.trim())
+    title_counts.set(key, title_counts.get(key).unwrap_or(0) + 1)
+  }
+  let sub_counts : Map[String, Int] = Map::new()
+  for a in apps {
+    let key = utf16::to_lower(a.0.trim())
+    if title_counts.get(key).unwrap_or(0) > 1 {
+      let base = app_subtitle(a.1, home, mac, false)
+      let pair = key + "\n" + utf16::to_lower(base)
+      sub_counts.set(pair, sub_counts.get(pair).unwrap_or(0) + 1)
     }
   }
   let previous : Map[String, (engine::Item, Row)] = Map::new()
@@ -518,14 +595,25 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, old : 
     let (title, path) = a
     let id = "app:" + path
     let (count, last) = usage(id)
+    let key = utf16::to_lower(title.trim())
+    let subtitle = if title_counts.get(key).unwrap_or(0) > 1 {
+      let base = app_subtitle(path, home, mac, false)
+      if sub_counts.get(key + "\n" + utf16::to_lower(base)).unwrap_or(0) > 1 {
+        app_subtitle(path, home, mac, true)
+      } else {
+        base
+      }
+    } else {
+      ""
+    }
     match previous.get(id) {
-      Some((item, row)) if row.title == title && item.count == count && item.last == last => {
+      Some((item, row)) if row.title == title && row.subtitle == subtitle && item.count == count && item.last == last => {
         items.push(item)
         rows.push(row)
       }
       _ => {
         items.push(engine::item(id, title, "", "app", app_keywords(title, path), count, last))
-        rows.push(Row::{ id, title, subtitle: "", kind: "app", icon: "layout-grid", image: id, tag: "应用", hint: "" })
+        rows.push(Row::{ id, title, subtitle, kind: "app", icon: "layout-grid", image: id, tag: "应用", hint: "" })
       }
     }
   }
