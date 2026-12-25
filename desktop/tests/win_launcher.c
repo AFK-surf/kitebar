@@ -24,6 +24,8 @@ static HWND fixture, panel, edit, patch;
 static int patch_clicks;
 static int accepting, changes;
 static const wchar_t previous[] = L"Kitebar fixture A";
+static const wchar_t *expected_paste = previous;
+static int expected_changes = 1;
 static wchar_t preferences[32768];
 static ULONGLONG run_deadline;
 static HANDLE marker;
@@ -100,11 +102,12 @@ static LRESULT CALLBACK destination(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
   }
   if (msg == WM_COMMAND && edit && (HWND)lp == edit && HIWORD(wp) == EN_CHANGE) {
+    if (!accepting && GetWindowTextLengthW(edit) == 0) return 0;
     REQUIRE(accepting && GetFocus() == edit && GetForegroundWindow() == w);
     REQUIRE(owner(GetClipboardOwner()) == app.dwProcessId);
-    wchar_t received[64];
-    REQUIRE(GetWindowTextW(edit, received, 64) && !wcscmp(received, previous));
-    REQUIRE(++changes == 1);
+    wchar_t received[128];
+    REQUIRE(GetWindowTextW(edit, received, 128) && !wcscmp(received, expected_paste));
+    REQUIRE(++changes == expected_changes);
     return 0;
   }
   return DefWindowProcW(w, msg, wp, lp);
@@ -613,7 +616,99 @@ static void report_reopen(int which) {
          which ? "V" : "Space", reopen_ms[which][0], sorted[5], sorted[10]);
 }
 
-static void exercise(void) {
+static int db_contains_ascii(const char *needle) {
+  size_t nlen = strlen(needle);
+  HANDLE f = CreateFileW(preferences, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (f == INVALID_HANDLE_VALUE) return 0;
+  LARGE_INTEGER sz = {0};
+  int found = 0;
+  if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (16LL << 20)) {
+    size_t len = (size_t)sz.QuadPart;
+    char *buf = malloc(len);
+    if (buf) {
+      DWORD got = 0;
+      if (ReadFile(f, buf, (DWORD)len, &got, NULL) && got >= nlen) {
+        for (DWORD i = 0; i + nlen <= got; ++i) {
+          if (!memcmp(buf + i, needle, nlen)) { found = 1; break; }
+        }
+      }
+      free(buf);
+    }
+  }
+  CloseHandle(f);
+  return found;
+}
+
+static void launch(const wchar_t *path);
+
+static void stop_app(void) {
+  if (show_hook) {
+    UnhookWinEvent(show_hook);
+    show_hook = NULL;
+  }
+  if (app.hProcess) {
+    if (WaitForSingleObject(app.hProcess, 0) == WAIT_TIMEOUT) {
+      TerminateProcess(app.hProcess, 0);
+      REQUIRE(WaitForSingleObject(app.hProcess, 5000) == WAIT_OBJECT_0);
+    }
+    CloseHandle(app.hProcess);
+  }
+  if (app.hThread) CloseHandle(app.hThread);
+  memset(&app, 0, sizeof(app));
+  panel = NULL;
+}
+
+static void chaos_restart_persistence(const wchar_t *exe_path) {
+  stage = "chaos burst copy before hard kill";
+  const wchar_t *sentinel = L"Kitebar CHAOS_SENTINEL_9042";
+  seed(sentinel);
+  seed(L"Chaos line 1\r\nChaos line 2");
+  seed(L"https://example.com/chaos");
+  seed(L"#ff8800");
+  seed(L"-----BEGIN OPENSSH PRIVATE KEY-----\nchaos-secret-key-block\n-----END OPENSSH PRIVATE KEY-----\n");
+  seed(L"Kitebar final before kill");
+  settle(350);
+
+  stage = "verify zero plaintext leakage in kitebar.db";
+  REQUIRE(!db_contains_ascii("CHAOS_SENTINEL_9042"));
+  REQUIRE(!db_contains_ascii("chaos-secret-key-block"));
+
+  stage = "hard-kill and relaunch Kitebar";
+  stop_app();
+  settle(200);
+  launch(exe_path);
+  AWAIT(visible(NULL) && focused(panel) && hotkeys_ready(), 12000);
+  dismiss();
+  settle(300);
+
+  stage = "search and paste pre-kill clip after relaunch";
+  accepting = 0;
+  REQUIRE(SetWindowTextW(edit, L""));
+  expected_paste = sentinel;
+  expected_changes = 2;
+  summon('V', -1);
+  for (const char *q = "9042"; *q; ++q) press(panel, *q, 0, 0, 1);
+  settle(120);
+  accepting = 1;
+  press(panel, VK_RETURN, 0, 0, 0);
+  AWAIT(changes == 2 && !IsWindowVisible(panel) && focused(fixture), 4000);
+  accepting = 0;
+  settle(200);
+  REQUIRE(changes == 2 && focused(fixture));
+
+  stage = "verify private key block was filtered out";
+  summon('V', -1);
+  for (const char *q = "chaos-secret"; *q; ++q) press(panel, *q, 0, 0, 1);
+  settle(100);
+  press(panel, VK_RETURN, 0, 0, 0);
+  settle(200);
+  REQUIRE(IsWindowVisible(panel) && changes == 2);
+  dismiss();
+  puts("chaos_restart_persistence=passed encrypted_on_disk=true private_key_filtered=true");
+}
+
+static void exercise(const wchar_t *exe_path) {
   stage = "initial Kitebar panel";
   AWAIT(visible(NULL) && focused(panel) && hotkeys_ready(), 12000);
   check_panel("initial");
@@ -636,6 +731,7 @@ static void exercise(void) {
   report_reopen(0);
   report_reopen(1);
   paste_previous();
+  chaos_restart_persistence(exe_path);
   stage = "search for newly installed shortcut";
   int start_keys = keys, start_gestures = gestures;
   summon(VK_SPACE, -1);
@@ -716,9 +812,12 @@ int main(void) {
   AWAIT(focused(fixture), 4000);
   stage = "launching unpacked Kitebar";
   report_glass_preferences();
-  launch(argv[1]);
+  wchar_t exe_copy[32768];
+  REQUIRE(wcslen(argv[1]) < 32768);
+  wcscpy(exe_copy, argv[1]);
+  launch(exe_copy);
   LocalFree(argv);
-  exercise();
+  exercise(exe_copy);
   CoUninitialize();
   return 0;
 }
