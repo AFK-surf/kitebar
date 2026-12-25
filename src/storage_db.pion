@@ -67,6 +67,7 @@ let SCHEMA_SQL : String =
   "CREATE TABLE IF NOT EXISTS clips (id INTEGER PRIMARY KEY, copied_at INTEGER NOT NULL, copied_seq INTEGER NOT NULL, pinned_at INTEGER, kind TEXT NOT NULL, fingerprint BLOB NOT NULL, cost INTEGER NOT NULL, payload_ext TEXT, thumb_ext TEXT, sealed_meta BLOB NOT NULL); " +
   "CREATE INDEX IF NOT EXISTS idx_clips_order ON clips(pinned_at DESC, copied_at DESC, id DESC); " +
   "CREATE INDEX IF NOT EXISTS idx_clips_copied ON clips(copied_at DESC, id DESC); " +
+  "CREATE INDEX IF NOT EXISTS idx_clips_fp ON clips(fingerprint); " +
   "CREATE TABLE IF NOT EXISTS clip_small_payload (clip_id INTEGER PRIMARY KEY, sealed_blob BLOB NOT NULL); " +
   "CREATE TABLE IF NOT EXISTS pending_deletes (rel_path TEXT PRIMARY KEY, created_at INTEGER NOT NULL);"
 

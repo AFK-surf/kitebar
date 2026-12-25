@@ -1,0 +1,346 @@
+// End-to-end tests and 10,000-entry search benchmark for Architecture B clipboard persistence.
+
+import "desktop"
+import "fs"
+import "hostapi"
+import "signals"
+import "utf16"
+import "view"
+
+fn synthetic_image_kbpf(png : Bytes) -> Bytes {
+  // KBPF v1: magic(4) + ver(4) + platform(4) + dib_bytes(4) + 6*(len(4) + bytes)
+  let total = 16 + 6 * 4 + png.length()
+  let out = Bytes::new(total)
+  out[0] = 75.to_byte()
+  out[1] = 66.to_byte()
+  out[2] = 80.to_byte()
+  out[3] = 70.to_byte()
+  write_u32_le(out, 4, 1)
+  write_u32_le(out, 8, if fs::is_windows() { 1 } else { 0 })
+  write_u32_le(out, 12, 0)
+  // slots 0..3 empty (lengths 0), slot 4 = KB_FMT_PNG, slot 5 empty
+  let off = 16 + 4 * 4
+  write_u32_le(out, off, png.length())
+  for i in 0..<png.length() { out[off + 4 + i] = png[i] }
+  out
+}
+
+fn bytes_contains(hay : Bytes, needle : Bytes) -> Bool {
+  if needle.length() == 0 || hay.length() < needle.length() {
+    return false
+  }
+  for i in 0..<(hay.length() - needle.length() + 1) {
+    let mut ok = true
+    for j in 0..<needle.length() {
+      if hay[i + j] != needle[j] {
+        ok = false
+        break
+      }
+    }
+    if ok { return true }
+  }
+  false
+}
+
+fn file_read_all(w : World, path : String) -> Bytes {
+  match fs::open_read_nofollow(w, path) {
+    Ok(f) => {
+      let sz = match fs::file_metadata(w, f) { Ok(m) => m.size.to_int(), Err(_) => 0 }
+      let got = if sz > 0 { read_bytes(w, f, sz).unwrap_or(Bytes::new(0)) } else { Bytes::new(0) }
+      fs::close(w, f) |> ignore
+      got
+    }
+    Err(_) => Bytes::new(0)
+  }
+}
+
+test "clip_store: encrypts at rest, splits small vs large/image blobs, survives reopen, and sweeps orphans" (w : World) {
+  let root = store_root(w, "clip-store-persist")
+  let data = fs::join(root, "surf.afk.kitebar")
+  let now = 1800000000L
+
+  let small_secret = "SUPER_SECRET_CLIP_ALPHA_9981"
+  let large_secret = "SUPER_SECRET_LARGE_PAYLOAD_7742_" + utf16::str_repeat("L", 70000)
+  let small_payload = desktop::encode_text_payload(small_secret)
+  let large_payload = desktop::encode_text_payload(large_secret)
+  debug_assert(small_payload.length() > 40 && large_payload.length() > CLIP_SMALL_THRESHOLD, "native KBPF payloads encoded")
+
+  let png_bytes = Bytes::new(2048)
+  png_bytes[0] = 0x89.to_byte()
+  png_bytes[1] = 0x50.to_byte()
+  png_bytes[2] = 0x4E.to_byte()
+  png_bytes[3] = 0x47.to_byte()
+  for i in 4..<png_bytes.length() { png_bytes[i] = ((i * 13 + 7) & 255).to_byte() }
+  let thumb_bytes = "\x89PNG\r\n\x1a\nthumb-preview-payload".to_bytes()
+  let img_payload = synthetic_image_kbpf(png_bytes)
+
+  let store = ClipStore::new(data, file_only_key=true)
+  let c1 = match store.ingest_envelope(w, build_capture_envelope(false, small_secret, "记事本", Bytes::new(0), small_payload), now) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest small clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+  }
+  let c2 = match store.ingest_envelope(w, build_capture_envelope(false, large_secret.slice(0, 4096), "终端", Bytes::new(0), large_payload), now + 1L) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest large clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+  }
+  let c3 = match store.ingest_envelope(w, build_capture_envelope(true, "", "PinShot", thumb_bytes, img_payload), now + 2L) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest image clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+  }
+  store.close(w)
+
+  // Verify zero plaintext leakage in kitebar.db AND clips/*.enc on disk.
+  let db_raw = file_read_all(w, fs::join(data, STORAGE_DB_FILE))
+  debug_assert(db_raw.length() > 0, "kitebar.db created")
+  debug_assert(!bytes_contains(db_raw, small_secret.to_bytes()), "small clip text encrypted in sqlite")
+  debug_assert(!bytes_contains(db_raw, "SUPER_SECRET_LARGE_PAYLOAD_7742".to_bytes()), "large clip text encrypted in sqlite")
+
+  let clips_folder = fs::join(data, CLIPS_SUBDIR)
+  let mut enc_count = 0
+  let mut thumb_count = 0
+  match fs::read_dir(w, clips_folder) {
+    Ok(entries) => {
+      for e in entries {
+        if e.name.ends_with(".thumb.enc") { thumb_count += 1 }
+        if e.name.ends_with(".enc") {
+          enc_count += 1
+          let blob_raw = file_read_all(w, fs::join(clips_folder, e.name))
+          debug_assert(!bytes_contains(blob_raw, "SUPER_SECRET_LARGE_PAYLOAD_7742".to_bytes()), "external large file encrypted")
+          debug_assert(!bytes_contains(blob_raw, "thumb-preview-payload".to_bytes()), "external thumb encrypted")
+        }
+      }
+    }
+    Err(_) => debug_assert(false, "clips subdir created")
+  }
+  // large payload (.enc) + image payload (.enc) + image thumb (.thumb.enc) = 3 external files; small payload stays in SQLite.
+  debug_assert(enc_count == 3 && thumb_count == 1, "expected 3 external encrypted files (got \{enc_count}, thumbs=\{thumb_count})")
+
+  // Drop an orphan .enc file and verify clean reopen sweeps it while preserving all 3 clips.
+  let orphan = fs::join(clips_folder, "00000000000000000000000000000000.enc")
+  fs::write_file(w, orphan, "orphan".to_bytes()) |> ignore
+  debug_assert(fs::lstat(w, orphan).is_ok(), "orphan created")
+
+  let store2 = ClipStore::new(data, file_only_key=true)
+  let loaded = store2.load_index(w, "3m", now + 10L)
+  debug_assert(loaded.length() == 3, "all 3 clips survived reopen")
+  debug_assert(loaded[0].id == c3.id && loaded[0].image && loaded[0].source == "PinShot", "newest image first")
+  debug_assert(loaded[1].id == c2.id && !loaded[1].image, "large text second")
+  debug_assert(loaded[2].id == c1.id && loaded[2].text == small_secret, "small text third")
+  debug_assert(fs::lstat(w, orphan).is_err(), "orphan .enc swept cleanly on open")
+
+  // Lazy O(1) payload and thumb roundtrip decryption.
+  match store2.read_payload(w, c1.id) {
+    Some((p, _)) => debug_assert(p == small_payload, "small payload exact roundtrip")
+    None => debug_assert(false, "read small payload")
+  }
+  match store2.read_payload(w, c2.id) {
+    Some((p, _)) => debug_assert(p == large_payload, "large >64KiB payload exact roundtrip")
+    None => debug_assert(false, "read large payload")
+  }
+  match store2.read_payload(w, c3.id) {
+    Some((p, th)) => debug_assert(p == img_payload && th == thumb_bytes, "image payload + thumb exact roundtrip")
+    None => debug_assert(false, "read image payload")
+  }
+  debug_assert(store2.read_thumb(w, c3.id) == thumb_bytes, "lazy read_thumb exact match")
+
+  // Pin BOTH the image clip AND the >64 KiB text clip; duplicate image copy preserves pin & updates source.
+  debug_assert(store2.set_pinned(w, c3.id, true, now + 20L).is_some(), "pin image clip")
+  debug_assert(store2.set_pinned(w, c2.id, true, now + 21L).is_some(), "pin >64KiB text clip")
+  let dup = store2.ingest_envelope(w, build_capture_envelope(true, "", "Chrome", thumb_bytes, img_payload), now + 30L)
+  match dup {
+    Some(r) => debug_assert(r.id == c3.id && r.pinned && r.source == "Chrome", "duplicate reuses id, keeps pin, updates source")
+    None => debug_assert(false, "dedup image")
+  }
+
+  // clear_unpinned deletes c1 (unpinned) while preserving pinned image c3 and pinned >64KiB text c2!
+  debug_assert(store2.clear_unpinned(w, now + 40L), "clear_unpinned ok")
+  let after_clear = store2.load_index(w, "3m", now + 40L)
+  debug_assert(after_clear.length() == 2, "both pinned clips kept after clear")
+  debug_assert(after_clear[0].id == c2.id && after_clear[0].pinned, "newest pinned first")
+  debug_assert(after_clear[1].id == c3.id && after_clear[1].pinned && after_clear[1].image, "pinned image survived clear")
+  debug_assert(store2.read_payload(w, c1.id).is_none(), "unpinned deleted")
+  debug_assert(store2.read_payload(w, c3.id).is_some(), "pinned image file survived clear")
+
+  store2.close(w)
+  fs::remove_all(w, root) |> ignore
+}
+
+test "clip_store: migrates legacy pinned_clips once and enforces time-based retention without expiring pins" (w : World) {
+  let root = store_root(w, "clip-store-retention")
+  let data = fs::join(root, "surf.afk.kitebar")
+  let day = 86400L
+  let now = 1800000000L
+
+  // Seed legacy settings.json with pinned_clips, migrate to kitebar.db.
+  debug_assert(fs::create_dir_all(w, data).is_ok(), "create data dir")
+  let legacy = Settings::{
+    ..default_settings(),
+    clip_on: true,
+    pinned_clips: [PinnedClip::{ id: "p1", text: "ssh prod@example.com", source: "终端" }],
+  }
+  write_raw(w, fs::join(data, "settings.json"), settings_text(legacy))
+  let _ = load_settings_db(w, data, legacy=false)
+
+  let store = ClipStore::new(data, file_only_key=true)
+  let migrated = store.load_index(w, "3m", now)
+  debug_assert(migrated.length() == 1 && migrated[0].pinned && migrated[0].text == "ssh prod@example.com", "legacy pin migrated into clips")
+
+  // Ingest entries at 10d, 45d, and 100d old (plus a 100d old pinned entry).
+  let p10 = desktop::encode_text_payload("clip-10-days-old")
+  let p45 = desktop::encode_text_payload("clip-45-days-old")
+  let p100 = desktop::encode_text_payload("clip-100-days-old")
+  let p100_pin = desktop::encode_text_payload("clip-100-days-pinned")
+  let _ = store.ingest_envelope(w, build_capture_envelope(false, "clip-10-days-old", "A", Bytes::new(0), p10), now - 10L * day)
+  let _ = store.ingest_envelope(w, build_capture_envelope(false, "clip-45-days-old", "B", Bytes::new(0), p45), now - 45L * day)
+  let _ = store.ingest_envelope(w, build_capture_envelope(false, "clip-100-days-old", "C", Bytes::new(0), p100), now - 100L * day)
+  let old_pin = match store.ingest_envelope(w, build_capture_envelope(false, "clip-100-days-pinned", "D", Bytes::new(0), p100_pin), now - 100L * day) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest old pin"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+  }
+  debug_assert(store.set_pinned(w, old_pin.id, true, now - 100L * day).is_some(), "pin 100d clip")
+
+  // forever deletes nothing.
+  debug_assert(store.prune_expired(w, "forever", now) == 0, "forever keeps all")
+  debug_assert(store.load_index(w, "forever", now).length() == 5, "all 5 kept under forever")
+
+  // 3m deletes only the 100d unpinned clip; keeps 100d pinned clip + 45d + 10d + migrated pin.
+  debug_assert(store.prune_expired(w, "3m", now) == 1, "3m expires 100d unpinned")
+  debug_assert(store.load_index(w, "3m", now).length() == 4, "4 remain under 3m")
+
+  // 30d deletes the 45d unpinned clip.
+  debug_assert(store.prune_expired(w, "30d", now) == 1, "30d expires 45d unpinned")
+  debug_assert(store.load_index(w, "30d", now).length() == 3, "3 remain under 30d")
+
+  // 7d deletes the 10d unpinned clip, leaving both pinned clips forever intact.
+  debug_assert(store.prune_expired(w, "7d", now) == 1, "7d expires 10d unpinned")
+  let left = store.load_index(w, "7d", now)
+  debug_assert(left.length() == 2 && left[0].pinned && left[1].pinned, "pinned entries never expire")
+
+  store.close(w)
+  fs::remove_all(w, root) |> ignore
+}
+
+test "persistent Kite UI: pins images, rejects stale paste tickets, and flushes clips before quit" {
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), persistent_clips: true }
+  let cmds : Array[String] = []
+  let k = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::LoadClips(r) => cmds.push("load_clips:" + r)
+      Cmd::SetClipPinned(id, on) => cmds.push("pin:\{id}:\{on}")
+      Cmd::PreparePaste(req, id, plain, paste) => cmds.push("prepare:\{req}:\{id}:\{plain}:\{paste}")
+      Cmd::FlushClips => cmds.push("flush")
+      Cmd::PruneExpiredClips(r) => cmds.push("prune:" + r)
+      _ => ()
+    }
+  })
+  k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true }))
+  debug_assert(cmds.contains("load_clips:3m"), "startup loads clip index with default 3m retention")
+
+  let records = [
+    ClipRecord::{ id: 10, text: "", source: "PinShot", image: true, pinned: false, copied_at: 200L, pinned_at: 0L },
+    ClipRecord::{ id: 11, text: "hello world", source: "记事本", image: false, pinned: false, copied_at: 100L, pinned_at: 0L },
+  ]
+  k.event(Ev::ClipsLoaded(encode_clip_records(records)))
+  k.summon(Page::Clips)
+  let t = panel_tester(k)
+
+  // Image clip can be pinned in persistent mode AND still offers open in default app.
+  let mut has_pin = false
+  let mut has_open = false
+  for a in k.acts() {
+    if a.id == "pin" { has_pin = true }
+    if a.id == "open" { has_open = true }
+  }
+  debug_assert(has_pin && has_open, "persistent image clip offers both pin and open")
+  k.toggle_pin_key("clip:10")
+  debug_assert(cmds.contains("pin:10:true"), "pin command sent")
+  debug_assert(k.clip_records.get()[0].pinned, "optimistic pin applied")
+
+  // Stale PasteReady ticket (after user moved selection to row 1) is discarded without touching clipboard.
+  k.select(0)
+  k.choose("default")
+  let stale_req = k.paste_req_id.v
+  k.select(1)
+  k.event(Ev::PasteReady(stale_req, 777, false, true))
+  debug_assert(calls.log.contains("discard_ticket 777"), "stale ticket discarded")
+  for line in calls.log {
+    debug_assert(!line.starts_with("put_ticket "), "stale ticket never writes clipboard")
+  }
+
+  // Fresh PasteReady ticket consumes cleanly and dismisses panel.
+  k.choose("default")
+  let fresh_req = k.paste_req_id.v
+  k.event(Ev::PasteReady(fresh_req, 888, false, true))
+  debug_assert(!k.shown.get() && calls.log.contains("put_ticket 888 plain=false paste=true"), "fresh ticket pasted")
+
+  // Shortening retention dispatches immediate prune.
+  k.set_clip_retention("7d")
+  debug_assert(cmds.contains("prune:7d"), "retention change prunes immediately")
+
+  // cmd:quit flushes clips before invoking sys.quit.
+  k.command("cmd:quit")
+  debug_assert(cmds.contains("flush") && !calls.log.contains("quit"), "quit waits for clip flush")
+  k.event(Ev::ClipsFlushed)
+  debug_assert(calls.log.contains("quit"), "quit fires after ClipsFlushed")
+  t.dispose()
+}
+
+test "clip_store benchmark: 10,000 unlimited entries browse, type filter, incremental upsert, and full-history search" {
+  let records : Array[ClipRecord] = []
+  for i in 0..<10000 {
+    let id = 10000 - i
+    let is_img = i == 9500
+    let text = if is_img {
+      ""
+    } else if i == 9876 {
+      "rare_needle_9876_kitebar_architecture_b"
+    } else {
+      "clipboard history item number \{i} from daily coding workflow"
+    }
+    records.push(ClipRecord::{
+      id,
+      text,
+      source: if is_img { "PinShot" } else { "VS Code" },
+      image: is_img,
+      pinned: i == 0,
+      copied_at: (1800000000 - i).to_int64(),
+      pinned_at: if i == 0 { 1800000000L } else { 0L },
+    })
+  }
+  let cache : signals::Ref[Map[Int, CachedClipEntry]] = signals::ref_new(Map::new())
+  let cat = clip_catalog_persistent(records, cache)
+
+  // 1. Unlimited empty-query browse: all 10,000 rows visible with zero 100-item truncation.
+  let t0 = hostapi::now()
+  let all_rows = clip_rows(cat, "", "all")
+  let browse_ms = hostapi::now() - t0
+  debug_assert(all_rows.length() == 10000, "all 10,000 rows exposed without 100-item cap")
+
+  // 2. Type filter finds image at position 9,500 (proves no pre-truncation before type filter).
+  let img_rows = clip_rows(cat, "", "image")
+  debug_assert(img_rows.length() == 1 && img_rows[0].id == "clip:500", "image at index 9500 found by type filter")
+
+  // 3. Incremental upsert of 1 new clip reuses 10,000 cached lowercased entries in O(1).
+  let next_records = insert_clip_record(records, ClipRecord::{
+    id: 10001,
+    text: "freshly copied snippet",
+    source: "Terminal",
+    image: false,
+    pinned: false,
+    copied_at: 1800000001L,
+    pinned_at: 0L,
+  })
+  let t1 = hostapi::now()
+  let cat2 = clip_catalog_persistent(next_records, cache)
+  let upsert_ms = hostapi::now() - t1
+  debug_assert(cat2.rows.length() == 10001 && cat2.rows[1].id == "clip:10001", "incremental upsert placed right after pinned")
+
+  // 4. Full-history search across all 10,001 entries finds needle at index 9,877.
+  let t2 = hostapi::now()
+  let hits = clip_rows(cat2, "needle_9876", "all")
+  let search_ms = hostapi::now() - t2
+  debug_assert(hits.length() == 1 && hits[0].id == "clip:124", "needle at tail of 10,001 clips found")
+  debug_assert(browse_ms < 50.0 && upsert_ms < 200.0 && search_ms < 200.0,
+    "10k perf regression: browse=\{browse_ms}ms upsert=\{upsert_ms}ms search=\{search_ms}ms")
+}

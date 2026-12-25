@@ -38,6 +38,15 @@ extern "C" fn native_format_unix_local(secs : Int64) -> Ptr = "kb_format_unix_lo
 extern "C" fn native_put_text(data : Ptr, n : Int, paste : Int) -> Int = "kb_put_text"
 extern "C" fn native_system_action(data : Ptr, n : Int) -> Int = "kb_system_action"
 extern "C" fn native_open_clip_image(id : Int) -> Int = "kb_open_clip_image"
+extern "C" fn native_open_clip_payload(id : Int, payload : Ptr, n : Int, thumb : Ptr, tn : Int) -> Int = "kb_open_clip_payload"
+extern "C" fn native_set_handoff(on : Int) -> Unit = "kb_set_handoff"
+extern "C" fn native_stop_clip_handoff() -> Unit = "kb_stop_clip_handoff"
+extern "C" fn native_wait_clip_event(seen_seq : Int64) -> Int64 = "kb_wait_clip_event"
+extern "C" fn native_take_captured_clip() -> Ptr = "kb_take_captured_clip"
+extern "C" fn native_prepare_clip(payload : Ptr, n : Int, thumb : Ptr, tn : Int) -> Int = "kb_prepare_clip"
+extern "C" fn native_discard_ticket(ticket_id : Int) -> Unit = "kb_discard_ticket"
+extern "C" fn native_put_ticket(ticket_id : Int, plain : Int, paste : Int) -> Int = "kb_put_ticket"
+extern "C" fn native_encode_text_payload(data : Ptr, n : Int) -> Ptr = "kb_encode_text_payload"
 extern "C" fn native_take_legacy_run_entry() -> Int = "kb_take_legacy_run_entry"
 
 fn take(p : Ptr) -> Bytes {
@@ -150,6 +159,52 @@ pub fn system_action(action : String) -> Bool {
 /// Export a full-resolution image clip to a temporary file and open it in the OS default viewer.
 pub fn open_clip_image(id : Int) -> Bool {
   native_open_clip_image(id) != 0
+}
+
+/// Enable stateless clipboard capture handoff queue (clips go to Pion storage worker instead of native RAM history).
+pub fn set_handoff(on : Bool) -> Unit {
+  native_set_handoff(flag(on))
+}
+
+/// Wake and stop any blocking `wait_clip_event` loop on shutdown.
+pub fn stop_clip_handoff() -> Unit {
+  native_stop_clip_handoff()
+}
+
+/// Block with 0% CPU until a new clip arrives in the handoff queue (returns new seq > 0) or stopped (returns 0).
+pub fn wait_clip_event(seen_seq : Int64) -> Int64 {
+  native_wait_clip_event(seen_seq)
+}
+
+/// Non-blocking pop of one serialized `KBCP` captured clip envelope (empty bytes if queue drained).
+pub fn take_captured_clip() -> Bytes {
+  take(native_take_captured_clip())
+}
+
+/// Worker-safe: deserialize a persisted `KBPF` payload (+ optional thumb) into a one-shot restore ticket (> 0).
+pub fn prepare_clip(payload : Bytes, thumb : Bytes) -> Int {
+  native_prepare_clip(bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length())
+}
+
+/// Discard a prepared restore ticket without touching the system clipboard.
+pub fn discard_ticket(ticket_id : Int) -> Unit {
+  native_discard_ticket(ticket_id)
+}
+
+/// Main thread: consume a prepared one-shot ticket, restore clipboard formats, and run the 200ms focus paste flow.
+pub fn put_ticket(ticket_id : Int, plain : Bool, paste : Bool) -> Int {
+  native_put_ticket(ticket_id, flag(plain), flag(paste))
+}
+
+/// Worker-safe: export a persisted `KBPF` image payload to a temp file and open in the OS default viewer.
+pub fn open_clip_payload(clip_id : Int, payload : Bytes, thumb : Bytes) -> Bool {
+  native_open_clip_payload(clip_id, bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length()) != 0
+}
+
+/// Encode plain UTF-8 text into a native `KBPF` payload (for lossless migration of legacy pinned text).
+pub fn encode_text_payload(text : String) -> Bytes {
+  let b = text.to_bytes()
+  take(native_encode_text_payload(bytes_data_ptr(b), b.length()))
 }
 
 /// Main thread, once at start. Whether a Windows build before 0.1.4 had its own launch-at-login entry, which this

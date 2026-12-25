@@ -1,16 +1,36 @@
-// What runs off the render thread (`ui::Worker`): the system's apps listed, their icons read, an app launched, the
-// settings read and written, and release update feeds/timers run off-thread. Cmd and Ev hold only immutable values
-// (strings, booleans, ints), so they pass cleanly between threads.
+// What runs off the render thread (`ui::Worker`): the system's apps listed, their icons read, an app launched,
+// SQLite settings & encrypted clipboard persistence (`ClipStore` on a dedicated single-writer storage worker),
+// and release update feeds/timers run off-thread. Cmd and Ev hold only immutable values (strings, booleans, ints),
+// so they pass cleanly between threads.
 
 import "codec"
 import "desktop"
 import "fs"
 import "ui"
+import "updater_sys"
 
 pub enum Cmd {
   LoadSettings
   SaveSettings(String)
   RecordUse(String, Int, Int, Int)
+  /// Load & decrypt lightweight clipboard metadata index (migrating legacy pins and pruning expired).
+  LoadClips(String)
+  /// Drain queued native clipboard captures into encrypted SQLite + external `.enc` files.
+  DrainCapturedClips
+  /// Lazy-load & decrypt a single 256px clip thumbnail on demand.
+  LoadClipThumb(Int)
+  /// Lazy-load & decrypt a single clip payload and prepare a one-shot native restore ticket (`req_id, clip_id, plain, paste`).
+  PreparePaste(Int, Int, Bool, Bool)
+  /// Toggle pinned state on a stored clip (`clip_id, pinned`).
+  SetClipPinned(Int, Bool)
+  /// Delete a single stored clip (`clip_id`).
+  DeleteStoredClip(Int)
+  /// Clear all non-pinned stored clips while preserving every pinned entry.
+  ClearStoredClips
+  /// Re-apply retention expiry when the user shortens retention or on periodic wake.
+  PruneExpiredClips(String)
+  /// Drain remaining captures and close `kitebar.db` cleanly before exit or auto-update restart.
+  FlushClips
   LoadApps
   Icon(String)
   Launch(String)
@@ -29,6 +49,18 @@ pub enum Cmd {
 pub enum Ev {
   /// The kept settings' text ("" none yet).
   Settings(String)
+  /// Encoded lightweight clipboard index (`encode_clip_records`).
+  ClipsLoaded(String)
+  /// Single captured/deduplicated clip upserted into `kitebar.db`: `(id, copied_at, pinned_at, text, source, image)`.
+  ClipUpserted(Int, Int64, Int64, String, String, Bool)
+  /// Decrypted thumbnail PNG in base64 for `clip:<id>`.
+  ClipThumb(Int, String)
+  /// One-shot native restore ticket ready: `(req_id, ticket_id, plain, paste)`.
+  PasteReady(Int, Int, Bool, Bool)
+  /// Stored clip pin state updated: `(clip_id, pinned_at_or_0)`.
+  ClipPinned(Int, Int64)
+  /// Storage worker finished draining captures and closed `kitebar.db`.
+  ClipsFlushed
   /// The apps, one `title \t path` a line.
   Apps(String)
   /// An app's icon, its PNG in base64 (bytes are not handed between threads).
@@ -79,9 +111,46 @@ fn start_worker(world : World, s : Scope, data_root : String) -> ui::Worker[Cmd,
   worker
 }
 
-// Keep worker wakes independent of window visibility. App/icon IO, paste timers,
-// update HTTP fetches, update progress polls, and 15s/24h update schedules each
-// own a dedicated worker so none can stall another.
+/// Dedicated single-writer storage worker owning the persistent `kitebar.db` connection and clip encryption key.
+fn start_storage_worker(world : World, s : Scope, data_root : String) -> ui::Worker[Cmd, Ev] {
+  let (worker, ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  spawn(s, fn() -> Unit {
+    let store = ClipStore::new(data_root)
+    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) { handle_storage(world, store, cmd, emit) })
+    store.close(world)
+  })
+  worker
+}
+
+/// Blocking native handoff consumer (0% idle CPU) that wakes `storage_worker` whenever a new clip is captured.
+fn start_clip_capture_loop(s : Scope, storage_worker : ui::Worker[Cmd, Ev]) -> Unit {
+  desktop::set_handoff(true)
+  spawn(s, fn() -> Unit {
+    let mut seen = 0L
+    while true {
+      let next = desktop::wait_clip_event(seen)
+      if next == 0L {
+        break
+      }
+      seen = next
+      storage_worker.send(Cmd::DrainCapturedClips) |> ignore
+    }
+  })
+}
+
+fn is_storage_cmd(cmd : Cmd) -> Bool {
+  match cmd {
+    Cmd::LoadSettings | Cmd::SaveSettings(_) | Cmd::RecordUse(_, _, _, _) |
+    Cmd::LoadClips(_) | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) |
+    Cmd::PreparePaste(_, _, _, _) | Cmd::SetClipPinned(_, _) | Cmd::DeleteStoredClip(_) |
+    Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::FlushClips | Cmd::OpenClipImage(_) => true
+    _ => false
+  }
+}
+
+// Keep worker wakes independent of window visibility. App/icon IO, SQLite storage,
+// paste timers, update HTTP fetches, update progress polls, and 15s/24h update
+// schedules each own a dedicated worker so none can stall another.
 fn bind_workers(
   sys : Sys,
   worker : ui::Worker[Cmd, Ev],
@@ -89,6 +158,7 @@ fn bind_workers(
   updater_worker : ui::Worker[Cmd, Ev],
   update_timer : ui::Worker[Cmd, Ev],
   update_sched : ui::Worker[Cmd, Ev],
+  storage_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
 ) -> Kite {
   let k = Kite::new(sys, fn(cmd : Cmd) {
     match cmd {
@@ -96,16 +166,104 @@ fn bind_workers(
       Cmd::FetchUpdateFeed(_, _) => updater_worker.send(cmd) |> ignore
       Cmd::WaitUpdate(_, _) => update_timer.send(cmd) |> ignore
       Cmd::WaitUpdateSchedule(_, _) => update_sched.send(cmd) |> ignore
-      _ => worker.send(cmd) |> ignore
+      _ =>
+        if is_storage_cmd(cmd) {
+          match storage_worker {
+            Some(sw) => sw.send(cmd) |> ignore
+            None => worker.send(cmd) |> ignore
+          }
+        } else {
+          worker.send(cmd) |> ignore
+        }
     }
   })
   let receive = fn(ev : Ev) { k.event(ev) }
   timer.bind(receive)
   worker.bind(receive)
+  match storage_worker {
+    Some(sw) => sw.bind(receive)
+    None => ()
+  }
   updater_worker.bind(receive)
   update_timer.bind(receive)
   update_sched.bind(receive)
   k
+}
+
+fn drain_captured_into_store(world : World, store : ClipStore, emit : (Ev) -> Unit) -> Unit {
+  while true {
+    let raw = desktop::take_captured_clip()
+    if raw.length() == 0 {
+      break
+    }
+    let now = updater_sys::wall_unix()
+    match store.ingest_envelope(world, raw, now) {
+      Some(rec) => emit(Ev::ClipUpserted(rec.id, rec.copied_at, rec.pinned_at, rec.text, rec.source, rec.image))
+      None => ()
+    }
+  }
+}
+
+pub fn handle_storage(world : World, store : ClipStore, cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+  match cmd {
+    Cmd::LoadSettings => emit(Ev::Settings(store.load_settings(world, legacy=fs::is_windows())))
+    Cmd::SaveSettings(text) => emit(Ev::Saved(store.save_settings(world, text)))
+    Cmd::RecordUse(id, count, last_seq, seq) => emit(Ev::Saved(store.record_use(world, id, count, last_seq, seq)))
+    Cmd::LoadClips(retention) => {
+      let now = updater_sys::wall_unix()
+      let rows = store.load_index(world, retention, now)
+      emit(Ev::ClipsLoaded(encode_clip_records(rows)))
+    }
+    Cmd::DrainCapturedClips => drain_captured_into_store(world, store, emit)
+    Cmd::LoadClipThumb(id) => {
+      let png = store.read_thumb(world, id)
+      if png.length() > 0 {
+        emit(Ev::ClipThumb(id, codec::base64(png)))
+      }
+    }
+    Cmd::PreparePaste(req_id, clip_id, plain, paste) => {
+      let ticket = match store.read_payload(world, clip_id) {
+        Some((payload, thumb)) => desktop::prepare_clip(payload, thumb)
+        None => 0
+      }
+      emit(Ev::PasteReady(req_id, ticket, plain, paste))
+    }
+    Cmd::SetClipPinned(id, pinned) => {
+      let now = updater_sys::wall_unix()
+      match store.set_pinned(world, id, pinned, now) {
+        Some(ts) => emit(Ev::ClipPinned(id, ts))
+        None => emit(Ev::Saved(false))
+      }
+    }
+    Cmd::DeleteStoredClip(id) => {
+      let now = updater_sys::wall_unix()
+      emit(Ev::Saved(store.delete_clip(world, id, now)))
+    }
+    Cmd::ClearStoredClips => {
+      let now = updater_sys::wall_unix()
+      emit(Ev::Saved(store.clear_unpinned(world, now)))
+    }
+    Cmd::PruneExpiredClips(retention) => {
+      let now = updater_sys::wall_unix()
+      if store.prune_expired(world, retention, now) > 0 {
+        let rows = store.load_index(world, retention, now)
+        emit(Ev::ClipsLoaded(encode_clip_records(rows)))
+      }
+    }
+    Cmd::OpenClipImage(id) => {
+      let ok = match store.read_payload(world, id) {
+        Some((payload, thumb)) => desktop::open_clip_payload(id, payload, thumb)
+        None => desktop::open_clip_image(id)
+      }
+      emit(Ev::ClipImageOpened(ok))
+    }
+    Cmd::FlushClips => {
+      drain_captured_into_store(world, store, emit)
+      store.close(world)
+      emit(Ev::ClipsFlushed)
+    }
+    _ => ()
+  }
 }
 
 /// `data_root`: the host's data folder (`hostapi::data_root()`, read once on the main thread), where settings are kept.
@@ -131,17 +289,18 @@ pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -
     Cmd::Launch(path) => emit(Ev::Launched(path, desktop::launch(path)))
     Cmd::OpenClipImage(id) => emit(Ev::ClipImageOpened(desktop::open_clip_image(id)))
     Cmd::Wait(ms, tag) => {
-      sleep_ms(world, ms)
+      sleep(world, ms)
       emit(Ev::Waited(tag))
     }
     Cmd::FetchUpdateFeed(url, manual) =>
-    match fetch_feed_text(world, url) {
-      Ok(text) => emit(Ev::UpdateFeed(true, text, manual))
-      Err(err) => emit(Ev::UpdateFeed(false, err, manual))
-    }
+      match fetch_update_feed(world, url) {
+        Ok(text) => emit(Ev::UpdateFeed(true, text, manual))
+        Err(err) => emit(Ev::UpdateFeed(false, err, manual))
+      }
     Cmd::WaitUpdate(ms, tag) | Cmd::WaitUpdateSchedule(ms, tag) => {
-      sleep_ms(world, ms)
+      sleep(world, ms)
       emit(Ev::UpdateTick(tag))
     }
+    _ => ()
   }
 }

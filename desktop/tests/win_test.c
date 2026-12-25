@@ -712,7 +712,29 @@ int main(void) {
     free(dl);
     free(dk);
     assert(kb_put_text("", 0, 0) == 0);
-    puts("timestamp formatter, known folder paths, put_text guard and unknown system action passed");
+    // Stateless handoff queue + KBPF payload encode + one-shot restore ticket roundtrip.
+    kb_clear();
+    kb_set_handoff(1);
+    Clip *hc = new_clip("Notepad");
+    const wchar_t wmsg[] = L"handoff-win";
+    prefix(hc->text, "handoff-win", KB_MAX_TEXT);
+    assert(add_part(hc, KB_FMT_TEXT, wmsg, sizeof(wmsg)));
+    insert(hc);
+    assert(length == 0);
+    Blob *env = kb_take_captured_clip();
+    assert(env && env->size > 28 && memcmp(env->bytes, "KBCP", 4) == 0);
+    kb_free(env);
+    assert(kb_take_captured_clip() == NULL);
+    Blob *encoded = kb_encode_text_payload("migrated-win", 12);
+    assert(encoded && encoded->size > 16 && memcmp(encoded->bytes, "KBPF", 4) == 0);
+    int tid = kb_prepare_clip(encoded->bytes, encoded->size, NULL, 0);
+    assert(tid > 0);
+    kb_discard_ticket(tid);
+    assert(kb_put_ticket(tid, 0, 0) == 0);
+    kb_free(encoded);
+    kb_set_handoff(0);
+    kb_clear();
+    puts("timestamp formatter, known folder paths, put_text guard, handoff ticket and unknown system action passed");
   }
   CoUninitialize();
   return 0;

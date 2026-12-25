@@ -59,6 +59,12 @@ pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
       calls.log.push("put \{id} plain=\{plain} paste=\{paste}")
       if paste { 2 } else { 1 }
     },
+    put_ticket: fn(tid, plain, paste) {
+      calls.log.push("put_ticket \{tid} plain=\{plain} paste=\{paste}")
+      if paste { 2 } else { 1 }
+    },
+    discard_ticket: fn(tid) { calls.log.push("discard_ticket \{tid}") },
+    persistent_clips: false,
     show_panel: fn() {
       calls.log.push("show")
       true
@@ -181,6 +187,13 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
       }
       Cmd::WaitUpdate(_, tag) | Cmd::WaitUpdateSchedule(_, tag) =>
         calls.log.push("wait_update " + tag)
+      Cmd::LoadClips(_) => emit(Ev::ClipsLoaded(""))
+      Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) | Cmd::DeleteStoredClip(_) |
+      Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) => ()
+      Cmd::PreparePaste(req_id, clip_id, plain, paste) =>
+        emit(Ev::PasteReady(req_id, clip_id, plain, paste))
+      Cmd::SetClipPinned(id, pinned) => emit(Ev::ClipPinned(id, if pinned { 1L } else { 0L }))
+      Cmd::FlushClips => emit(Ev::ClipsFlushed)
     }
   })
   let k = Kite::new(fixture_sys(calls, mac=mac), fn(c : Cmd) { worker.send(c) |> ignore })

@@ -49,7 +49,9 @@ fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
       let row = r()
       if row.hint == "color" || row.tag == clip_type_label("color") {
         "color"
-      } else if row.id.starts_with("pin:") {
+      } else if row.icon == "image" {
+        "image"
+      } else if row.id.starts_with("pin:") || row.tag == "置顶" {
         "pin"
       } else {
         row.icon
@@ -166,6 +168,16 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
     }
     if !key.starts_with("clip:") { return }
     let id = digits(key.slice(5, key.length()))
+    if k.sys.persistent_clips {
+      for r in signals::untracked(fn() { k.clip_records.get() }) {
+        if r.id == id {
+          let c = desktop::Clip::{ id: r.id, text: r.text, source: r.source, image: r.image }
+          clip_detail(right, k, key, c, pinned=r.pinned)
+          break
+        }
+      }
+      return
+    }
     for c in signals::untracked(fn() { k.clips.get() }) {
       if c.id == id {
         clip_detail(right, k, key, c)
@@ -231,7 +243,7 @@ fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pi
       }
     }
   })
-  let header_extra : Option[(view::View) -> Unit] = if c.image { None } else {
+  let header_extra : Option[(view::View) -> Unit] = if c.image && !k.sys.persistent_clips { None } else {
     Some(fn(slot : view::View) { pin_button(slot, k, key, pinned) })
   }
   detail_info(right, info, header_extra~)

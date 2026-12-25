@@ -163,7 +163,7 @@ fn better(a : Item, x : Double, b : Item, y : Double, recent : Bool) -> Bool {
 
 // Keep just the visible top results, inserting after equal keys so input order
 // breaks ties. Empty queries skip all text work and use only usage history.
-pub fn search(items : Array[Item], query : String, limit : Int) -> Array[Int] {
+pub fn search_where(items : Array[Item], query : String, limit : Int, keep : (Int) -> Bool) -> Array[Int] {
   let out : Array[Int] = []
   if limit <= 0 || query.length() > 8192 {
     return out
@@ -172,6 +172,9 @@ pub fn search(items : Array[Item], query : String, limit : Int) -> Array[Int] {
   let compact = q.replace(" ", "").replace("-", "")
   let scores : Array[Double] = []
   for i, it in items {
+    if !keep(i) {
+      continue
+    }
     let rank = if q == "" { 1.0 } else { score(it, q, compact) }
     if rank <= 0.0 {
       continue
@@ -204,4 +207,8 @@ pub fn search(items : Array[Item], query : String, limit : Int) -> Array[Int] {
     scores[lo] = rank
   }
   out
+}
+
+pub fn search(items : Array[Item], query : String, limit : Int) -> Array[Int] {
+  search_where(items, query, limit, fn(_i) { true })
 }
