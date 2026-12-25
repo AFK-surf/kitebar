@@ -247,6 +247,27 @@ static void test_identical_shortcut_dedup(void) {
   free(wsub);
   free(wdir);
   puts("app directory watcher passed");
+
+  // Verify PNG clip image export writes the full bytes to %TEMP% cleanly.
+  {
+    Clip *c = new_clip(NULL);
+    c->id = 4242;
+    const char png_bytes[] = "\x89PNG\r\n\x1a\nfake";
+    assert(add_part(c, KB_FMT_PNG, png_bytes, sizeof(png_bytes) - 1));
+    wchar_t exported[MAX_PATH] = {0};
+    assert(write_clip_image(c, exported, MAX_PATH));
+    assert(wcsstr(exported, L"kitebar-clip-4242.png") != NULL);
+    HANDLE rf = CreateFileW(exported, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(rf != INVALID_HANDLE_VALUE);
+    char buf[32] = {0};
+    DWORD got = 0;
+    assert(ReadFile(rf, buf, sizeof(buf), &got, NULL) && got == sizeof(png_bytes) - 1 && !memcmp(buf, png_bytes, got));
+    CloseHandle(rf);
+    assert(DeleteFileW(exported));
+    drop(c);
+    assert(kb_open_clip_image(-1) == 0);
+    puts("clip image export passed");
+  }
 }
 
 static Blob *fixture_png(Blob *dib, UINT side) {

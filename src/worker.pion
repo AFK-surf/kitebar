@@ -13,6 +13,7 @@ pub enum Cmd {
   LoadApps
   Icon(String)
   Launch(String)
+  OpenClipImage(Int)
   SystemAction(String, String)
   /// Paste retries and smoke steps wake the host even when all windows are hidden.
   Wait(Int, String)
@@ -32,6 +33,7 @@ pub enum Ev {
   /// An app's icon, its PNG in base64 (bytes are not handed between threads).
   Icon(String, String)
   Launched(String, Bool)
+  ClipImageOpened(Bool)
   SystemAction(String, Bool)
   Saved(Bool)
   Waited(String)
@@ -125,6 +127,7 @@ pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -
     }
     Cmd::SystemAction(action, message) => emit(Ev::SystemAction(message, desktop::system_action(action)))
     Cmd::Launch(path) => emit(Ev::Launched(path, desktop::launch(path)))
+    Cmd::OpenClipImage(id) => emit(Ev::ClipImageOpened(desktop::open_clip_image(id)))
     Cmd::Wait(ms, tag) => {
       sleep_ms(world, ms)
       emit(Ev::Waited(tag))
