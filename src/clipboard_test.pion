@@ -86,7 +86,7 @@ test "clipboard view shares the searchable picker across clips and quicklinks" {
     k.open_page(Page::Clips)
     let t = panel_tester(k, dark=mac)
     debug_assert(t.find("全部类型").is_none(), "clips page relies on pill filter bar instead of top dropdown")
-    let primary = if mac { ui::mod_meta } else { ui::mod_ctrl }
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
     t.key(ui::key_of_char('p'), mods=primary)
     t.frame(ms=16.0)
     debug_assert(k.types_open.get() && k.type_field.focused(), "search focused")
