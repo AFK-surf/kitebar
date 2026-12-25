@@ -158,6 +158,8 @@ pub struct Kite {
   pending_ticket : signals::Ref[Option[(Int, Bool, Double)]]
   /// Pending quit / update-apply action waiting for `Cmd::FlushClips` to finish cleanly.
   pending_exit_action : signals::Ref[Option[String]]
+  /// Suppress blur-driven dismiss while an external image viewer takes focus after clicking a clip preview.
+  ignore_blur_until_ms : signals::Ref[Double]
   /// Only the current wake may retry a paste. No clip data crosses the worker boundary.
   paste_wake : signals::Ref[Option[(String, Double)]]
   paste_seq : signals::Ref[Int]
@@ -360,6 +362,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     paste_req_id: signals::ref_new(0),
     pending_ticket: signals::ref_new(None),
     pending_exit_action: signals::ref_new(None),
+    ignore_blur_until_ms: signals::ref_new(0.0),
     paste_wake: signals::ref_new(None),
     paste_seq: signals::ref_new(0),
     update: signals::signal_by(UpdateUiState::Idle, same=fn(a, b) { a == b }),
@@ -1299,6 +1302,7 @@ pub fn Kite::scroll_by(self : Kite, by : Int) -> Unit {
 
 pub fn Kite::select(self : Kite, i : Int) -> Unit {
   self.cancel_pending_paste()
+  self.ignore_blur_until_ms.v = 0.0
   self.hovered.set(None)
   self.selected.set(i)
   let top = self.top.get()
@@ -1312,6 +1316,7 @@ pub fn Kite::select(self : Kite, i : Int) -> Unit {
 /// The query changed: the first row selected again, the list from its top, the action menu closed.
 pub fn Kite::set_query(self : Kite, q : String) -> Unit {
   self.pending.v = None
+  self.ignore_blur_until_ms.v = 0.0
   self.close_menus()
   signals::batch(fn() {
     self.query.set(q)
@@ -1447,12 +1452,20 @@ fn Kite::cancel_pending_paste(self : Kite) -> Unit {
   }
 }
 
+pub fn Kite::on_panel_blur(self : Kite, now_ms~ : Double = hostapi::now()) -> Unit {
+  if now_ms < self.ignore_blur_until_ms.v {
+    return
+  }
+  self.dismiss()
+}
+
 pub fn Kite::dismiss(self : Kite) -> Unit {
   if !self.shown.get() {
     return
   }
   (self.sys.hide_panel)()
   self.cancel_pending_paste()
+  self.ignore_blur_until_ms.v = 0.0
   self.close_menus(refocus=false)
   signals::batch(fn() {
     self.shown.set(false)
@@ -1472,6 +1485,7 @@ pub fn Kite::open_page(self : Kite, page : Page, direct~ : Bool = false, section
   self.close_menus(refocus=false)
   self.direct_clips.v = direct
   self.cancel_pending_paste()
+  self.ignore_blur_until_ms.v = 0.0
   if page != Page::Clips {
     self.forget_clip_images()
   }
@@ -1950,7 +1964,7 @@ pub fn Kite::open_clip_image(self : Kite, id : Int) -> Unit {
   if id < 0 {
     return
   }
-  self.dismiss()
+  self.ignore_blur_until_ms.v = hostapi::now() + 3000.0
   (self.send)(Cmd::OpenClipImage(id))
 }
 
@@ -3088,7 +3102,13 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
         (self.sys.notify)("无法打开此项目")
       }
     Ev::ClipImageOpened(ok) =>
-      if !ok {
+      if ok {
+        let next = hostapi::now() + 2000.0
+        if next > self.ignore_blur_until_ms.v {
+          self.ignore_blur_until_ms.v = next
+        }
+      } else {
+        self.ignore_blur_until_ms.v = 0.0
         (self.sys.notify)("无法打开图片")
       }
     Ev::Saved(ok) =>
