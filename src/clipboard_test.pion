@@ -1,4 +1,5 @@
 import "desktop"
+import "hostapi"
 import "ui"
 import "utf16"
 import "view"
@@ -224,7 +225,7 @@ test "clicking a clipboard history row selects it without pasting" {
   t.dispose()
 }
 
-test "clicking an image clip preview opens it in the default app" {
+test "clicking an image clip preview opens it in the default app without closing clipboard history" {
   let calls = Calls::new([
     desktop::Clip::{ id: 33, text: "", source: "pinshot", image: true },
   ])
@@ -241,8 +242,14 @@ test "clicking an image clip preview opens it in the default app" {
   debug_assert(has_open_act, "image clip action menu offers open in default app")
   t.click(view::Role::Button, label="用默认应用打开图片")
   t.frame(ms=16.0)
-  debug_assert(!k.shown.get(), "panel dismisses when opening image")
+  debug_assert(k.shown.get() && k.page.get() == Page::Clips, "clipboard history stays open when opening preview")
   debug_assert(calls.log.contains("open_clip_image 33"), "preview click dispatches OpenClipImage")
+  // Immediate window blur caused by the external image viewer taking focus must not close the panel.
+  k.on_panel_blur()
+  debug_assert(k.shown.get() && k.page.get() == Page::Clips, "viewer focus steal does not dismiss panel")
+  // After the grace window expires, outside focus loss dismisses normally.
+  k.on_panel_blur(now_ms=hostapi::now() + 5000.0)
+  debug_assert(!k.shown.get(), "later blur dismisses normally")
   w.close()
   t.dispose()
 }

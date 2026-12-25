@@ -246,7 +246,7 @@ fn run_app(
   })
   ui::on_message(hostapi::system_channel, fn(json : String, _b : Option[Bytes]) {
     match hostapi::system_window_blur(json) {
-      Some(wid) if wid == panel_wid.v && wid > 0 => k.dismiss()
+      Some(wid) if wid == panel_wid.v && wid > 0 => k.on_panel_blur()
       _ => ()
     }
     if !k.sys.mac && tray_opens(json) {
