@@ -1,0 +1,5 @@
+import "sqlite"
+
+pub fn storage_engine_version() -> String {
+  sqlite::sqlite_libversion()
+}

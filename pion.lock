@@ -107,6 +107,13 @@ rev = "3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74"
 subdir = "packages/signals"
 
 [[package]]
+name = "sqlite"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:sqlite-v0.1.17"
+rev = "4f68fb499b673cd030ff479103c40073f1490ad5"
+subdir = "packages/sqlite"
+
+[[package]]
 name = "svg"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:3663bf0483bee621a3d1a8e3b5ab1e0f291d0f74"

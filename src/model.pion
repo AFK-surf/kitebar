@@ -2721,7 +2721,7 @@ pub let smoke_gap_ms : Int = 800
 
 pub fn Kite::smoke_start(self : Kite) -> Unit {
   self.smoke.v = true
-  (self.sys.log)("kitebar smoke: shown")
+  (self.sys.log)("kitebar smoke: shown storage=" + storage_engine_version())
   (self.send)(Cmd::Wait(smoke_gap_ms, "hide"))
 }
 
