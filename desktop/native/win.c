@@ -46,28 +46,104 @@ static int skip_title(const wchar_t *title) {
          (n > 10 && !_wcsicmp(title + n - 10, L" Uninstall")) ||
          !wcsncmp(title, L"\x5378\x8f7d", 2);
 }
-// One scan owns a half-full-at-most table of 1-based row indices.
+// One scan owns half-full-at-most tables of 1-based row indices (by path)
+// and optional shortcut identities (lowercased display name + target + args).
 // Reallocating Rows.items does not invalidate an index.
 typedef struct {
   Rows *rows;
   uint16_t slots[2 * KB_MAX_APPS];
+  char *ident_keys[2 * KB_MAX_APPS];
 } AppScan;
+
+static uint32_t fnv1a(const char *s) {
+  uint32_t hash = 2166136261u;
+  for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
+    hash = (hash ^ *p) * 16777619u;
+  return hash;
+}
+
+static void free_app_scan(AppScan *scan) {
+  for (unsigned i = 0; i < 2 * KB_MAX_APPS; ++i) {
+    free(scan->ident_keys[i]);
+    scan->ident_keys[i] = NULL;
+  }
+}
+
+static wchar_t *trim_wide(wchar_t *s) {
+  while (*s == L' ' || *s == L'\t' || *s == L'\r' || *s == L'\n') ++s;
+  size_t n = wcslen(s);
+  while (n && (s[n - 1] == L' ' || s[n - 1] == L'\t' || s[n - 1] == L'\r' || s[n - 1] == L'\n'))
+    s[--n] = 0;
+  return s;
+}
+
+static char *shortcut_identity(const wchar_t *title, const wchar_t *path) {
+  if (!title || !*title || !path || _wcsicmp(PathFindExtensionW(path), L".lnk")) return NULL;
+  IShellLinkW *link = NULL;
+  IPersistFile *file = NULL;
+  wchar_t target[MAX_PATH] = {0};
+  wchar_t args[1024] = {0};
+  char *key = NULL;
+  if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                 &IID_IShellLinkW, (void **)&link)) && link &&
+      SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file)) && file &&
+      SUCCEEDED(IPersistFile_Load(file, path, STGM_READ)) &&
+      SUCCEEDED(IShellLinkW_GetPath(link, target, MAX_PATH, NULL, 0)) && target[0]) {
+    if (FAILED(IShellLinkW_GetArguments(link, args, 1024))) args[0] = 0;
+    wchar_t *clean_args = trim_wide(args);
+    wchar_t *low_title = _wcsdup(title);
+    wchar_t *low_target = _wcsdup(target);
+    if (low_title && low_target) {
+      CharLowerW(low_title);
+      CharLowerW(low_target);
+      char *t_utf8 = utf8(low_title);
+      char *p_utf8 = utf8(low_target);
+      char *a_utf8 = utf8(clean_args);
+      if (t_utf8 && p_utf8 && a_utf8) {
+        size_t len = strlen(t_utf8) + 1 + strlen(p_utf8) + 1 + strlen(a_utf8) + 1;
+        key = malloc(len);
+        if (key) snprintf(key, len, "%s\n%s\n%s", t_utf8, p_utf8, a_utf8);
+      }
+      free(t_utf8);
+      free(p_utf8);
+      free(a_utf8);
+    }
+    free(low_title);
+    free(low_target);
+  }
+  if (file) IPersistFile_Release(file);
+  if (link) IShellLinkW_Release(link);
+  return key;
+}
 
 static void add_app(AppScan *scan, const wchar_t *title, const wchar_t *path) {
   if (!title || !*title || !path || !*path || skip_title(title)) return;
-  char *name = utf8(title), *target = utf8(path);
+  char *name = utf8(title), *target = utf8(path), *ident = NULL;
   if (name && target) {
-    uint32_t hash = 2166136261u;
-    for (const unsigned char *p = (const unsigned char *)target; *p; ++p)
-      hash = (hash ^ *p) * 16777619u;
-    unsigned slot = hash % (2 * KB_MAX_APPS);
+    unsigned slot = fnv1a(target) % (2 * KB_MAX_APPS);
     while (scan->slots[slot]) {
       if (!strcmp(kb_second(scan->rows, scan->slots[slot] - 1), target)) goto done;
       slot = (slot + 1) % (2 * KB_MAX_APPS);
     }
-    if (add_row(scan->rows, name, target, 0, 0)) scan->slots[slot] = (uint16_t)kb_count(scan->rows);
+    ident = shortcut_identity(title, path);
+    unsigned ident_slot = 0;
+    if (ident) {
+      ident_slot = fnv1a(ident) % (2 * KB_MAX_APPS);
+      while (scan->ident_keys[ident_slot]) {
+        if (!strcmp(scan->ident_keys[ident_slot], ident)) goto done;
+        ident_slot = (ident_slot + 1) % (2 * KB_MAX_APPS);
+      }
+    }
+    if (add_row(scan->rows, name, target, 0, 0)) {
+      scan->slots[slot] = (uint16_t)kb_count(scan->rows);
+      if (ident) {
+        scan->ident_keys[ident_slot] = ident;
+        ident = NULL;
+      }
+    }
   }
 done:
+  free(ident);
   free(name);
   free(target);
 }
@@ -153,6 +229,7 @@ Rows *kb_apps(void) {
     CoTaskMemFree(dir);
   }
   store_apps(&scan);
+  free_app_scan(&scan);
   if (SUCCEEDED(hr)) CoUninitialize();
   return publish(scan.rows);
 }

@@ -175,7 +175,56 @@ static void test_labels(void) {
     }
     assert(kb_count(r) == 4099 && !strcmp(kb_first(r, 4098), "First"));
   }
+  free_app_scan(&scan);
   kb_release(r);
+}
+
+static void write_shortcut(const wchar_t *lnk, const wchar_t *target, const wchar_t *args) {
+  IShellLinkW *link = NULL;
+  IPersistFile *file = NULL;
+  assert(SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                    &IID_IShellLinkW, (void **)&link)) && link);
+  assert(SUCCEEDED(IShellLinkW_SetPath(link, target)));
+  assert(SUCCEEDED(IShellLinkW_SetArguments(link, args)));
+  assert(SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file)) && file);
+  assert(SUCCEEDED(IPersistFile_Save(file, lnk, TRUE)));
+  IPersistFile_Release(file);
+  IShellLinkW_Release(link);
+}
+
+static void test_identical_shortcut_dedup(void) {
+  GUID guid;
+  wchar_t temp[MAX_PATH], name[40], target[MAX_PATH];
+  DWORD n = GetTempPathW(MAX_PATH, temp);
+  assert(n && n < MAX_PATH && temp[n - 1] == L'\\');
+  assert(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(&guid, name, 40));
+  assert(GetModuleFileNameW(NULL, target, MAX_PATH));
+  wchar_t *dir = join(temp, name);
+  wchar_t *d1 = join(dir, L"user"), *d2 = join(dir, L"common");
+  assert(dir && d1 && d2 && CreateDirectoryW(dir, NULL) && CreateDirectoryW(d1, NULL) && CreateDirectoryW(d2, NULL));
+  wchar_t *l1 = join(d1, L"Zen.lnk"), *l2 = join(d2, L"Zen.lnk"), *l3 = join(d2, L"Zen Private.lnk");
+  assert(l1 && l2 && l3);
+  write_shortcut(l1, target, L"");
+  write_shortcut(l2, target, L"  ");
+  write_shortcut(l3, target, L"--private");
+  Rows *r = new_rows();
+  AppScan scan = {0};
+  scan.rows = r;
+  add_app(&scan, L"Zen", l1);
+  add_app(&scan, L"zen", l2);
+  add_app(&scan, L"Zen", l3);
+  assert(kb_count(r) == 2);
+  free_app_scan(&scan);
+  kb_release(r);
+  assert(DeleteFileW(l1) && DeleteFileW(l2) && DeleteFileW(l3));
+  assert(RemoveDirectoryW(d1) && RemoveDirectoryW(d2) && RemoveDirectoryW(dir));
+  free(l1);
+  free(l2);
+  free(l3);
+  free(d1);
+  free(d2);
+  free(dir);
+  puts("identical shortcut dedup passed");
 }
 
 static Blob *fixture_png(Blob *dib, UINT side) {
@@ -533,7 +582,9 @@ static void test_local_files(void) {
   scan.rows = r;
   shortcuts(&scan, dir, 0);
   assert(kb_count(r) == 1 && !strcmp(kb_first(r, 0), "Test & Mock"));
+  free_app_scan(&scan);
   kb_release(r);
+  test_identical_shortcut_dedup();
   char *unlisted = utf8(path);
   assert(unlisted && !kb_icon(unlisted, (int)strlen(unlisted)));
   free(unlisted);
