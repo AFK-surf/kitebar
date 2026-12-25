@@ -403,6 +403,7 @@ fn top_bar(root : view::View, k : Kite) -> Unit {
       .padding((16.0, 0.0, 16.0, 0.0))
       .gap(12.0)
       .align_items(view::Along::Middle)
+      .moves_window(view::Live::Is(true))
     bar.box(fn(lead : view::View) {
       lead.width(22.0).height(22.0).rigid().lies_along(view::Lies::Middle).align_items(view::Along::Middle)
       lead.pick(fn() { k.page.get() == Page::Search }, fn(v : view::View, searching : Bool) {
@@ -733,7 +734,8 @@ fn clips_off(v : view::View, k : Kite) -> Unit {
 
 fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
   root.box(fn(f : view::View) {
-    f.row(true).height(41.0).rigid().padding((8.0, 0.0, 12.0, 0.0)).gap(12.0).align_items(view::Along::Middle)
+    f.row(true).height(41.0).rigid().padding((8.0, 0.0, 12.0, 0.0)).gap(12.0)
+      .align_items(view::Along::Middle).moves_window(view::Live::Is(true))
     f.box(fn(left : view::View) {
       left.row(true).fill().gap(8.0).align_items(view::Along::Middle)
       left.pick(fn() { k.page.get() }, fn(b : view::View, page : Page) {

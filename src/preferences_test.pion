@@ -297,6 +297,8 @@ test "settings close is an inset rounded button on the Mac and the caption butto
     let close = t.get(view::Role::Button, label="关闭设置").rect
     let expected = if mac { (716.0, 4.0, 24.0, 24.0) } else { (706.0, 0.0, 44.0, 32.0) }
     debug_assert(close == expected, "close at \{close.0},\{close.1} \{close.2}x\{close.3}")
+    debug_assert(t.drags_window_at(375.0, 16.0), "settings title bar drags the window")
+    debug_assert(!t.drags_window_at(close.0 + close.2 / 2.0, close.1 + close.3 / 2.0), "close button never drags the window")
     t.move_to(close.0 + close.2 / 2.0, close.1 + close.3 / 2.0)
     t.frame(ms=16.0)
     let mut red = false
@@ -323,6 +325,9 @@ test "settings close is an inset rounded button on the Mac and the caption butto
     t.release(cx, cy)
     t.frame(ms=16.0)
     debug_assert(k.page.get() == Page::Search, "mac=\{mac}: released close leaves the settings")
+    debug_assert(t.drags_window_at(24.0, 32.0), "panel header chrome drags the window")
+    debug_assert(t.drags_window_at(375.0, panel_h - 20.0), "panel footer empty area drags the window")
+    debug_assert(!t.drags_window_at(260.0, 32.0), "search input takes focus instead of dragging the window")
     w.close()
     t.dispose()
   }
