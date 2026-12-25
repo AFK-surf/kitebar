@@ -190,3 +190,14 @@ test "storage_db: migrates settings.json losslessly, upserts uses incrementally,
   debug_assert(fp1.length() == 32 && fp1 == fp2, "keyed fingerprint deterministic")
   fs::remove_all(w, root) |> ignore
 }
+
+test "storage_db: fresh install load does not eagerly create kitebar.db, and first record_use initializes cleanly" (w : World) {
+  let root = store_root(w, "fresh-lazy")
+  let data = fs::join(root, "surf.afk.kitebar")
+  debug_assert(load_settings_db(w, data, legacy=false) == "", "fresh load returns empty")
+  debug_assert(fs::lstat(w, fs::join(data, STORAGE_DB_FILE)).is_err(), "kitebar.db not created on empty load")
+  debug_assert(record_use_db(w, data, "app:Notes", 1, 1, 1), "first record_use initializes db")
+  let loaded = parse_settings(load_settings_db(w, data, legacy=false))
+  debug_assert(loaded.seq == 1 && loaded.uses.length() == 1 && loaded.uses[0].id == "app:Notes", "fresh record_use persisted cleanly")
+  fs::remove_all(w, root) |> ignore
+}

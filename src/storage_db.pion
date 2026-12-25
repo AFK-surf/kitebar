@@ -309,34 +309,46 @@ fn read_settings_from_db(db : sqlite::Db, seq : Int, next_link : Int) -> Result[
 
 /// Load settings from `kitebar.db`, performing a one-time lossless migration from `settings.json`
 /// (or pre-0.1.4 Windows sibling `Kitebar/settings.json`) when the database has not been migrated yet.
+/// On a completely fresh install with neither `kitebar.db` nor `settings.json`, returns `""` without
+/// eagerly creating `kitebar.db`.
 pub fn load_settings_db(world : World, data_root : String, legacy~ : Bool = false) -> String {
   if data_root == "" {
     return ""
   }
-  let db = match open_kitebar_db(world, data_root) {
-    Ok(d) => d
-    Err(_) => return load_settings(world, data_root, legacy=legacy)
-  }
-  let meta = read_meta_migrated(db)
-  match meta {
-    Ok((true, seq, next_link)) => {
-      let out = match read_settings_from_db(db, seq, next_link) {
-        Ok(s) => settings_text(s)
-        Err(_) => ""
+  let db_path = fs::join(data_root, STORAGE_DB_FILE)
+  let db_exists = match fs::lstat(world, db_path) {
+    Ok(m) =>
+      match m.kind {
+        fs::FileKind::File => true
+        _ => return ""
       }
-      db.close() |> ignore
-      return out
+    Err(e) => if not_found(e) { false } else { return load_settings(world, data_root, legacy=legacy) }
+  }
+  if db_exists {
+    let db = match open_kitebar_db(world, data_root) {
+      Ok(d) => d
+      Err(_) => return load_settings(world, data_root, legacy=legacy)
     }
-    _ => ()
+    let meta = read_meta_migrated(db)
+    match meta {
+      Ok((true, seq, next_link)) => {
+        let out = match read_settings_from_db(db, seq, next_link) {
+          Ok(s) => settings_text(s)
+          Err(_) => ""
+        }
+        db.close() |> ignore
+        return out
+      }
+      _ => {
+        db.close() |> ignore
+      }
+    }
   }
   // Not migrated yet: check current settings.json first; fall back to legacy Windows folder only if missing.
   let current = read_in(world, data_root)
   let (source_text, current_path_present) = match current {
     Stored::Text(t) => (t, true)
-    Stored::Refused => {
-      db.close() |> ignore
-      return ""
-    }
+    Stored::Refused => return ""
     Stored::Missing => {
       let parent = parent_dir(data_root)
       if legacy && parent != "" {
@@ -348,6 +360,13 @@ pub fn load_settings_db(world : World, data_root : String, legacy~ : Bool = fals
         ("", false)
       }
     }
+  }
+  if source_text == "" {
+    return ""
+  }
+  let db = match open_kitebar_db(world, data_root) {
+    Ok(d) => d
+    Err(_) => return source_text
   }
   let parsed = parse_settings(source_text)
   let wrote = write_settings_tx(db, parsed, 1).is_ok()
@@ -362,7 +381,7 @@ pub fn load_settings_db(world : World, data_root : String, legacy~ : Bool = fals
       fs::remove_file(world, old_path) |> ignore
     }
   }
-  if source_text == "" { "" } else { settings_text(parsed) }
+  settings_text(parsed)
 }
 
 pub fn save_settings_db(world : World, data_root : String, text : String) -> Bool {
@@ -388,6 +407,15 @@ pub fn record_use_db(world : World, data_root : String, id : String, count : Int
   let db = match open_kitebar_db(world, data_root) {
     Ok(d) => d
     Err(_) => return false
+  }
+  match read_meta_migrated(db) {
+    Ok((true, _, _)) => ()
+    _ => {
+      if write_settings_tx(db, default_settings(), 1).is_err() {
+        db.close() |> ignore
+        return false
+      }
+    }
   }
   let res = db.transaction(fn(d : sqlite::Db) {
     let st = d.prepare(
