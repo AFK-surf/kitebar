@@ -5,7 +5,6 @@
 #endif
 #include <windows.h>
 #include <compressapi.h>
-#include <dpapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlguid.h>
@@ -1311,26 +1310,3 @@ static int take_run_value(const wchar_t *subkey) {
 }
 
 int kb_take_legacy_run_entry(void) { return take_run_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"); }
-
-Blob *kb_protect_key(const void *bytes, int n) {
-  if (!bytes || n <= 0 || n > 4096) return NULL;
-  DATA_BLOB in = {(DWORD)n, (BYTE *)bytes};
-  DATA_BLOB out = {0};
-  if (!CryptProtectData(&in, L"Kitebar", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out))
-    return NULL;
-  Blob *b = blob(out.pbData, out.cbData);
-  LocalFree(out.pbData);
-  return b;
-}
-
-Blob *kb_unprotect_key(const void *bytes, int n) {
-  if (!bytes || n <= 0 || n > 65536) return NULL;
-  DATA_BLOB in = {(DWORD)n, (BYTE *)bytes};
-  DATA_BLOB out = {0};
-  if (!CryptUnprotectData(&in, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out))
-    return NULL;
-  Blob *b = blob(out.pbData, out.cbData);
-  SecureZeroMemory(out.pbData, out.cbData);
-  LocalFree(out.pbData);
-  return b;
-}

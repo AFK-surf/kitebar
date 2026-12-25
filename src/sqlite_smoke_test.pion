@@ -163,36 +163,30 @@ test "storage_db: migrates settings.json losslessly, upserts uses incrementally,
   let reloaded = parse_settings(load_settings_db(w, data, legacy=false))
   debug_assert(reloaded.seq == 6 && reloaded.uses[0].count == 4 && reloaded.uses[0].last == 6, "upserted use persisted")
 
-  // Per-item clip encryption key generation, persistence across reopen, and AEAD roundtrip.
-  match open_kitebar_db(w, data) {
-    Ok(db) => {
-      let k1 = match ensure_clip_key(w, data, db) {
-        Ok(k) => k
-        Err(e) => { debug_assert(false, "ensure_clip_key first: " + e); Bytes::new(0) }
-      }
-      let k2 = match ensure_clip_key(w, data, db) {
-        Ok(k) => k
-        Err(e) => { debug_assert(false, "ensure_clip_key second: " + e); Bytes::new(0) }
-      }
-      debug_assert(k1.length() == 32 && k1 == k2, "clip key stable across reopen")
-      let aad = "kitebar:clip:meta:1".to_bytes()
-      let msg = "秘密剪贴板预览".to_bytes()
-      let sealed = match seal_clip_data(w, k1, aad, msg) {
-        Ok(b) => b
-        Err(e) => { debug_assert(false, "seal failed: " + e); Bytes::new(0) }
-      }
-      let roundtrip_ok = match open_clip_data(k2, aad, sealed) {
-        Ok(got) => got == msg
-        Err(_) => false
-      }
-      debug_assert(roundtrip_ok, "aead roundtrip ok")
-      debug_assert(open_clip_data(k2, "wrong-aad".to_bytes(), sealed).is_err(), "tampered aad rejected")
-      let fp1 = clip_fingerprint(k1, msg)
-      let fp2 = clip_fingerprint(k2, msg)
-      debug_assert(fp1.length() == 32 && fp1 == fp2, "keyed fingerprint deterministic")
-      db.close() |> ignore
-    }
-    Err(e) => debug_assert(false, "reopen db: " + e)
+  // Per-item clip encryption key generation via pion-native/keyring, persistence across reopen, and AEAD roundtrip.
+  let k1 = match ensure_clip_key(w, data, file_only=true) {
+    Ok(k) => k
+    Err(e) => { debug_assert(false, "ensure_clip_key first: " + e); Bytes::new(0) }
   }
+  let k2 = match ensure_clip_key(w, data, file_only=true) {
+    Ok(k) => k
+    Err(e) => { debug_assert(false, "ensure_clip_key second: " + e); Bytes::new(0) }
+  }
+  debug_assert(k1.length() == 32 && k1 == k2, "clip key stable across reopen")
+  let aad = "kitebar:clip:meta:1".to_bytes()
+  let msg = "秘密剪贴板预览".to_bytes()
+  let sealed = match seal_clip_data(w, k1, aad, msg) {
+    Ok(b) => b
+    Err(e) => { debug_assert(false, "seal failed: " + e); Bytes::new(0) }
+  }
+  let roundtrip_ok = match open_clip_data(k2, aad, sealed) {
+    Ok(got) => got == msg
+    Err(_) => false
+  }
+  debug_assert(roundtrip_ok, "aead roundtrip ok")
+  debug_assert(open_clip_data(k2, "wrong-aad".to_bytes(), sealed).is_err(), "tampered aad rejected")
+  let fp1 = clip_fingerprint(k1, msg)
+  let fp2 = clip_fingerprint(k2, msg)
+  debug_assert(fp1.length() == 32 && fp1 == fp2, "keyed fingerprint deterministic")
   fs::remove_all(w, root) |> ignore
 }

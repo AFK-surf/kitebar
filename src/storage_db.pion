@@ -2,8 +2,8 @@
 // settings, quick links, favorites, incremental launch uses, and encrypted clipboard records.
 
 import "crypto"
-import "desktop"
 import "fs"
+import "keyring"
 import "rand"
 import "sqlite"
 
@@ -412,94 +412,34 @@ pub fn record_use_db(world : World, data_root : String, id : String, count : Int
   res.is_ok()
 }
 
-/// Obtain or generate the 32-byte per-item clipboard encryption key.
-/// Windows: DPAPI-protected in `meta.key_blob` (zero prompts).
-/// macOS/POSIX (Phase 1): 0600 private key file inside the 0700 data dir.
-/// Never overwrites an existing key on decryption/read failure.
-pub fn ensure_clip_key(world : World, data_root : String, db : sqlite::Db) -> Result[Bytes, String] {
-  if fs::is_windows() {
-    let existing = match db.prepare("SELECT key_blob FROM meta WHERE id = 1") {
-      Ok(st) => {
-        let mut out : Option[Bytes] = None
-        match st.step() {
-          Ok(sqlite::StepResult::Row) => {
-            match st.column_type(0) {
-              Ok(sqlite::ColumnType::Blob) => {
-                match st.column_blob(0) {
-                  Ok(b) if b.length() > 0 => out = Some(b)
-                  _ => ()
-                }
-              }
-              _ => ()
-            }
-          }
-          _ => ()
-        }
-        st.finalize() |> ignore
-        out
-      }
-      Err(e) => return Err(e.to_string())
-    }
-    match existing {
-      Some(sealed) => {
-        let raw = desktop::unprotect_key(sealed)
-        if raw.length() == 32 { Ok(raw) } else { Err("clip key unavailable") }
-      }
-      None => {
-        let raw = match rand::random_bytes(world, 32) {
-          Ok(b) if b.length() == 32 => b
-          _ => return Err("entropy unavailable")
-        }
-        let sealed = desktop::protect_key(raw)
-        if sealed.length() == 0 {
-          return Err("dpapi protect failed")
-        }
-        let saved = db.transaction(fn(d : sqlite::Db) {
-          let st = d.prepare("UPDATE meta SET key_blob = ?1 WHERE id = 1")?
-          st.bind_blob(1, sealed)?
-          let _ = st.step()?
-          st.finalize()
-        })
-        match saved {
-          Ok(_) => Ok(raw)
-          Err(e) => Err(e.to_string())
-        }
-      }
-    }
+pub let STORAGE_KEY_SERVICE : String = "surf.afk.kitebar"
+
+pub let STORAGE_KEY_ACCOUNT : String = "clip-key-v1"
+
+/// Obtain or generate the 32-byte per-item clipboard encryption key via `pion-native/keyring`.
+/// Windows production uses OS Credential Manager (`Keyring::system()`); macOS Phase 1 and isolated
+/// tests use `Keyring::file(<data_root>/keys)` (0700 dir / 0600 atomic files, zero Keychain popups).
+/// Never overwrites an existing key on read failure.
+pub fn ensure_clip_key(world : World, data_root : String, file_only~ : Bool = false) -> Result[Bytes, String] {
+  let kr = if !file_only && fs::is_windows() {
+    keyring::Keyring::system()
   } else {
-    let key_path = fs::join(data_root, STORAGE_KEY_FILE)
-    match fs::open_read_nofollow(world, key_path) {
-      Ok(f) => {
-        let raw = match fs::file_metadata(world, f) {
-          Ok(m) =>
-            match m.kind {
-              fs::FileKind::File if m.size == 32L => read_bytes(world, f, 32)
-              _ => None
-            }
-          Err(_) => None
-        }
-        fs::close(world, f) |> ignore
-        match raw {
-          Some(b) if b.length() == 32 => Ok(b)
-          _ => Err("clip key corrupted or unreadable")
-        }
+    keyring::Keyring::file(fs::join(data_root, "keys"))
+  }
+  match kr.get(STORAGE_KEY_SERVICE, STORAGE_KEY_ACCOUNT) {
+    Ok(Some(raw)) =>
+      if raw.length() == 32 { Ok(raw) } else { Err("clip key corrupted") }
+    Ok(None) => {
+      let raw = match rand::random_bytes(world, 32) {
+        Ok(b) if b.length() == 32 => b
+        _ => return Err("entropy unavailable")
       }
-      Err(e) if not_found(e) => {
-        let raw = match rand::random_bytes(world, 32) {
-          Ok(b) if b.length() == 32 => b
-          _ => return Err("entropy unavailable")
-        }
-        match fs::write_atomic(world, key_path, raw) {
-          Ok(_) => ()
-          Err(_) => return Err("clip key write failed")
-        }
-        match fs::set_permissions(world, key_path, 384) {
-          Ok(_) => Ok(raw)
-          Err(_) => Err("clip key chmod failed")
-        }
+      match kr.set(STORAGE_KEY_SERVICE, STORAGE_KEY_ACCOUNT, raw) {
+        Ok(_) => Ok(raw)
+        Err(e) => Err("keyring store failed: " + e.message())
       }
-      Err(_) => Err("clip key refused")
     }
+    Err(e) => Err("keyring read failed: " + e.message())
   }
 }
 

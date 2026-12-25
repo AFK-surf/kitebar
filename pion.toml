@@ -27,6 +27,7 @@ headless = { git = "https://github.com/AFK-surf/invar.git", rev = "3663bf0483bee
 engine = { path = "./engine" }
 desktop = { path = "./desktop" }
 crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.4", subdir = "packages/crypto" }
+keyring = { git = "https://github.com/AFK-surf/pion-native.git", tag = "keyring-v0.3.2", subdir = "packages/keyring" }
 sqlite = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "sqlite-v0.1.17", subdir = "packages/sqlite" }
 codec = { workspace = true }
 collections = { workspace = true }

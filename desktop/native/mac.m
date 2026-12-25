@@ -779,8 +779,3 @@ int kb_open_clip_image(int id) {
     return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]] ? 1 : 0;
   }
 }
-
-// Phase 1 on macOS uses a 0600 private key file inside the 0700 data directory (FileVault-backed)
-// until Developer ID signing provisions Data Protection Keychain entitlements.
-Blob *kb_protect_key(const void *bytes, int n) { (void)bytes; (void)n; return NULL; }
-Blob *kb_unprotect_key(const void *bytes, int n) { (void)bytes; (void)n; return NULL; }
