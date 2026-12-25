@@ -393,6 +393,33 @@ test "dynamic app version, cmd:check-update, tray menu sync, footer ready button
   debug_assert(!k2.maybe_refresh_apps(t0 + apps_refresh_interval_ms + 60000.0), "suppressed while already loading")
   k2.event(Ev::Apps(apps_text(demo_apps(mac=true))))
   debug_assert(!k2.apps_loading.v, "loading cleared after Ev::Apps")
+
+  // Directory-change generation bypasses the 5-minute throttle and catches mid-scan changes.
+  let gen = signals::ref_new(0)
+  let dir_loads = signals::ref_new(0)
+  let c3 = Calls::new([])
+  let sys3 = Sys::{ ..fixture_sys(c3, mac=false), apps_generation: fn() { gen.v } }
+  let k3 = Kite::new(sys3, fn(cmd : Cmd) {
+    match cmd {
+      Cmd::LoadApps => dir_loads.v = dir_loads.v + 1
+      _ => ()
+    }
+  })
+  k3.start_apps_load()
+  debug_assert(dir_loads.v == 1, "initial load dispatched")
+  k3.event(Ev::Apps(apps_text(demo_apps(mac=false))))
+  let t1 = match k3.apps_loaded_at_ms.v { Some(ms) => ms, None => 0.0 }
+  debug_assert(!k3.maybe_refresh_apps(t1 + 1000.0), "unchanged generation stays throttled")
+  gen.v = 1
+  debug_assert(k3.maybe_refresh_apps(t1 + 1000.0), "bumped generation refreshes immediately")
+  debug_assert(dir_loads.v == 2, "second LoadApps dispatched on dir change")
+  // Change arriving mid-scan while panel is open triggers a catch-up scan on Ev::Apps.
+  k3.shown.set(true)
+  gen.v = 2
+  k3.event(Ev::Apps(apps_text(demo_apps(mac=false))))
+  debug_assert(dir_loads.v == 3 && k3.apps_loading.v, "mid-scan change triggers catch-up load")
+  k3.event(Ev::Apps(apps_text(demo_apps(mac=false))))
+  debug_assert(!k3.apps_loading.v && !k3.maybe_refresh_apps(t1 + 2000.0), "settled once generation caught up")
 }
 
 test "signed update rejects an unsigned directory prefix on the outer file" {

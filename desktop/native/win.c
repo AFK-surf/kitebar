@@ -234,6 +234,117 @@ Rows *kb_apps(void) {
   return publish(scan.rows);
 }
 
+static volatile LONG app_generation;
+static HANDLE app_watch_stop, app_watch_thread;
+static HANDLE app_watch_handles[2];
+static DWORD app_watch_count;
+static int app_watch_started;
+
+static DWORD WINAPI app_watch_proc(void *arg) {
+  (void)arg;
+  HANDLE handles[3];
+  handles[0] = app_watch_stop;
+  DWORD n = 1;
+  for (DWORD i = 0; i < app_watch_count; ++i) handles[n++] = app_watch_handles[i];
+  while (n > 1) {
+    DWORD wait = WaitForMultipleObjects(n, handles, FALSE, INFINITE);
+    if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+    if (wait > WAIT_OBJECT_0 && wait < WAIT_OBJECT_0 + n) {
+      DWORD idx = wait - WAIT_OBJECT_0;
+      if (!FindNextChangeNotification(handles[idx])) {
+        FindCloseChangeNotification(handles[idx]);
+        handles[idx] = handles[--n];
+        continue;
+      }
+      InterlockedIncrement(&app_generation);
+      if (WaitForSingleObject(handles[0], 100) == WAIT_OBJECT_0) break;
+    }
+  }
+  for (DWORD i = 1; i < n; ++i) FindCloseChangeNotification(handles[i]);
+  return 0;
+}
+
+void kb_stop_app_watcher(void) {
+  HANDLE thread = NULL, stop = NULL;
+  lock_state();
+  thread = app_watch_thread;
+  stop = app_watch_stop;
+  app_watch_thread = NULL;
+  app_watch_stop = NULL;
+  app_watch_count = 0;
+  app_watch_started = 0;
+  unlock_state();
+  if (stop) SetEvent(stop);
+  if (thread) {
+    WaitForSingleObject(thread, 5000);
+    CloseHandle(thread);
+  }
+  if (stop) CloseHandle(stop);
+}
+
+static int start_app_watcher(const wchar_t * const *dirs, int count) {
+  if (count <= 0) return 0;
+  if (count > 2) count = 2;
+  HANDLE stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!stop) return 0;
+  HANDLE watch[2];
+  DWORD n = 0;
+  DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+  for (int i = 0; i < count; ++i) {
+    if (!dirs[i] || !*dirs[i]) continue;
+    HANDLE h = FindFirstChangeNotificationW(dirs[i], TRUE, filter);
+    if (h != INVALID_HANDLE_VALUE) watch[n++] = h;
+  }
+  if (!n) {
+    CloseHandle(stop);
+    return 0;
+  }
+  lock_state();
+  if (app_watch_thread) {
+    unlock_state();
+    for (DWORD i = 0; i < n; ++i) FindCloseChangeNotification(watch[i]);
+    CloseHandle(stop);
+    return 1;
+  }
+  app_watch_stop = stop;
+  app_watch_count = n;
+  for (DWORD i = 0; i < n; ++i) app_watch_handles[i] = watch[i];
+  app_watch_thread = CreateThread(NULL, 0, app_watch_proc, NULL, 0, NULL);
+  if (!app_watch_thread) {
+    app_watch_stop = NULL;
+    app_watch_count = 0;
+    unlock_state();
+    for (DWORD i = 0; i < n; ++i) FindCloseChangeNotification(watch[i]);
+    CloseHandle(stop);
+    return 0;
+  }
+  unlock_state();
+  return 1;
+}
+
+static void ensure_app_watcher(void) {
+  lock_state();
+  int started = app_watch_started;
+  if (!started) app_watch_started = 1;
+  unlock_state();
+  if (started) return;
+  PWSTR dirs[2] = {NULL, NULL};
+  const KNOWNFOLDERID *roots[] = {&FOLDERID_Programs, &FOLDERID_CommonPrograms};
+  const wchar_t *valid[2];
+  int count = 0;
+  for (int i = 0; i < 2; ++i) {
+    if (SUCCEEDED(SHGetKnownFolderPath(roots[i], 0, NULL, &dirs[i])) && dirs[i])
+      valid[count++] = dirs[i];
+  }
+  start_app_watcher(valid, count);
+  for (int i = 0; i < 2; ++i) CoTaskMemFree(dirs[i]);
+}
+
+int kb_apps_generation(void) {
+  ensure_app_watcher();
+  return (int)InterlockedCompareExchange(&app_generation, 0, 0);
+}
+
 int kb_launch(const char *s, int n) {
   if (!known(s, n)) return 0;
   wchar_t *path = wide(s, n);

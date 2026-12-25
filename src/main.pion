@@ -128,6 +128,7 @@ fn native_sys(home : String) -> Sys {
     log: fn(text) { hostapi::log(text) },
     app_version: fn() { hostapi::app_version() },
     app_version_string: fn() { hostapi::app_version_string() },
+    apps_generation: fn() { desktop::apps_generation() },
     launch_at_login_get: fn() { hostapi::auto_launch() },
     launch_at_login_set: fn(on) { hostapi::set_auto_launch(on) },
     update_tray_menu: fn(ver) { hostapi::menu_setup(tray_menu(mac, ready_version=ver)) },
@@ -256,8 +257,7 @@ fn run_app(
   hostapi::set_dock_visible(false)
   hostapi::menu_setup(tray_menu(k.sys.mac))
   worker.send(Cmd::LoadSettings) |> ignore
-  k.apps_loading.v = true
-  worker.send(Cmd::LoadApps) |> ignore
+  k.start_apps_load()
   // Launch once after the first host window exists. show_panel also creates
   // the panel again on demand after the OS closes it.
   let started = signals::ref_new(false)
