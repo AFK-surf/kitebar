@@ -15,6 +15,8 @@ pub enum Cmd {
   RecordUse(String, Int, Int, Int)
   /// Load & decrypt lightweight clipboard metadata index (migrating legacy pins and pruning expired).
   LoadClips(String)
+  /// Start blocking native clipboard handoff watch on the dedicated capture worker.
+  WatchClips
   /// Drain queued native clipboard captures into encrypted SQLite + external `.enc` files.
   DrainCapturedClips
   /// Lazy-load & decrypt a single 256px clip thumbnail on demand.
@@ -49,6 +51,8 @@ pub enum Cmd {
 pub enum Ev {
   /// The kept settings' text ("" none yet).
   Settings(String)
+  /// Native handoff watcher observed one or more new captured clips ready to drain.
+  ClipsAvailable
   /// Encoded lightweight clipboard index (`encode_clip_records`).
   ClipsLoaded(String)
   /// Single captured/deduplicated clip upserted into `kitebar.db`: `(id, copied_at, pinned_at, text, source, image)`.
@@ -122,20 +126,29 @@ fn start_storage_worker(world : World, s : Scope, data_root : String) -> ui::Wor
   worker
 }
 
-/// Blocking native handoff consumer (0% idle CPU) that wakes `storage_worker` whenever a new clip is captured.
-fn start_clip_capture_loop(s : Scope, storage_worker : ui::Worker[Cmd, Ev]) -> Unit {
+/// Dedicated blocking native handoff worker (0% idle CPU): emits `Ev::ClipsAvailable` whenever a clip is captured.
+fn start_clip_capture_worker(s : Scope) -> ui::Worker[Cmd, Ev] {
   desktop::set_handoff(true)
+  let (worker, ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
   spawn(s, fn() -> Unit {
-    let mut seen = 0L
-    while true {
-      let next = desktop::wait_clip_event(seen)
-      if next == 0L {
-        break
+    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) {
+      match cmd {
+        Cmd::WatchClips => {
+          let mut seen = 0L
+          while true {
+            let next = desktop::wait_clip_event(seen)
+            if next == 0L {
+              break
+            }
+            seen = next
+            emit(Ev::ClipsAvailable)
+          }
+        }
+        _ => ()
       }
-      seen = next
-      storage_worker.send(Cmd::DrainCapturedClips) |> ignore
-    }
+    })
   })
+  worker
 }
 
 fn is_storage_cmd(cmd : Cmd) -> Bool {
@@ -159,9 +172,15 @@ fn bind_workers(
   update_timer : ui::Worker[Cmd, Ev],
   update_sched : ui::Worker[Cmd, Ev],
   storage_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
+  capture_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
 ) -> Kite {
   let k = Kite::new(sys, fn(cmd : Cmd) {
     match cmd {
+      Cmd::WatchClips =>
+        match capture_worker {
+          Some(cw) => cw.send(cmd) |> ignore
+          None => ()
+        }
       Cmd::Wait(_, _) => timer.send(cmd) |> ignore
       Cmd::FetchUpdateFeed(_, _) => updater_worker.send(cmd) |> ignore
       Cmd::WaitUpdate(_, _) => update_timer.send(cmd) |> ignore
@@ -182,6 +201,10 @@ fn bind_workers(
   worker.bind(receive)
   match storage_worker {
     Some(sw) => sw.bind(receive)
+    None => ()
+  }
+  match capture_worker {
+    Some(cw) => cw.bind(receive)
     None => ()
   }
   updater_worker.bind(receive)
@@ -289,16 +312,16 @@ pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -
     Cmd::Launch(path) => emit(Ev::Launched(path, desktop::launch(path)))
     Cmd::OpenClipImage(id) => emit(Ev::ClipImageOpened(desktop::open_clip_image(id)))
     Cmd::Wait(ms, tag) => {
-      sleep(world, ms)
+      sleep_ms(world, ms)
       emit(Ev::Waited(tag))
     }
     Cmd::FetchUpdateFeed(url, manual) =>
-      match fetch_update_feed(world, url) {
+      match fetch_feed_text(world, url) {
         Ok(text) => emit(Ev::UpdateFeed(true, text, manual))
         Err(err) => emit(Ev::UpdateFeed(false, err, manual))
       }
     Cmd::WaitUpdate(ms, tag) | Cmd::WaitUpdateSchedule(ms, tag) => {
-      sleep(world, ms)
+      sleep_ms(world, ms)
       emit(Ev::UpdateTick(tag))
     }
     _ => ()

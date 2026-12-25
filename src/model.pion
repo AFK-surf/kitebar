@@ -92,6 +92,8 @@ struct Catalog {
   /// Empty-query rows cached only when favorites need a separate ranking.
   initial : Array[Row]
   favorite_count : Int
+  /// Optional incremental cache of lowercased clip items keyed by clip id (pure reactive carry-over via `old`).
+  clip_cache : Map[Int, CachedClipEntry]
 }
 
 /// Cached lowercased search entry for O(1) incremental clipboard catalog updates on 10k+ histories.
@@ -204,23 +206,20 @@ let result_cap : Int = 60
 fn secondary_catalogs(
   settings : signals::Signal[Settings],
   clips : signals::Signal[Array[desktop::Clip]],
-  clip_records : signals::Signal[Array[ClipRecord]],
-  persistent_clips : Bool,
   link_type : signals::Signal[String],
+  clip_records~ : Option[signals::Signal[Array[ClipRecord]]] = None,
 ) -> (signals::Computed[Catalog], signals::Computed[Catalog]) {
   let settings_links = signals::computed_by(fn(_old) { settings.get().links }, same=fn(a, b) { a == b })
   let settings_pinned = signals::computed_by(fn(_old) { settings.get().pinned_clips }, same=fn(a, b) { a == b })
-  let clip_cache : signals::Ref[Map[Int, CachedClipEntry]] = signals::ref_new(Map::new())
   let links = signals::computed_by(
     fn(_old) { link_catalog(settings_links.get(), link_type.get()) },
     same=fn(_a, _b) { false },
   )
   let clip_index = signals::computed_by(
-    fn(_old) {
-      if persistent_clips {
-        clip_catalog_persistent(clip_records.get(), clip_cache)
-      } else {
-        clip_catalog(clips.get(), settings_pinned.get())
+    fn(old) {
+      match clip_records {
+        Some(recs) => clip_catalog_persistent(recs.get(), old)
+        None => clip_catalog(clips.get(), settings_pinned.get())
       }
     },
     same=fn(_a, _b) { false },
@@ -237,7 +236,12 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let clip_records : signals::Signal[Array[ClipRecord]] = signals::signal_by([], same=fn(_a, _b) { false })
   let clip_type = signals::signal("all")
   let link_type = signals::signal("all")
-  let (links, clip_index) = secondary_catalogs(settings, clips, clip_records, sys.persistent_clips, link_type)
+  let (links, clip_index) = secondary_catalogs(
+    settings,
+    clips,
+    link_type,
+    clip_records=if sys.persistent_clips { Some(clip_records) } else { None },
+  )
   let catalog = signals::computed_by(
     fn(old) { make_catalog(apps.get(), settings.get(), sys.mac, sys.home, old) },
     same=fn(_a, _b) { false },
@@ -710,7 +714,7 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, home :
     add_app(rest[i])
   }
   if s.favorites.length() == 0 {
-    return Catalog::{ items, rows, initial: [], favorite_count: 0 }
+    return Catalog::{ items, rows, initial: [], favorite_count: 0, clip_cache: Map::new() }
   }
   // Claim each ID once, first in saved order, then in registration order.
   // Rank only the remaining items, with the same cap as an unpinned list.
@@ -741,7 +745,7 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, home :
     }
   }
   for i in engine::search(ordinary, "", result_cap) { initial.push(rows[indices[i]]) }
-  Catalog::{ items, rows, initial, favorite_count }
+  Catalog::{ items, rows, initial, favorite_count, clip_cache: Map::new() }
 }
 
 /// A path typed as one (`/…`, `~/…`, `C:\…`): the full path it names ("" none).
@@ -1127,11 +1131,14 @@ fn clip_catalog(clips : Array[desktop::Clip], pinned : Array[PinnedClip]) -> Cat
       hint: kind,
     })
   }
-  Catalog::{ items, rows, initial: [], favorite_count: 0 }
+  Catalog::{ items, rows, initial: [], favorite_count: 0, clip_cache: Map::new() }
 }
 
-fn clip_catalog_persistent(records : Array[ClipRecord], cache : signals::Ref[Map[Int, CachedClipEntry]]) -> Catalog {
-  let prev = cache.v
+fn clip_catalog_persistent(records : Array[ClipRecord], old : Option[Catalog]) -> Catalog {
+  let prev = match old {
+    Some(c) => c.clip_cache
+    None => Map::new()
+  }
   let next : Map[Int, CachedClipEntry] = Map::new()
   let items : Array[engine::Item] = []
   let rows : Array[Row] = []
@@ -1170,8 +1177,7 @@ fn clip_catalog_persistent(records : Array[ClipRecord], cache : signals::Ref[Map
       }
     }
   }
-  cache.v = next
-  Catalog::{ items, rows, initial: [], favorite_count: 0 }
+  Catalog::{ items, rows, initial: [], favorite_count: 0, clip_cache: next }
 }
 
 fn clip_row_matches(row : Row, kind : String) -> Bool {
@@ -3004,6 +3010,7 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
 pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
   match ev {
     Ev::Settings(text) => self.settings_came(text)
+    Ev::ClipsAvailable => (self.send)(Cmd::DrainCapturedClips)
     Ev::ClipsLoaded(wire) => {
       self.clip_records.set(decode_clip_records(wire))
       let n = self.rows.get().length()

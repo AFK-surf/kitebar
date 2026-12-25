@@ -20,14 +20,15 @@ pub fn main(world : World) -> Int {
   scope(world, fn(s : Scope) -> Unit {
     let worker = start_worker(world, s, data_root)
     let storage_worker = start_storage_worker(world, s, data_root)
+    let capture_worker = start_clip_capture_worker(s)
     let timer = start_worker(world, s, data_root)
     let updater_worker = start_worker(world, s, data_root)
     let update_timer = start_worker(world, s, data_root)
     let update_sched = start_worker(world, s, data_root)
-    start_clip_capture_loop(s, storage_worker)
-    run_app(worker, storage_worker, timer, updater_worker, update_timer, update_sched, home)
+    run_app(worker, storage_worker, capture_worker, timer, updater_worker, update_timer, update_sched, home)
     desktop::monitor(false) |> ignore
     desktop::stop_clip_handoff()
+    capture_worker.close()
     storage_worker.send(Cmd::FlushClips) |> ignore
     update_sched.close()
     update_timer.close()
@@ -215,6 +216,7 @@ fn install_window_tree(k : Kite) -> Unit {
 fn run_app(
   worker : ui::Worker[Cmd, Ev],
   storage_worker : ui::Worker[Cmd, Ev],
+  capture_worker : ui::Worker[Cmd, Ev],
   timer : ui::Worker[Cmd, Ev],
   updater_worker : ui::Worker[Cmd, Ev],
   update_timer : ui::Worker[Cmd, Ev],
@@ -233,6 +235,7 @@ fn run_app(
     update_timer,
     update_sched,
     storage_worker=Some(storage_worker),
+    capture_worker=Some(capture_worker),
   )
   ui::on_message("invar.hotkey", fn(json : String, _b : Option[Bytes]) {
     match hotkey_id(json) {
@@ -274,6 +277,7 @@ fn run_app(
   })
   hostapi::set_dock_visible(false)
   hostapi::menu_setup(tray_menu(k.sys.mac))
+  capture_worker.send(Cmd::WatchClips) |> ignore
   storage_worker.send(Cmd::LoadSettings) |> ignore
   k.start_apps_load()
   // Launch once after the first host window exists. show_panel also creates

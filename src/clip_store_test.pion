@@ -3,9 +3,7 @@
 import "desktop"
 import "fs"
 import "hostapi"
-import "signals"
 import "utf16"
-import "view"
 
 fn synthetic_image_kbpf(png : Bytes) -> Bytes {
   // KBPF v1: magic(4) + ver(4) + platform(4) + dib_bytes(4) + 6*(len(4) + bytes)
@@ -308,8 +306,7 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
       pinned_at: if i == 0 { 1800000000L } else { 0L },
     })
   }
-  let cache : signals::Ref[Map[Int, CachedClipEntry]] = signals::ref_new(Map::new())
-  let cat = clip_catalog_persistent(records, cache)
+  let cat = clip_catalog_persistent(records, None)
 
   // 1. Unlimited empty-query browse: all 10,000 rows visible with zero 100-item truncation.
   let t0 = hostapi::now()
@@ -332,7 +329,7 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
     pinned_at: 0L,
   })
   let t1 = hostapi::now()
-  let cat2 = clip_catalog_persistent(next_records, cache)
+  let cat2 = clip_catalog_persistent(next_records, Some(cat))
   let upsert_ms = hostapi::now() - t1
   debug_assert(cat2.rows.length() == 10001 && cat2.rows[1].id == "clip:10001", "incremental upsert placed right after pinned")
 
@@ -343,4 +340,221 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
   debug_assert(hits.length() == 1 && hits[0].id == "clip:124", "needle at tail of 10,001 clips found")
   debug_assert(browse_ms < 50.0 && upsert_ms < 200.0 && search_ms < 200.0,
     "10k perf regression: browse=\{browse_ms}ms upsert=\{upsert_ms}ms search=\{search_ms}ms")
+}
+
+struct ChaosOracleItem {
+  text : String
+  source : String
+  image : Bool
+  pinned : Bool
+  copied_at : Int64
+  payload : Bytes
+}
+
+fn chaos_lcg(seed : Int64) -> Int64 {
+  (seed * 6364136223846793005L + 1442695040888963407L) & 0x7FFFFFFFFFFFFFFFL
+}
+
+test "chaos monkey: 300 randomized mutations, crash/reopens, AEAD tamper, orphan sweeps & oracle parity" (w : World) {
+  let root = store_root(w, "clip-chaos")
+  let data = fs::join(root, "surf.afk.kitebar")
+  let mut store = ClipStore::new(data, file_only_key=true)
+  let oracle : Map[Int, ChaosOracleItem] = Map::new()
+  let ids : Array[Int] = []
+  let mut rng = 0x5EED1234L
+  let mut clock = 1800000000L
+  let mut retention = "3m"
+
+  // Malformed KBCP envelopes must be rejected cleanly without corrupting state.
+  debug_assert(store.ingest_envelope(w, Bytes::new(0), clock).is_none(), "empty envelope rejected")
+  debug_assert(store.ingest_envelope(w, "BAD!".to_bytes(), clock).is_none(), "bad magic rejected")
+  debug_assert(store.ingest_envelope(w, "KBCP\x01\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00".to_bytes(), clock).is_none(), "truncated envelope rejected")
+
+  for step in 0..<300 {
+    rng = chaos_lcg(rng)
+    let op = (rng % 100L).to_int()
+    clock = clock + 3600L
+
+    if op < 38 {
+      // Ingest small text, large >64 KiB text, or image clip.
+      let kind_roll = ((rng / 100L) % 6L).to_int()
+      let src = "App-\{(step % 5)}"
+      let (is_img, text, thumb, payload) = if kind_roll == 0 {
+        let png = Bytes::new(512 + (step % 256))
+        png[0] = 0x89.to_byte(); png[1] = 0x50.to_byte(); png[2] = 0x4E.to_byte(); png[3] = 0x47.to_byte()
+        for k in 4..<png.length() { png[k] = ((step + k) & 255).to_byte() }
+        let th = "thumb-\{step}".to_bytes()
+        (true, "", th, synthetic_image_kbpf(png))
+      } else if kind_roll == 1 {
+        let body = "CHAOS_LARGE_SECRET_\{step}_" + utf16::str_repeat("Z", 66000)
+        (false, body.slice(0, 4096), Bytes::new(0), desktop::encode_text_payload(body))
+      } else {
+        let body = "CHAOS_SECRET_TEXT_\{step}_line2\n#ff8800"
+        (false, body, Bytes::new(0), desktop::encode_text_payload(body))
+      }
+      match store.ingest_envelope(w, build_capture_envelope(is_img, text, src, thumb, payload), clock) {
+        Some(rec) => {
+          let existed = oracle.contains(rec.id)
+          let kept_pin = match oracle.get(rec.id) { Some(prev) => prev.pinned, None => false }
+          debug_assert(rec.pinned == kept_pin, "ingest preserved pin state at step \{step}")
+          oracle.set(rec.id, ChaosOracleItem::{ text, source: src, image: is_img, pinned: rec.pinned, copied_at: clock, payload })
+          if !existed { ids.push(rec.id) }
+        }
+        None => debug_assert(false, "chaos ingest failed at step \{step}")
+      }
+    } else if op < 50 && ids.length() > 0 {
+      // Duplicate existing entry with a brand-new source; must reuse id and keep pinned flag!
+      let pick = ids[((rng / 100L) % ids.length().to_int64()).to_int()]
+      match oracle.get(pick) {
+        Some(orig) => {
+          let new_src = "DupSrc-\{step}"
+          let th = if orig.image { "thumb-dup".to_bytes() } else { Bytes::new(0) }
+          match store.ingest_envelope(w, build_capture_envelope(orig.image, orig.text, new_src, th, orig.payload), clock) {
+            Some(rec) => {
+              debug_assert(rec.id == pick && rec.pinned == orig.pinned && rec.source == new_src, "chaos dedup parity at step \{step}")
+              oracle.set(pick, ChaosOracleItem::{ ..orig, source: new_src, copied_at: clock })
+            }
+            None => debug_assert(false, "chaos dup failed")
+          }
+        }
+        None => ()
+      }
+    } else if op < 66 && ids.length() > 0 {
+      // Toggle pin on a random existing clip (text, large text, or image).
+      let pick = ids[((rng / 100L) % ids.length().to_int64()).to_int()]
+      match oracle.get(pick) {
+        Some(orig) => {
+          let want = !orig.pinned
+          debug_assert(store.set_pinned(w, pick, want, clock).is_some(), "chaos set_pinned")
+          oracle.set(pick, ChaosOracleItem::{ ..orig, pinned: want })
+        }
+        None => ()
+      }
+    } else if op < 76 && ids.length() > 0 {
+      // Delete a random clip.
+      let idx = ((rng / 100L) % ids.length().to_int64()).to_int()
+      let pick = ids[idx]
+      debug_assert(store.delete_clip(w, pick, clock), "chaos delete")
+      oracle.remove(pick) |> ignore
+      ids.remove(idx) |> ignore
+    } else if op < 82 {
+      // Clear all unpinned clips; every pinned item must survive!
+      debug_assert(store.clear_unpinned(w, clock), "chaos clear_unpinned")
+      let surviving : Array[Int] = []
+      for id in ids {
+        match oracle.get(id) {
+          Some(item) if item.pinned => surviving.push(id)
+          _ => oracle.remove(id) |> ignore
+        }
+      }
+      ids.clear()
+      for id in surviving { ids.push(id) }
+    } else if op < 90 {
+      // Switch retention policy + jump clock forward by 10 days + prune!
+      clock = clock + 10L * 86400L
+      let modes = ["7d", "30d", "3m", "forever"]
+      retention = modes[((rng / 100L) % 4L).to_int()]
+      let _ = store.prune_expired(w, retention, clock)
+      let secs = retention_seconds(retention)
+      if secs > 0L {
+        let cutoff = clock - secs
+        let surviving : Array[Int] = []
+        for id in ids {
+          match oracle.get(id) {
+            Some(item) if item.pinned || item.copied_at >= cutoff => surviving.push(id)
+            _ => oracle.remove(id) |> ignore
+          }
+        }
+        ids.clear()
+        for id in surviving { ids.push(id) }
+      }
+    } else {
+      // Simulated crash/restart: drop orphan .enc, close & reopen ClipStore, verify 100% oracle parity!
+      let clips_folder = fs::join(data, CLIPS_SUBDIR)
+      if fs::lstat(w, clips_folder).is_ok() {
+        fs::write_file(w, fs::join(clips_folder, "chaos_orphan_\{step}.enc"), "garbage".to_bytes()) |> ignore
+      }
+      store.close(w)
+      store = ClipStore::new(data, file_only_key=true)
+      let loaded = store.load_index(w, retention, clock)
+      let secs = retention_seconds(retention)
+      if secs > 0L {
+        let cutoff = clock - secs
+        let surviving : Array[Int] = []
+        for id in ids {
+          match oracle.get(id) {
+            Some(item) if item.pinned || item.copied_at >= cutoff => surviving.push(id)
+            _ => oracle.remove(id) |> ignore
+          }
+        }
+        ids.clear()
+        for id in surviving { ids.push(id) }
+      }
+      debug_assert(loaded.length() == ids.length(), "chaos reopen count parity at step \{step}: got \{loaded.length()} vs \{ids.length()}")
+      let mut saw_unpinned = false
+      for rec in loaded {
+        if !rec.pinned { saw_unpinned = true }
+        debug_assert(!saw_unpinned || !rec.pinned, "pinned items always ordered before unpinned at step \{step}")
+        match oracle.get(rec.id) {
+          Some(exp) =>
+            debug_assert(rec.text == exp.text && rec.source == exp.source && rec.image == exp.image && rec.pinned == exp.pinned,
+              "chaos reopen metadata parity for id=\{rec.id} at step \{step}")
+          None => debug_assert(false, "unexpected resurrected id=\{rec.id} at step \{step}")
+        }
+      }
+      if fs::lstat(w, clips_folder).is_ok() {
+        debug_assert(fs::lstat(w, fs::join(clips_folder, "chaos_orphan_\{step}.enc")).is_err(), "chaos orphan swept on reopen")
+      }
+    }
+  }
+
+  // Final verification: every surviving clip decrypts byte-for-byte identically to oracle,
+  // zero plaintext leaks in sqlite, and tampering an external .enc is rejected by XChaCha20-Poly1305.
+  store.close(w)
+  let db_raw = file_read_all(w, fs::join(data, STORAGE_DB_FILE))
+  debug_assert(!bytes_contains(db_raw, "CHAOS_SECRET_TEXT_".to_bytes()), "zero small text plaintext in kitebar.db")
+  debug_assert(!bytes_contains(db_raw, "CHAOS_LARGE_SECRET_".to_bytes()), "zero large text plaintext in kitebar.db")
+
+  store = ClipStore::new(data, file_only_key=true)
+  let final_rows = store.load_index(w, "forever", clock)
+  debug_assert(final_rows.length() == ids.length(), "final reopen count parity")
+  for rec in final_rows {
+    match oracle.get(rec.id) {
+      Some(exp) =>
+        match store.read_payload(w, rec.id) {
+          Some((got_p, _)) => debug_assert(got_p == exp.payload, "final payload byte-exact for id=\{rec.id}")
+          None => debug_assert(false, "final payload unreadable for id=\{rec.id}")
+        }
+      None => debug_assert(false, "unexpected final id")
+    }
+  }
+
+  // Fault injection: tamper with an external .enc file and confirm AEAD rejects it cleanly without crashing.
+  let tamper_payload = desktop::encode_text_payload("TAMPER_TARGET_" + utf16::str_repeat("T", 70000))
+  let tamper_rec = match store.ingest_envelope(w, build_capture_envelope(false, "TAMPER_TARGET", "Test", Bytes::new(0), tamper_payload), clock + 1L) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest tamper target"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+  }
+  let clips_folder = fs::join(data, CLIPS_SUBDIR)
+  let mut tampered_any = false
+  match fs::read_dir(w, clips_folder) {
+    Ok(entries) => {
+      for e in entries {
+        if e.name.ends_with(".enc") && !e.name.ends_with(".thumb.enc") {
+          let p = fs::join(clips_folder, e.name)
+          let b = file_read_all(w, p)
+          if b.length() > 70000 {
+            b[b.length() - 1] = ((b[b.length() - 1].to_int() ^ 0xFF) & 255).to_byte()
+            fs::write_atomic(w, p, b) |> ignore
+            tampered_any = true
+          }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  debug_assert(tampered_any, "located large .enc file for AEAD tamper injection")
+  debug_assert(store.read_payload(w, tamper_rec.id).is_none(), "AEAD rejected tampered external ciphertext")
+  store.close(w)
+  fs::remove_all(w, root) |> ignore
 }

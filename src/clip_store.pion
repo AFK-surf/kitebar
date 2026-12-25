@@ -399,7 +399,7 @@ fn sweep_orphan_files(world : World, db : sqlite::Db, data_root : String) -> Uni
   if entries.length() == 0 {
     return
   }
-  let live : Map[String, Bool] = {}
+  let live : Map[String, Bool] = Map::new()
   match db.prepare("SELECT COALESCE(payload_ext, ''), COALESCE(thumb_ext, '') FROM clips") {
     Ok(st) => {
       while true {
@@ -650,9 +650,9 @@ fn ClipStore::migrate_legacy_pins(
 
 /// Remove expired non-pinned clips according to `retention` (`7d` / `30d` / `3m` / `forever`).
 pub fn ClipStore::prune_expired(self : ClipStore, world : World, retention : String, now_sec : Int64) -> Int {
-  let secs = match retention_seconds(retention) {
-    Some(s) => s
-    None => return 0
+  let secs = retention_seconds(retention)
+  if secs <= 0L {
+    return 0
   }
   if !self.db_file_exists(world) && self.db.is_none() {
     return 0
