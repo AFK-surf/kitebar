@@ -480,7 +480,7 @@ test "startup ignores early writes and explicit reopen never toggles the panel" 
   let calls = Calls::new([])
   let k = Kite::new(fixture_sys(calls), fn(c : Cmd) {
     match c {
-      Cmd::SaveSettings(_) => calls.log.push("save")
+      Cmd::SaveSettings(_) | Cmd::RecordUse(_, _, _, _) => calls.log.push("save")
       _ => ()
     }
   })

@@ -1,0 +1,509 @@
+// Unified SQLite persistence (`kitebar.db`) for all durable Kitebar data:
+// settings, quick links, favorites, incremental launch uses, and encrypted clipboard records.
+
+import "crypto"
+import "fs"
+import "keyring"
+import "rand"
+import "sqlite"
+
+pub let STORAGE_DB_FILE : String = "kitebar.db"
+
+pub let STORAGE_KEY_FILE : String = "clip.key"
+
+pub let STORAGE_SCHEMA_VERSION : Int = 1
+
+pub fn storage_engine_version() -> String {
+  sqlite::sqlite_libversion()
+}
+
+fn ensure_data_dir(world : World, data_root : String) -> Bool {
+  if data_root == "" {
+    return false
+  }
+  let parent = parent_dir(data_root)
+  if parent != "" {
+    match fs::create_dir_all(world, parent) {
+      Ok(_) => ()
+      Err(_) => return false
+    }
+  }
+  match fs::create_dir_mode(world, data_root, 448) {
+    Ok(_) => ()
+    Err(_) => return false
+  }
+  match is_dir(world, data_root) {
+    Ok(true) => ()
+    _ => return false
+  }
+  if !fs::is_windows() {
+    match fs::set_permissions(world, data_root, 448) {
+      Ok(_) => ()
+      Err(_) => return false
+    }
+  }
+  true
+}
+
+fn is_regular_or_missing(world : World, path : String) -> Bool {
+  match fs::lstat(world, path) {
+    Ok(m) =>
+      match m.kind {
+        fs::FileKind::File => true
+        _ => false
+      }
+    Err(e) => not_found(e)
+  }
+}
+
+let SCHEMA_SQL : String =
+  "PRAGMA synchronous = FULL; " +
+  "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY CHECK (id = 1), schema_version INTEGER NOT NULL, migrated INTEGER NOT NULL, seq INTEGER NOT NULL, next_link INTEGER NOT NULL, clip_epoch INTEGER NOT NULL DEFAULT 1, key_blob BLOB); " +
+  "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); " +
+  "CREATE TABLE IF NOT EXISTS links (id TEXT PRIMARY KEY, name TEXT NOT NULL, trigger TEXT NOT NULL, url TEXT NOT NULL, position INTEGER NOT NULL); " +
+  "CREATE TABLE IF NOT EXISTS favorites (id TEXT PRIMARY KEY, position INTEGER NOT NULL); " +
+  "CREATE TABLE IF NOT EXISTS uses (id TEXT PRIMARY KEY, count INTEGER NOT NULL, last_seq INTEGER NOT NULL); " +
+  "CREATE TABLE IF NOT EXISTS pinned_clips_legacy (id TEXT PRIMARY KEY, text TEXT NOT NULL, source TEXT NOT NULL, position INTEGER NOT NULL); " +
+  "CREATE TABLE IF NOT EXISTS clips (id INTEGER PRIMARY KEY, copied_at INTEGER NOT NULL, copied_seq INTEGER NOT NULL, pinned_at INTEGER, kind TEXT NOT NULL, fingerprint BLOB NOT NULL, cost INTEGER NOT NULL, payload_ext TEXT, thumb_ext TEXT, sealed_meta BLOB NOT NULL); " +
+  "CREATE INDEX IF NOT EXISTS idx_clips_order ON clips(pinned_at DESC, copied_at DESC, id DESC); " +
+  "CREATE INDEX IF NOT EXISTS idx_clips_copied ON clips(copied_at DESC, id DESC); " +
+  "CREATE TABLE IF NOT EXISTS clip_small_payload (clip_id INTEGER PRIMARY KEY, sealed_blob BLOB NOT NULL); " +
+  "CREATE TABLE IF NOT EXISTS pending_deletes (rel_path TEXT PRIMARY KEY, created_at INTEGER NOT NULL);"
+
+pub fn open_kitebar_db(world : World, data_root : String) -> Result[sqlite::Db, String] {
+  if !ensure_data_dir(world, data_root) {
+    return Err("invalid data directory")
+  }
+  let db_path = fs::join(data_root, STORAGE_DB_FILE)
+  if !is_regular_or_missing(world, db_path) {
+    return Err("refused non-regular db path")
+  }
+  let db = match sqlite::Db::open(world, db_path) {
+    Ok(d) => d
+    Err(e) => return Err(e.to_string())
+  }
+  if !fs::is_windows() {
+    fs::set_permissions(world, db_path, 384) |> ignore
+  }
+  match db.exec(SCHEMA_SQL) {
+    Ok(_) => Ok(db)
+    Err(e) => {
+      db.close() |> ignore
+      Err(e.to_string())
+    }
+  }
+}
+
+fn stmt_exec_text2(db : sqlite::Db, sql : String, a : String, b : String) -> Result[Unit, sqlite::SqliteError] {
+  let st = db.prepare(sql)?
+  st.bind_text(1, a)?
+  st.bind_text(2, b)?
+  let _ = st.step()?
+  st.finalize()
+}
+
+fn write_settings_tx(db : sqlite::Db, s : Settings, migrated : Int) -> Result[Unit, sqlite::SqliteError] {
+  db.transaction(fn(d : sqlite::Db) {
+    let m = d.prepare(
+      "INSERT INTO meta (id, schema_version, migrated, seq, next_link, clip_epoch) VALUES (1, ?1, ?2, ?3, ?4, 1) " +
+      "ON CONFLICT(id) DO UPDATE SET schema_version = excluded.schema_version, migrated = excluded.migrated, seq = excluded.seq, next_link = excluded.next_link",
+    )?
+    m.bind_int64(1, STORAGE_SCHEMA_VERSION.to_int64())?
+    m.bind_int64(2, migrated.to_int64())?
+    m.bind_int64(3, s.seq.to_int64())?
+    m.bind_int64(4, s.next_link.to_int64())?
+    let _ = m.step()?
+    m.finalize()?
+
+    let kv_sql = "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    stmt_exec_text2(d, kv_sql, "launcher_key", s.launcher_key)?
+    stmt_exec_text2(d, kv_sql, "clip_key", s.clip_key)?
+    stmt_exec_text2(d, kv_sql, "clip_on", if s.clip_on { "true" } else { "false" })?
+    stmt_exec_text2(d, kv_sql, "clip_retention", normalize_retention(s.clip_retention))?
+    stmt_exec_text2(d, kv_sql, "auto_update", if s.auto_update { "true" } else { "false" })?
+    stmt_exec_text2(d, kv_sql, "theme", normalize_theme(s.theme))?
+
+    d.exec("DELETE FROM links; DELETE FROM favorites; DELETE FROM uses; DELETE FROM pinned_clips_legacy;")?
+
+    let ls = d.prepare("INSERT INTO links (id, name, trigger, url, position) VALUES (?1, ?2, ?3, ?4, ?5)")?
+    for i, l in s.links {
+      ls.reset()?
+      ls.clear_bindings()?
+      ls.bind_text(1, l.id)?
+      ls.bind_text(2, l.name)?
+      ls.bind_text(3, l.trigger)?
+      ls.bind_text(4, l.url)?
+      ls.bind_int64(5, i.to_int64())?
+      let _ = ls.step()?
+    }
+    ls.finalize()?
+
+    let fs_st = d.prepare("INSERT INTO favorites (id, position) VALUES (?1, ?2)")?
+    let mut fav_pos = 0
+    for id in s.favorites {
+      if stable_id(id) {
+        fs_st.reset()?
+        fs_st.clear_bindings()?
+        fs_st.bind_text(1, id)?
+        fs_st.bind_int64(2, fav_pos.to_int64())?
+        let _ = fs_st.step()?
+        fav_pos += 1
+      }
+    }
+    fs_st.finalize()?
+
+    let us = d.prepare("INSERT INTO uses (id, count, last_seq) VALUES (?1, ?2, ?3)")?
+    for u in s.uses {
+      us.reset()?
+      us.clear_bindings()?
+      us.bind_text(1, u.id)?
+      us.bind_int64(2, u.count.to_int64())?
+      us.bind_int64(3, u.last.to_int64())?
+      let _ = us.step()?
+    }
+    us.finalize()?
+
+    let ps = d.prepare("INSERT INTO pinned_clips_legacy (id, text, source, position) VALUES (?1, ?2, ?3, ?4)")?
+    let mut pin_pos = 0
+    for p in s.pinned_clips {
+      if pin_pos >= pinned_clips_cap { break }
+      let clean = truncate_utf8(p.text, pinned_clip_text_cap)
+      if clean != "" {
+        ps.reset()?
+        ps.clear_bindings()?
+        ps.bind_text(1, p.id)?
+        ps.bind_text(2, clean)?
+        ps.bind_text(3, p.source)?
+        ps.bind_int64(4, pin_pos.to_int64())?
+        let _ = ps.step()?
+        pin_pos += 1
+      }
+    }
+    ps.finalize()?
+    Ok(())
+  })
+}
+
+fn read_meta_migrated(db : sqlite::Db) -> Result[(Bool, Int, Int), sqlite::SqliteError] {
+  let st = db.prepare("SELECT migrated, seq, next_link FROM meta WHERE id = 1")?
+  let res = match st.step()? {
+    sqlite::StepResult::Row => {
+      let mig = st.column_int64(0)? != 0L
+      let seq = st.column_int64(1)?.to_int()
+      let next_link = st.column_int64(2)?.to_int()
+      (mig, seq, next_link)
+    }
+    sqlite::StepResult::Done => (false, 0, 5)
+  }
+  st.finalize()?
+  Ok(res)
+}
+
+fn read_settings_from_db(db : sqlite::Db, seq : Int, next_link : Int) -> Result[Settings, sqlite::SqliteError] {
+  let d = default_settings()
+  let mut launcher_key = d.launcher_key
+  let mut clip_key = d.clip_key
+  let mut clip_on = d.clip_on
+  let mut clip_retention = d.clip_retention
+  let mut auto_update = d.auto_update
+  let mut theme = d.theme
+
+  let ks = db.prepare("SELECT key, value FROM settings")?
+  while true {
+    match ks.step()? {
+      sqlite::StepResult::Row => {
+        let k = ks.column_text(0)?
+        let v = ks.column_text(1)?
+        match k {
+          "launcher_key" => launcher_key = v
+          "clip_key" => clip_key = v
+          "clip_on" => clip_on = v == "true"
+          "clip_retention" => clip_retention = normalize_retention(v)
+          "auto_update" => auto_update = v != "false"
+          "theme" => theme = normalize_theme(v)
+          _ => ()
+        }
+      }
+      sqlite::StepResult::Done => break
+    }
+  }
+  ks.finalize()?
+
+  let links : Array[Link] = []
+  let ls = db.prepare("SELECT id, name, trigger, url FROM links ORDER BY position ASC")?
+  while true {
+    match ls.step()? {
+      sqlite::StepResult::Row => {
+        links.push(Link::{
+          id: ls.column_text(0)?,
+          name: ls.column_text(1)?,
+          trigger: ls.column_text(2)?,
+          url: ls.column_text(3)?,
+        })
+      }
+      sqlite::StepResult::Done => break
+    }
+  }
+  ls.finalize()?
+
+  let favorites : Array[String] = []
+  let fs_st = db.prepare("SELECT id FROM favorites ORDER BY position ASC")?
+  while true {
+    match fs_st.step()? {
+      sqlite::StepResult::Row => {
+        let id = fs_st.column_text(0)?
+        if stable_id(id) { favorites.push(id) }
+      }
+      sqlite::StepResult::Done => break
+    }
+  }
+  fs_st.finalize()?
+
+  let uses : Array[Use] = []
+  let us = db.prepare("SELECT id, count, last_seq FROM uses ORDER BY last_seq DESC")?
+  while true {
+    match us.step()? {
+      sqlite::StepResult::Row => {
+        uses.push(Use::{
+          id: us.column_text(0)?,
+          count: us.column_int64(1)?.to_int(),
+          last: us.column_int64(2)?.to_int(),
+        })
+      }
+      sqlite::StepResult::Done => break
+    }
+  }
+  us.finalize()?
+
+  let pinned_clips : Array[PinnedClip] = []
+  let ps = db.prepare("SELECT id, text, source FROM pinned_clips_legacy ORDER BY position ASC")?
+  while true {
+    match ps.step()? {
+      sqlite::StepResult::Row => {
+        pinned_clips.push(PinnedClip::{
+          id: ps.column_text(0)?,
+          text: ps.column_text(1)?,
+          source: ps.column_text(2)?,
+        })
+      }
+      sqlite::StepResult::Done => break
+    }
+  }
+  ps.finalize()?
+
+  Ok(Settings::{
+    launcher_key,
+    clip_key,
+    links,
+    favorites,
+    uses,
+    pinned_clips,
+    theme,
+    clip_on,
+    clip_retention,
+    auto_update,
+    seq,
+    next_link,
+  })
+}
+
+/// Load settings from `kitebar.db`, performing a one-time lossless migration from `settings.json`
+/// (or pre-0.1.4 Windows sibling `Kitebar/settings.json`) when the database has not been migrated yet.
+/// On a completely fresh install with neither `kitebar.db` nor `settings.json`, returns `""` without
+/// eagerly creating `kitebar.db`.
+pub fn load_settings_db(world : World, data_root : String, legacy~ : Bool = false) -> String {
+  if data_root == "" {
+    return ""
+  }
+  let db_path = fs::join(data_root, STORAGE_DB_FILE)
+  let db_exists = match fs::lstat(world, db_path) {
+    Ok(m) =>
+      match m.kind {
+        fs::FileKind::File => true
+        _ => return ""
+      }
+    Err(e) => if not_found(e) { false } else { return load_settings(world, data_root, legacy=legacy) }
+  }
+  if db_exists {
+    let db = match open_kitebar_db(world, data_root) {
+      Ok(d) => d
+      Err(_) => return load_settings(world, data_root, legacy=legacy)
+    }
+    let meta = read_meta_migrated(db)
+    match meta {
+      Ok((true, seq, next_link)) => {
+        let out = match read_settings_from_db(db, seq, next_link) {
+          Ok(s) => settings_text(s)
+          Err(_) => ""
+        }
+        db.close() |> ignore
+        return out
+      }
+      _ => {
+        db.close() |> ignore
+      }
+    }
+  }
+  // Not migrated yet: check current settings.json first; fall back to legacy Windows folder only if missing.
+  let current = read_in(world, data_root)
+  let (source_text, current_path_present) = match current {
+    Stored::Text(t) => (t, true)
+    Stored::Refused => return ""
+    Stored::Missing => {
+      let parent = parent_dir(data_root)
+      if legacy && parent != "" {
+        match read_in(world, fs::join(parent, "Kitebar")) {
+          Stored::Text(t) => (t, false)
+          _ => ("", false)
+        }
+      } else {
+        ("", false)
+      }
+    }
+  }
+  if source_text == "" {
+    return ""
+  }
+  let db = match open_kitebar_db(world, data_root) {
+    Ok(d) => d
+    Err(_) => return source_text
+  }
+  let parsed = parse_settings(source_text)
+  let wrote = write_settings_tx(db, parsed, 1).is_ok()
+  db.close() |> ignore
+  if wrote && current_path_present {
+    let old_path = fs::join(data_root, SETTINGS_FILE)
+    let bak_path = fs::join(data_root, "settings.json.migrated")
+    if fs::write_atomic(world, bak_path, source_text.to_bytes()).is_ok() {
+      if !fs::is_windows() {
+        fs::set_permissions(world, bak_path, 384) |> ignore
+      }
+      fs::remove_file(world, old_path) |> ignore
+    }
+  }
+  settings_text(parsed)
+}
+
+pub fn save_settings_db(world : World, data_root : String, text : String) -> Bool {
+  let bytes = text.to_bytes()
+  if data_root == "" || bytes.length() == 0 || bytes.length() > SETTINGS_MAX_BYTES {
+    return false
+  }
+  let s = parse_settings(text)
+  let db = match open_kitebar_db(world, data_root) {
+    Ok(d) => d
+    Err(_) => return false
+  }
+  let ok = write_settings_tx(db, s, 1).is_ok()
+  db.close() |> ignore
+  ok
+}
+
+/// Fast single-row transactional UPSERT for launch frequency/recency (no full settings rewrite).
+pub fn record_use_db(world : World, data_root : String, id : String, count : Int, last_seq : Int, seq : Int) -> Bool {
+  if data_root == "" || id == "" {
+    return false
+  }
+  let db = match open_kitebar_db(world, data_root) {
+    Ok(d) => d
+    Err(_) => return false
+  }
+  match read_meta_migrated(db) {
+    Ok((true, _, _)) => ()
+    _ => {
+      if write_settings_tx(db, default_settings(), 1).is_err() {
+        db.close() |> ignore
+        return false
+      }
+    }
+  }
+  let res = db.transaction(fn(d : sqlite::Db) {
+    let st = d.prepare(
+      "INSERT INTO uses (id, count, last_seq) VALUES (?1, ?2, ?3) " +
+      "ON CONFLICT(id) DO UPDATE SET count = excluded.count, last_seq = excluded.last_seq",
+    )?
+    st.bind_text(1, id)?
+    st.bind_int64(2, count.to_int64())?
+    st.bind_int64(3, last_seq.to_int64())?
+    let _ = st.step()?
+    st.finalize()?
+
+    let ms = d.prepare("UPDATE meta SET seq = ?1 WHERE id = 1")?
+    ms.bind_int64(1, seq.to_int64())?
+    let _ = ms.step()?
+    ms.finalize()?
+
+    d.exec("DELETE FROM uses WHERE id NOT IN (SELECT id FROM uses ORDER BY last_seq DESC LIMIT 400)")?
+    Ok(())
+  })
+  db.close() |> ignore
+  res.is_ok()
+}
+
+pub let STORAGE_KEY_SERVICE : String = "surf.afk.kitebar"
+
+pub let STORAGE_KEY_ACCOUNT : String = "clip-key-v1"
+
+/// Obtain or generate the 32-byte per-item clipboard encryption key via `pion-native/keyring`.
+/// Windows production uses OS Credential Manager (`Keyring::system()`); macOS Phase 1 and isolated
+/// tests use `Keyring::file(<data_root>/keys)` (0700 dir / 0600 atomic files, zero Keychain popups).
+/// Never overwrites an existing key on read failure.
+pub fn ensure_clip_key(world : World, data_root : String, file_only~ : Bool = false) -> Result[Bytes, String] {
+  let kr = if !file_only && fs::is_windows() {
+    keyring::Keyring::system()
+  } else {
+    keyring::Keyring::file(fs::join(data_root, "keys"))
+  }
+  match kr.get(STORAGE_KEY_SERVICE, STORAGE_KEY_ACCOUNT) {
+    Ok(Some(raw)) =>
+      if raw.length() == 32 { Ok(raw) } else { Err("clip key corrupted") }
+    Ok(None) => {
+      let raw = match rand::random_bytes(world, 32) {
+        Ok(b) if b.length() == 32 => b
+        _ => return Err("entropy unavailable")
+      }
+      match kr.set(STORAGE_KEY_SERVICE, STORAGE_KEY_ACCOUNT, raw) {
+        Ok(_) => Ok(raw)
+        Err(e) => Err("keyring store failed: " + e.message())
+      }
+    }
+    Err(e) => Err("keyring read failed: " + e.message())
+  }
+}
+
+/// Encrypt a clipboard payload with a fresh 24-byte OS random nonce: `nonce(24) || ciphertext || tag(16)`.
+pub fn seal_clip_data(world : World, key : Bytes, aad : Bytes, plain : Bytes) -> Result[Bytes, String] {
+  if key.length() != 32 {
+    return Err("invalid key length")
+  }
+  let nonce = match rand::random_bytes(world, 24) {
+    Ok(b) if b.length() == 24 => b
+    _ => return Err("nonce entropy unavailable")
+  }
+  let sealed = match crypto::xchacha20_poly1305_seal(key, nonce, aad, plain) {
+    Ok(b) => b
+    Err(_) => return Err("aead seal failed")
+  }
+  let out = Bytes::new(24 + sealed.length())
+  for i in 0..<24 { out[i] = nonce[i] }
+  for i in 0..<sealed.length() { out[24 + i] = sealed[i] }
+  Ok(out)
+}
+
+/// Decrypt a clipboard payload produced by `seal_clip_data`.
+pub fn open_clip_data(key : Bytes, aad : Bytes, sealed : Bytes) -> Result[Bytes, String] {
+  if key.length() != 32 || sealed.length() < 40 {
+    return Err("invalid sealed payload")
+  }
+  let nonce = sealed.slice(0, 24)
+  let ct = sealed.slice(24, sealed.length())
+  match crypto::xchacha20_poly1305_open(key, nonce, aad, ct) {
+    Ok(plain) => Ok(plain)
+    Err(_) => Err("aead open failed")
+  }
+}
+
+/// Keyed HMAC-SHA256 fingerprint for deduplication without storing plaintext hashes on disk.
+pub fn clip_fingerprint(key : Bytes, payload : Bytes) -> Bytes {
+  crypto::hmac_sha256(key, payload)
+}

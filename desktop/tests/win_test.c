@@ -268,6 +268,16 @@ static void test_identical_shortcut_dedup(void) {
     assert(kb_open_clip_image(-1) == 0);
     puts("clip image export passed");
   }
+  {
+    assert(is_excluded_exe(L"C:\\Program Files\\1Password\\1Password.exe"));
+    assert(is_excluded_exe(L"C:\\Program Files\\KeePassXC\\keepassxc.exe"));
+    assert(!is_excluded_exe(L"C:\\Windows\\System32\\notepad.exe"));
+    const char *pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\r\n";
+    assert(is_private_key_block(pem, strlen(pem)));
+    const char *pub = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkq\n-----END PUBLIC KEY-----";
+    assert(!is_private_key_block(pub, strlen(pub)));
+    puts("sensitive filtering passed");
+  }
 }
 
 static Blob *fixture_png(Blob *dib, UINT side) {
