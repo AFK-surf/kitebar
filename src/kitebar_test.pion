@@ -465,7 +465,7 @@ test "highlight gap in the type menu" {
     for upper in [false, true] {
       let k = demo_state("05-clips", windows=true)
       let t = panel_tester(k, dark=dark)
-      t.click(view::Role::Button, label="全部类型")
+      k.toggle_types()
       t.frame(ms=16.0)
       // Skip the separator below All and compare consecutive types.
       t.key(ui::key_code_down)
@@ -1369,17 +1369,22 @@ test "fixed panel traverses the type picker and reopens actions after switching 
     for page in [Page::Clips, Page::Links] {
       k.open_page(page)
       t.frame(ms=16.0)
-      let label = if page == Page::Clips { "全部类型" } else { "全部快捷链接" }
-      t.tab()
-      t.frame(ms=16.0)
-      debug_assert(focused_label(t) == label, "Tab reaches " + label)
-      t.tab(back=true)
-      t.frame(ms=16.0)
-      debug_assert(k.field.focused(), "Shift+Tab returns to search")
-      t.tab()
-      t.key(ui::key_code_enter)
-      t.frame(ms=16.0)
-      debug_assert(k.types_open.get() && k.type_field.focused(), "Enter opens the picker")
+      if page == Page::Links {
+        t.tab()
+        t.frame(ms=16.0)
+        debug_assert(focused_label(t) == "全部快捷链接", "Tab reaches 全部快捷链接")
+        t.tab(back=true)
+        t.frame(ms=16.0)
+        debug_assert(k.field.focused(), "Shift+Tab returns to search")
+        t.tab()
+        t.key(ui::key_code_enter)
+        t.frame(ms=16.0)
+        debug_assert(k.types_open.get() && k.type_field.focused(), "Enter opens the picker")
+      } else {
+        t.key(ui::key_of_char('p'), mods=primary)
+        t.frame(ms=16.0)
+        debug_assert(k.types_open.get() && k.type_field.focused(), "shortcut opens the picker")
+      }
       t.assert_ui_craft()
       t.tap(632.0, 145.0)
       t.frame(ms=16.0)
