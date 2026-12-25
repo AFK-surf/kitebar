@@ -704,6 +704,9 @@ static void chaos_restart_persistence(const wchar_t *exe_path) {
   press(panel, VK_RETURN, 0, 0, 0);
   settle(200);
   REQUIRE(IsWindowVisible(panel) && changes == 2);
+  // First Escape clears the non-empty search query; second Escape dismisses the panel.
+  press(panel, VK_ESCAPE, 0, 0, 0);
+  settle(80);
   dismiss();
   puts("chaos_restart_persistence=passed encrypted_on_disk=true private_key_filtered=true");
 }
