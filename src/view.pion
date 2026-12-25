@@ -464,9 +464,7 @@ fn top_bar(root : view::View, k : Kite) -> Unit {
         .on_press(fn() { k.open_page(Page::Settings) })
       hint(b, fn() { "设置" }, fn() { [if k.sys.mac { "⌘" } else { "Ctrl" }, ","] })
     }, at_once=true)
-    bar.show(fn() {
-      k.page.get() == Page::Links || (k.page.get() == Page::Clips && k.settings.get().clip_on)
-    }, fn(chip : view::View) {
+    bar.show(fn() { k.page.get() == Page::Links }, fn(chip : view::View) {
       clip_type_button(chip, k)
       chip.focusable(true).focus_ring_theme().on_key_first(fn(key : view::Key) {
         if chip.focused() && key.code == ui::key_code_enter && key.mods == 0 {
