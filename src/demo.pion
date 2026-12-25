@@ -170,6 +170,10 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
         emit(Ev::SystemAction(message, ["lock", "sleep", "empty-trash", "open-downloads", "open-desktop"].contains(action)))
       }
       Cmd::Launch(path) => emit(Ev::Launched(path, true))
+      Cmd::OpenClipImage(id) => {
+        calls.log.push("open_clip_image \{id}")
+        emit(Ev::ClipImageOpened(true))
+      }
       Cmd::Wait(_, tag) => emit(Ev::Waited(tag))
       Cmd::FetchUpdateFeed(url, manual) => {
         calls.log.push("fetch_feed " + url)

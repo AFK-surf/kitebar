@@ -77,7 +77,7 @@ fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
 }
 
 /// Use only the model's in-memory thumbnail, shared with the visible row.
-fn clip_picture(v : view::View, k : Kite, key : () -> String, small~ : Bool = false) -> Unit {
+fn clip_picture(v : view::View, k : Kite, key : () -> String, small~ : Bool = false, open_id~ : Int = -1) -> Unit {
   v.pick(fn() {
     let _ = k.icons.get()
     ui::has_image(key())
@@ -85,6 +85,12 @@ fn clip_picture(v : view::View, k : Kite, key : () -> String, small~ : Bool = fa
     if small { image.fixed(22.0, 22.0) } else { image.fill() }
     if ready {
       image.image(fn() { Some((key(), "", if small { 66 } else { 512 })) }).image_contains(true)
+      if !small && open_id >= 0 {
+        image.radius(r_control)
+          .ground(fn() { if image.pressed() { pal().pressed } else if image.pointed() { pal().tile } else { 0L } })
+          .says(Some(view::said(view::Role::Button, label="用默认应用打开图片")))
+          .on_press(fn() { k.open_clip_image(open_id) })
+      }
     } else {
       image.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(8.0)
       glyph_node(image, "image", size=if small { 18.0 } else { 28.0 }, ink=fn() { pal().muted }) |> ignore
@@ -180,7 +186,7 @@ fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pi
     preview.fill().clips(true)
     if c.image {
       preview.padding((16.0, 16.0, 16.0, 16.0))
-      clip_picture(preview, k, fn() { key })
+      clip_picture(preview, k, fn() { key }, open_id=c.id)
     } else if kind == "color" {
       let literal = c.text.trim()
       let color = clip_color(literal).unwrap_or(0L)

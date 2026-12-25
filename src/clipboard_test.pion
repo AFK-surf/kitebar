@@ -223,3 +223,26 @@ test "clicking a clipboard history row selects it without pasting" {
   w.close()
   t.dispose()
 }
+
+test "clicking an image clip preview opens it in the default app" {
+  let calls = Calls::new([
+    desktop::Clip::{ id: 33, text: "", source: "pinshot", image: true },
+  ])
+  let (k, w) = demo_kite(calls, mac=false)
+  k.enable_clips()
+  k.summon(Page::Clips)
+  let t = panel_tester(k)
+  k.keep_picture("clip:33", "fixture thumbnail".to_bytes())
+  t.frame(ms=16.0)
+  let mut has_open_act = false
+  for act in k.acts() {
+    if act.id == "open" && act.title == "用默认应用打开" { has_open_act = true }
+  }
+  debug_assert(has_open_act, "image clip action menu offers open in default app")
+  t.click(view::Role::Button, label="用默认应用打开图片")
+  t.frame(ms=16.0)
+  debug_assert(!k.shown.get(), "panel dismisses when opening image")
+  debug_assert(calls.log.contains("open_clip_image 33"), "preview click dispatches OpenClipImage")
+  w.close()
+  t.dispose()
+}

@@ -37,6 +37,7 @@ extern "C" fn native_put(id : Int, plain : Int, paste : Int) -> Int = "kb_put"
 extern "C" fn native_format_unix_local(secs : Int64) -> Ptr = "kb_format_unix_local"
 extern "C" fn native_put_text(data : Ptr, n : Int, paste : Int) -> Int = "kb_put_text"
 extern "C" fn native_system_action(data : Ptr, n : Int) -> Int = "kb_system_action"
+extern "C" fn native_open_clip_image(id : Int) -> Int = "kb_open_clip_image"
 extern "C" fn native_take_legacy_run_entry() -> Int = "kb_take_legacy_run_entry"
 
 fn take(p : Ptr) -> Bytes {
@@ -144,6 +145,11 @@ pub fn put_text(text : String, paste : Bool) -> Int {
 pub fn system_action(action : String) -> Bool {
   let b = action.to_bytes()
   native_system_action(bytes_data_ptr(b), b.length()) != 0
+}
+
+/// Export a full-resolution image clip to a temporary file and open it in the OS default viewer.
+pub fn open_clip_image(id : Int) -> Bool {
+  native_open_clip_image(id) != 0
 }
 
 /// Main thread, once at start. Whether a Windows build before 0.1.4 had its own launch-at-login entry, which this

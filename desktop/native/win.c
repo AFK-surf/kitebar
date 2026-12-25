@@ -1167,6 +1167,100 @@ int kb_system_action(const char *action, int n) {
   return 0;
 }
 
+static int write_all_file(const wchar_t *path, const void *a, size_t na, const void *b, size_t nb) {
+  HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (f == INVALID_HANDLE_VALUE) return 0;
+  int ok = 1;
+  DWORD written = 0;
+  if (na && (!WriteFile(f, a, (DWORD)na, &written, NULL) || written != (DWORD)na)) ok = 0;
+  if (ok && nb && (!WriteFile(f, b, (DWORD)nb, &written, NULL) || written != (DWORD)nb)) ok = 0;
+  CloseHandle(f);
+  if (!ok) DeleteFileW(path);
+  return ok;
+}
+
+static int write_clip_image(Clip *c, wchar_t *out_path, size_t cap) {
+  if (!c || !out_path || cap < MAX_PATH) return 0;
+  wchar_t temp[MAX_PATH];
+  DWORD n = GetTempPathW(MAX_PATH, temp);
+  if (!n || n >= MAX_PATH) return 0;
+  if (c->parts[KB_FMT_PNG]) {
+    wchar_t name[64];
+    swprintf(name, 64, L"kitebar-clip-%d.png", c->id);
+    wchar_t *full = join(temp, name);
+    if (!full) return 0;
+    int ok = wcslen(full) < cap && write_all_file(full, c->parts[KB_FMT_PNG]->bytes, (size_t)c->parts[KB_FMT_PNG]->size, NULL, 0);
+    if (ok) wcscpy_s(out_path, cap, full);
+    free(full);
+    return ok;
+  }
+  if (c->parts[KB_FMT_BITMAP]) {
+    Blob *src = c->parts[KB_FMT_BITMAP];
+    Blob *unpacked = NULL;
+    if (c->dib_bytes > 0) {
+      if (c->dib_bytes > KB_MAX_HISTORY) return 0;
+      unpacked = malloc(sizeof(Blob) + c->dib_bytes);
+      if (!unpacked) return 0;
+      DECOMPRESSOR_HANDLE decoder;
+      SIZE_T used = 0;
+      int ok = CreateDecompressor(COMPRESS_ALGORITHM_XPRESS, NULL, &decoder);
+      if (ok) {
+        ok = Decompress(decoder, src->bytes, (SIZE_T)src->size, unpacked->bytes, c->dib_bytes, &used) &&
+             used == c->dib_bytes;
+        CloseDecompressor(decoder);
+      }
+      if (!ok) {
+        free(unpacked);
+        return 0;
+      }
+      unpacked->size = (int)c->dib_bytes;
+      src = unpacked;
+    }
+    DWORD offset = dib_offset(src, NULL);
+    int ok = 0;
+    if (offset) {
+      BITMAPFILEHEADER header = {0};
+      header.bfType = 0x4d42;
+      header.bfSize = (DWORD)(sizeof(header) + (size_t)src->size);
+      header.bfOffBits = (DWORD)sizeof(header) + offset;
+      wchar_t name[64];
+      swprintf(name, 64, L"kitebar-clip-%d.bmp", c->id);
+      wchar_t *full = join(temp, name);
+      if (full) {
+        ok = wcslen(full) < cap && write_all_file(full, &header, sizeof(header), src->bytes, (size_t)src->size);
+        if (ok) wcscpy_s(out_path, cap, full);
+        free(full);
+      }
+    }
+    free(unpacked);
+    return ok;
+  }
+  if (c->thumb) {
+    wchar_t name[64];
+    swprintf(name, 64, L"kitebar-clip-%d.png", c->id);
+    wchar_t *full = join(temp, name);
+    if (!full) return 0;
+    int ok = wcslen(full) < cap && write_all_file(full, c->thumb->bytes, (size_t)c->thumb->size, NULL, 0);
+    if (ok) wcscpy_s(out_path, cap, full);
+    free(full);
+    return ok;
+  }
+  return 0;
+}
+
+int kb_open_clip_image(int id) {
+  Clip *c = acquire_clip(id);
+  if (!c) return 0;
+  wchar_t path[MAX_PATH] = {0};
+  int wrote = write_clip_image(c, path, MAX_PATH);
+  release_clip(c);
+  if (!wrote) return 0;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  INT_PTR result = (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+  if (SUCCEEDED(hr)) CoUninitialize();
+  return result > 32 ? 1 : 0;
+}
+
 // Kitebar 0.1.1-0.1.3 kept its own "Kitebar" Run value; the host now owns Run\<app id>.
 // Delete the old value once and say whether it named a command.
 static int take_run_value(const wchar_t *subkey) {

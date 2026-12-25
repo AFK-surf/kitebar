@@ -696,3 +696,35 @@ int kb_system_action(const char *action, int n) {
 
 // Only Windows builds before 0.1.4 kept a launch-at-login entry of their own.
 int kb_take_legacy_run_entry(void) { return 0; }
+
+static NSString *write_clip_image(Clip *c) {
+  if (!c) return nil;
+  Blob *src = NULL;
+  NSString *ext = nil;
+  if (c->parts[KB_FMT_PNG]) {
+    src = c->parts[KB_FMT_PNG];
+    ext = @"png";
+  } else if (c->parts[KB_FMT_BITMAP]) {
+    src = c->parts[KB_FMT_BITMAP];
+    ext = @"tiff";
+  } else if (c->thumb) {
+    src = c->thumb;
+    ext = @"png";
+  }
+  if (!src || src->size <= 0) return nil;
+  NSString *name = [NSString stringWithFormat:@"kitebar-clip-%d.%@", c->id, ext];
+  NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+  NSData *data = [NSData dataWithBytesNoCopy:src->bytes length:(NSUInteger)src->size freeWhenDone:NO];
+  return [data writeToFile:path options:NSDataWritingAtomic error:nil] ? path : nil;
+}
+
+int kb_open_clip_image(int id) {
+  @autoreleasepool {
+    Clip *c = acquire_clip(id);
+    if (!c) return 0;
+    NSString *path = write_clip_image(c);
+    release_clip(c);
+    if (!path.length) return 0;
+    return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]] ? 1 : 0;
+  }
+}

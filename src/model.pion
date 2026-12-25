@@ -1732,11 +1732,20 @@ fn Kite::pinned_act(self : Kite, pid : String, act : String) -> Unit {
   }
 }
 
+pub fn Kite::open_clip_image(self : Kite, id : Int) -> Unit {
+  if id < 0 {
+    return
+  }
+  self.dismiss()
+  (self.send)(Cmd::OpenClipImage(id))
+}
+
 fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
   if id < 0 {
     return
   }
   match act {
+    "open" if self.clip_is_image(id) => self.open_clip_image(id)
     "pin" => {
       for c in self.clips.get() {
         if c.id == id && !c.image {
@@ -2183,6 +2192,9 @@ fn row_actions_of(
             Act::{ id: "default", title: "粘贴", keys: enter, icon: "arrow-up-right", danger: false },
             Act::{ id: "copy", title: "仅复制", keys: cmd + enter, icon: "copy", danger: false },
           ]
+          if r.tag == "图片" {
+            out.push(Act::{ id: "open", title: "用默认应用打开", keys: "", icon: "external-link", danger: false })
+          }
           if r.tag != "图片" {
             out.push(Act::{ id: "plain", title: "粘贴为纯文本", keys: if mac { "⇧↵" } else { "Shift+Enter" }, icon: "file-text", danger: false })
           }
@@ -2685,6 +2697,10 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
     Ev::Launched(_, ok) =>
       if !ok {
         (self.sys.notify)("无法打开此项目")
+      }
+    Ev::ClipImageOpened(ok) =>
+      if !ok {
+        (self.sys.notify)("无法打开图片")
       }
     Ev::Saved(ok) =>
       if !ok {

@@ -274,6 +274,20 @@ int main(int argc, const char *argv[]) {
       assert([fm removeItemAtPath:watchDir error:nil]);
       puts("app directory watcher passed");
     }
+    {
+      Clip *c = new_clip(NULL);
+      c->id = 4242;
+      const char pngBytes[] = "\x89PNG\r\n\x1a\nfake";
+      assert(add_part(c, KB_FMT_PNG, pngBytes, sizeof(pngBytes) - 1));
+      NSString *exported = write_clip_image(c);
+      assert(exported.length && [exported hasSuffix:@"kitebar-clip-4242.png"]);
+      NSData *readBack = [NSData dataWithContentsOfFile:exported];
+      assert(readBack.length == sizeof(pngBytes) - 1 && !memcmp(readBack.bytes, pngBytes, readBack.length));
+      assert([fm removeItemAtPath:exported error:nil]);
+      drop(c);
+      assert(kb_open_clip_image(-1) == 0);
+      puts("clip image export passed");
+    }
     puts("no legacy launch-at-login entry, timestamp, folder paths and invalid targets passed");
   }
   return 0;
