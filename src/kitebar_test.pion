@@ -294,7 +294,7 @@ test "many long quick links scroll in the settings and stay in the panel" {
   k.open_page(Page::Settings)
   t.frame(ms=16.0)
   debug_assert(t.scroll_faults().length() == 0, "no scroll faults")
-  for _ in 0..<(k.settings.get().links.length() + 8) {
+  for _ in 0..<(k.settings.get().links.length() + 12) {
     t.tab()
     t.frame(ms=16.0)
   }
@@ -1530,6 +1530,11 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   debug_assert(k.watching.get() && calls.log.contains("monitor true"), "consent activated by Enter")
   t.frame(ms=16.0)
   debug_assert(focused_label(t) == "记录剪贴板历史" && !k.field.is_focus_asked(), "settings toggle keeps focus")
+  for lbl in ["7 天", "30 天", "3 个月", "永久"] {
+    t.tab()
+    t.frame(ms=16.0)
+    debug_assert(focused_label(t) == lbl, "Tab reaches retention option " + lbl)
+  }
   t.tab()
   t.frame(ms=16.0)
   debug_assert(focused_label(t) == "编辑 Google 搜索", "edit first link")
@@ -1539,7 +1544,7 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   t.key(ui::key_escape)
   t.key(ui::key_of_char(','), mods=ui::mod_ctrl)
   t.frame(ms=16.0)
-  for _ in 0..<12 {
+  for _ in 0..<16 {
     t.tab()
     t.frame(ms=16.0)
   }
