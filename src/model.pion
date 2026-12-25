@@ -70,6 +70,7 @@ pub struct Sys {
   log : (String) -> Unit
   app_version : () -> Int
   app_version_string : () -> String
+  apps_generation : () -> Int
   launch_at_login_get : () -> Bool
   launch_at_login_set : (Bool) -> Bool
   update_tray_menu : (String) -> Unit
@@ -151,6 +152,8 @@ pub struct Kite {
   launch_at_login : signals::Signal[Bool]
   apps_loaded_at_ms : signals::Ref[Option[Double]]
   apps_loading : signals::Ref[Bool]
+  apps_seen_gen : signals::Ref[Int]
+  apps_loading_gen : signals::Ref[Int]
   settings_section : signals::Signal[String]
   /// Bumped each time the settings page is asked for, so a page already shown scrolls to the section again.
   settings_jump_seq : signals::Signal[Int]
@@ -331,6 +334,8 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     launch_at_login: signals::signal((sys.launch_at_login_get)()),
     apps_loaded_at_ms: signals::ref_new(None),
     apps_loading: signals::ref_new(false),
+    apps_seen_gen: signals::ref_new(0),
+    apps_loading_gen: signals::ref_new(0),
     settings_section: signals::signal("快捷键"),
     settings_jump_seq: signals::signal(0),
     catalog,
@@ -1246,15 +1251,25 @@ fn Kite::apply_hotkey(self : Kite, id : String, accel : String) -> Bool {
 // ---------------------------------------------------------------------------------------------------------------
 // The panel shown and put away
 
-/// Minimum interval before summoning the panel triggers a silent background app-list refresh (5 minutes).
+/// Minimum interval before summoning the panel triggers a silent background app-list refresh (5 minutes)
+/// when no directory change was observed.
 pub let apps_refresh_interval_ms : Double = 300000.0
+
+pub fn Kite::start_apps_load(self : Kite) -> Unit {
+  self.apps_loading.v = true
+  self.apps_loading_gen.v = (self.sys.apps_generation)()
+  (self.send)(Cmd::LoadApps)
+}
 
 pub fn Kite::maybe_refresh_apps(self : Kite, now_ms : Double) -> Bool {
   match self.apps_loaded_at_ms.v {
-    Some(last_ms) if !self.apps_loading.v && now_ms - last_ms >= apps_refresh_interval_ms => {
-      self.apps_loading.v = true
-      (self.send)(Cmd::LoadApps)
-      true
+    Some(last_ms) if !self.apps_loading.v => {
+      let gen = (self.sys.apps_generation)()
+      if gen != self.apps_seen_gen.v || now_ms - last_ms >= apps_refresh_interval_ms {
+        self.start_apps_load()
+        return true
+      }
+      false
     }
     _ => false
   }
@@ -1595,8 +1610,7 @@ fn Kite::command(self : Kite, id : String) -> Unit {
     "cmd:settings" => self.open_page(Page::Settings)
     "cmd:check-update" => self.open_updates(check=true)
     "cmd:reload" => {
-      self.apps_loading.v = true
-      (self.send)(Cmd::LoadApps)
+      self.start_apps_load()
       self.notice.set("正在重新载入应用…")
     }
     "cmd:quit" => (self.sys.quit)()
@@ -2652,11 +2666,15 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
       let apps = apps_of_text(text)
       self.apps.set(apps)
       self.apps_loaded_at_ms.v = Some(hostapi::now())
+      self.apps_seen_gen.v = self.apps_loading_gen.v
       self.apps_loading.v = false
       if self.notice.get() == "正在重新载入应用…" {
         self.notice.set("已载入 \{apps.length()} 个应用")
       }
       self.asked.v = []
+      if self.shown.get() && (self.sys.apps_generation)() != self.apps_seen_gen.v {
+        self.start_apps_load()
+      }
     }
     Ev::Icon(path, png64) => {
       let key = "app:" + path

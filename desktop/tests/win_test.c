@@ -225,6 +225,28 @@ static void test_identical_shortcut_dedup(void) {
   free(d2);
   free(dir);
   puts("identical shortcut dedup passed");
+
+  // Verify subtree directory watcher bumps app_generation on new shortcut folder/file.
+  assert(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(&guid, name, 40));
+  wchar_t *wdir = join(temp, name);
+  assert(wdir && CreateDirectoryW(wdir, NULL));
+  LONG before_gen = InterlockedCompareExchange(&app_generation, 0, 0);
+  const wchar_t *watch_dirs[1] = {wdir};
+  assert(start_app_watcher(watch_dirs, 1));
+  wchar_t *wsub = join(wdir, L"Zan");
+  wchar_t *wlnk = join(wsub, L"Zan.lnk");
+  assert(wsub && wlnk && CreateDirectoryW(wsub, NULL));
+  HANDLE wf = CreateFileW(wlnk, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  assert(wf != INVALID_HANDLE_VALUE && CloseHandle(wf));
+  for (int i = 0; i < 60 && InterlockedCompareExchange(&app_generation, 0, 0) == before_gen; ++i)
+    Sleep(50);
+  assert(InterlockedCompareExchange(&app_generation, 0, 0) > before_gen);
+  kb_stop_app_watcher();
+  assert(DeleteFileW(wlnk) && RemoveDirectoryW(wsub) && RemoveDirectoryW(wdir));
+  free(wlnk);
+  free(wsub);
+  free(wdir);
+  puts("app directory watcher passed");
 }
 
 static Blob *fixture_png(Blob *dib, UINT side) {

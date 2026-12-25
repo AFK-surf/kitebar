@@ -259,6 +259,21 @@ int main(int argc, const char *argv[]) {
     assert(kb_known_folder_path(0).length > 0);
     assert(kb_known_folder_path(1).length > 0);
     assert(kb_put_text("", 0, 0) == 0);
+    {
+      NSString *watchDir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+      assert([fm createDirectoryAtPath:watchDir withIntermediateDirectories:YES attributes:nil error:nil]);
+      int beforeGen = atomic_load(&appGeneration);
+      assert(start_app_watcher(@[watchDir]));
+      NSString *sub = [watchDir stringByAppendingPathComponent:@"Zan"];
+      assert([fm createDirectoryAtPath:sub withIntermediateDirectories:YES attributes:nil error:nil]);
+      assert([[@"hi" dataUsingEncoding:NSUTF8StringEncoding]
+              writeToFile:[sub stringByAppendingPathComponent:@"Zan.app"] atomically:YES]);
+      for (int i = 0; i < 60 && atomic_load(&appGeneration) == beforeGen; ++i) usleep(50000);
+      assert(atomic_load(&appGeneration) > beforeGen);
+      kb_stop_app_watcher();
+      assert([fm removeItemAtPath:watchDir error:nil]);
+      puts("app directory watcher passed");
+    }
     puts("no legacy launch-at-login entry, timestamp, folder paths and invalid targets passed");
   }
   return 0;

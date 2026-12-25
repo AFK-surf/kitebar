@@ -1,7 +1,9 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -79,6 +81,79 @@ Rows *kb_apps(void) {
               @"/System/Library/CoreServices/Applications", [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]]);
     return publish(r);
   }
+}
+
+static _Atomic int appGeneration = 0;
+static FSEventStreamRef appWatchStream = NULL;
+static dispatch_queue_t appWatchQueue = nil;
+static int appWatchStarted = 0;
+
+static void app_watch_callback(ConstFSEventStreamRef stream, void *info, size_t count, void *paths,
+                               const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
+  (void)stream; (void)info; (void)count; (void)paths; (void)flags; (void)ids;
+  atomic_fetch_add(&appGeneration, 1);
+}
+
+void kb_stop_app_watcher(void) {
+  FSEventStreamRef stream = NULL;
+  lock_state();
+  stream = appWatchStream;
+  appWatchStream = NULL;
+  appWatchStarted = 0;
+  unlock_state();
+  if (stream) {
+    FSEventStreamStop(stream);
+    FSEventStreamInvalidate(stream);
+    FSEventStreamRelease(stream);
+  }
+}
+
+static int start_app_watcher(NSArray<NSString *> *dirs) {
+  if (!dirs.count) return 0;
+  lock_state();
+  if (appWatchStream) {
+    unlock_state();
+    return 1;
+  }
+  if (!appWatchQueue) {
+    appWatchQueue = dispatch_queue_create("surf.afk.kitebar.apps-watch", DISPATCH_QUEUE_SERIAL);
+  }
+  FSEventStreamContext ctx = {0};
+  FSEventStreamRef stream = FSEventStreamCreate(
+      NULL, app_watch_callback, &ctx, (__bridge CFArrayRef)dirs,
+      kFSEventStreamEventIdSinceNow, 0.2, kFSEventStreamCreateFlagNoDefer);
+  if (!stream) {
+    unlock_state();
+    return 0;
+  }
+  FSEventStreamSetDispatchQueue(stream, appWatchQueue);
+  if (!FSEventStreamStart(stream)) {
+    FSEventStreamInvalidate(stream);
+    FSEventStreamRelease(stream);
+    unlock_state();
+    return 0;
+  }
+  appWatchStream = stream;
+  unlock_state();
+  return 1;
+}
+
+static void ensure_app_watcher(void) {
+  lock_state();
+  int started = appWatchStarted;
+  if (!started) appWatchStarted = 1;
+  unlock_state();
+  if (started) return;
+  @autoreleasepool {
+    start_app_watcher(@[@"/Applications", @"/System/Applications",
+                        @"/System/Library/CoreServices/Applications",
+                        [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]]);
+  }
+}
+
+int kb_apps_generation(void) {
+  ensure_app_watcher();
+  return atomic_load(&appGeneration);
 }
 
 int kb_launch(const char *s, int n) {

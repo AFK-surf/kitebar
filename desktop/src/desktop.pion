@@ -13,6 +13,7 @@ pub struct Clip {
 // Immutable native snapshots own their UTF-8 fields. Copy into Pion before
 // releasing them, even if the monitor evicts the entry during this call.
 extern "C" fn native_apps() -> Ptr = "kb_apps"
+extern "C" fn native_apps_generation() -> Int = "kb_apps_generation"
 extern "C" fn native_clips() -> Ptr = "kb_clips"
 extern "C" fn count(rows : Ptr) -> Int = "kb_count"
 extern "C" fn first(rows : Ptr, i : Int) -> Ptr = "kb_first"
@@ -43,6 +44,11 @@ fn take(p : Ptr) -> Bytes {
   let out = if n > 0 { bytes_from_ptr(data(p), n) } else { "".to_bytes() }
   free_blob(p)
   out
+}
+
+/// Monotonic counter bumped whenever watched application directories change.
+pub fn apps_generation() -> Int {
+  native_apps_generation()
 }
 
 /// Worker only. A path is an opaque identifier from the current catalogue.

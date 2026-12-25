@@ -96,6 +96,7 @@ pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
     log: fn(text) { calls.log.push("log " + text) },
     app_version: fn() { calls.app_version.v },
     app_version_string: fn() { calls.app_version_string.v },
+    apps_generation: fn() { 0 },
     launch_at_login_get: fn() { calls.launch_at_login.v },
     launch_at_login_set: fn(on) {
       calls.log.push("launch_at_login \{on}")
