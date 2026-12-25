@@ -160,6 +160,8 @@ pub struct Kite {
   pending_exit_action : signals::Ref[Option[String]]
   /// Suppress blur-driven dismiss while an external image viewer takes focus after clicking a clip preview.
   ignore_blur_until_ms : signals::Ref[Double]
+  /// Last single-clicked clip row `(row_id, timestamp_ms)` for double-click-to-paste detection on `Page::Clips`.
+  last_clip_click : signals::Ref[Option[(String, Double)]]
   /// Only the current wake may retry a paste. No clip data crosses the worker boundary.
   paste_wake : signals::Ref[Option[(String, Double)]]
   paste_seq : signals::Ref[Int]
@@ -363,6 +365,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     pending_ticket: signals::ref_new(None),
     pending_exit_action: signals::ref_new(None),
     ignore_blur_until_ms: signals::ref_new(0.0),
+    last_clip_click: signals::ref_new(None),
     paste_wake: signals::ref_new(None),
     paste_seq: signals::ref_new(0),
     update: signals::signal_by(UpdateUiState::Idle, same=fn(a, b) { a == b }),
@@ -1271,6 +1274,7 @@ pub fn Kite::clear_hovered(self : Kite, id : String) -> Unit {
 
 /// The selection moved by `by` rows (kept in the list, the shown window following it).
 pub fn Kite::move_by(self : Kite, by : Int) -> Unit {
+  self.last_clip_click.v = None
   self.hovered.set(None)
   let n = self.rows.get().length()
   if n == 0 {
@@ -1313,10 +1317,43 @@ pub fn Kite::select(self : Kite, i : Int) -> Unit {
   }
 }
 
+/// Standard double-click interval (ms) for pasting a clipboard history row on double-click.
+pub let clip_double_click_ms : Double = 500.0
+
+/// Left-click on row `index`: on `Page::Clips`, single-click selects and double-click within 500 ms pastes;
+/// on other pages, single-click selects and runs the default action.
+pub fn Kite::click_row(self : Kite, index : Int, now_ms~ : Double = hostapi::now()) -> Unit {
+  if self.page.get() != Page::Clips {
+    self.last_clip_click.v = None
+    self.select(index)
+    self.choose("default")
+    return
+  }
+  let row_id = match row_at(self.rows.get(), index) {
+    Some(r) => r.id
+    None => ""
+  }
+  let is_double = match self.last_clip_click.v {
+    Some((prev_id, prev_ms)) =>
+      row_id != "" && prev_id == row_id && now_ms >= prev_ms && now_ms - prev_ms <= clip_double_click_ms
+    None => false
+  }
+  self.select(index)
+  if is_double {
+    self.last_clip_click.v = None
+    self.choose("default")
+  } else if row_id != "" {
+    self.last_clip_click.v = Some((row_id, now_ms))
+  } else {
+    self.last_clip_click.v = None
+  }
+}
+
 /// The query changed: the first row selected again, the list from its top, the action menu closed.
 pub fn Kite::set_query(self : Kite, q : String) -> Unit {
   self.pending.v = None
   self.ignore_blur_until_ms.v = 0.0
+  self.last_clip_click.v = None
   self.close_menus()
   signals::batch(fn() {
     self.query.set(q)
@@ -1466,6 +1503,7 @@ pub fn Kite::dismiss(self : Kite) -> Unit {
   (self.sys.hide_panel)()
   self.cancel_pending_paste()
   self.ignore_blur_until_ms.v = 0.0
+  self.last_clip_click.v = None
   self.close_menus(refocus=false)
   signals::batch(fn() {
     self.shown.set(false)
@@ -1486,6 +1524,7 @@ pub fn Kite::open_page(self : Kite, page : Page, direct~ : Bool = false, section
   self.direct_clips.v = direct
   self.cancel_pending_paste()
   self.ignore_blur_until_ms.v = 0.0
+  self.last_clip_click.v = None
   if page != Page::Clips {
     self.forget_clip_images()
   }
