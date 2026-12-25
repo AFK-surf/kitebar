@@ -101,5 +101,5 @@ test "sqlite smoke: open, transaction, upsert, encrypted 1 MiB blob and reopen" 
     }
     Err(e) => debug_assert(false, "reopen failed: " + e.to_string())
   }
-  fs::remove_dir_all(w, dir) |> ignore
+  fs::remove_all(w, dir) |> ignore
 }
