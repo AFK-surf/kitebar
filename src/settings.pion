@@ -41,6 +41,7 @@ pub struct Settings {
   pinned_clips : Array[PinnedClip]
   theme : String
   clip_on : Bool
+  clip_retention : String
   auto_update : Bool
   seq : Int
   next_link : Int
@@ -55,6 +56,24 @@ pub fn normalize_theme(mode : String) -> String {
     "light" => "light"
     "dark" => "dark"
     _ => "system"
+  }
+}
+
+pub fn normalize_retention(mode : String) -> String {
+  match mode {
+    "7d" => "7d"
+    "30d" => "30d"
+    "forever" => "forever"
+    _ => "3m"
+  }
+}
+
+pub fn retention_seconds(mode : String) -> Int64 {
+  match normalize_retention(mode) {
+    "7d" => 604800L
+    "30d" => 2592000L
+    "3m" => 7776000L
+    _ => 0L
   }
 }
 
@@ -98,6 +117,7 @@ pub fn default_settings() -> Settings {
     pinned_clips: [],
     theme: "system",
     clip_on: false,
+    clip_retention: "3m",
     auto_update: true,
     seq: 0,
     next_link: 5,
@@ -231,6 +251,7 @@ pub fn parse_settings(text : String) -> Settings {
     pinned_clips,
     theme: normalize_theme(jstr(o, "theme", "system")),
     clip_on: jbool(o, "clip_on", false),
+    clip_retention: normalize_retention(jstr(o, "clip_retention", "3m")),
     auto_update: jbool(o, "auto_update", true),
     seq: jint(o, "seq", 0),
     next_link: jint(o, "next_link", links.length() + 1),
@@ -248,6 +269,7 @@ pub fn settings_text(s : Settings) -> String {
   m.set("launcher_key", codec::Json::string(s.launcher_key))
   m.set("clip_key", codec::Json::string(s.clip_key))
   m.set("clip_on", codec::Json::boolean(s.clip_on))
+  m.set("clip_retention", codec::Json::string(normalize_retention(s.clip_retention)))
   m.set("auto_update", codec::Json::boolean(s.auto_update))
   m.set("theme", codec::Json::string(normalize_theme(s.theme)))
   m.set("seq", num(s.seq))

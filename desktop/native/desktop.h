@@ -135,6 +135,28 @@ static size_t used;
 static int length, next_id, enabled;
 static uint64_t generation, seen;
 
+// Match a whole-text PEM or OpenSSH private key block (leading/trailing whitespace allowed).
+// Never match arbitrary prefixes, entropy, JWTs or code snippets to avoid false positives.
+static int is_private_key_block(const char *s, size_t n) {
+  if (!s || n < 52) return 0;
+  while (n && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) { ++s; --n; }
+  while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) --n;
+  if (n < 52 || memcmp(s, "-----BEGIN ", 11) != 0) return 0;
+  const char *line_end = memchr(s, '\n', n);
+  if (!line_end) return 0;
+  size_t head_len = (size_t)(line_end - s);
+  if (head_len && s[head_len - 1] == '\r') --head_len;
+  if (head_len < 28 || memcmp(s + head_len - 17, " PRIVATE KEY-----", 17) != 0) return 0;
+  size_t label_len = head_len - 16;
+  size_t tail_need = 9 + label_len + 5;
+  if (n <= head_len + tail_need) return 0;
+  const char *tail = s + n - tail_need;
+  if (tail[-1] != '\n' && tail[-1] != '\r') return 0;
+  if (memcmp(tail, "-----END ", 9) != 0) return 0;
+  if (memcmp(tail + 9, s + 11, label_len) != 0) return 0;
+  return memcmp(tail + 9 + label_len, "-----", 5) == 0;
+}
+
 static void prefix(char *out, const char *s, size_t cap) {
   if (!s) return;
   size_t n = strnlen(s, cap + 1);

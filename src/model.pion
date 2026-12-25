@@ -1214,7 +1214,19 @@ pub fn Kite::save(self : Kite, s : Settings) -> Unit {
 }
 
 fn Kite::used(self : Kite, id : String) -> Unit {
-  self.save(settings_used(self.settings.get(), id))
+  if !self.loaded.get() {
+    return
+  }
+  let next = settings_used(self.settings.get(), id)
+  self.settings.set(next)
+  let mut count = 1
+  for u in next.uses {
+    if u.id == id {
+      count = u.count
+      break
+    }
+  }
+  (self.send)(Cmd::RecordUse(id, count, next.seq, next.seq))
 }
 
 /// The settings came (first run: none): the hotkeys taken, the clipboard watched if it was on.
@@ -1883,6 +1895,14 @@ pub fn Kite::set_theme(self : Kite, mode : String) -> Unit {
   let s = self.settings.get()
   if s.theme != next {
     self.save(Settings::{ ..s, theme: next })
+  }
+}
+
+pub fn Kite::set_clip_retention(self : Kite, mode : String) -> Unit {
+  let next = normalize_retention(mode)
+  let s = self.settings.get()
+  if s.clip_retention != next {
+    self.save(Settings::{ ..s, clip_retention: next })
   }
 }
 

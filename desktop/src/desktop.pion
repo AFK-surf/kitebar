@@ -38,6 +38,8 @@ extern "C" fn native_format_unix_local(secs : Int64) -> Ptr = "kb_format_unix_lo
 extern "C" fn native_put_text(data : Ptr, n : Int, paste : Int) -> Int = "kb_put_text"
 extern "C" fn native_system_action(data : Ptr, n : Int) -> Int = "kb_system_action"
 extern "C" fn native_open_clip_image(id : Int) -> Int = "kb_open_clip_image"
+extern "C" fn native_protect_key(data : Ptr, n : Int) -> Ptr = "kb_protect_key"
+extern "C" fn native_unprotect_key(data : Ptr, n : Int) -> Ptr = "kb_unprotect_key"
 extern "C" fn native_take_legacy_run_entry() -> Int = "kb_take_legacy_run_entry"
 
 fn take(p : Ptr) -> Bytes {
@@ -150,6 +152,18 @@ pub fn system_action(action : String) -> Bool {
 /// Export a full-resolution image clip to a temporary file and open it in the OS default viewer.
 pub fn open_clip_image(id : Int) -> Bool {
   native_open_clip_image(id) != 0
+}
+
+/// Protect a secret key with OS current-user protection (Windows DPAPI; empty on macOS Phase 1).
+pub fn protect_key(raw : Bytes) -> Bytes {
+  if raw.length() == 0 { return "".to_bytes() }
+  take(native_protect_key(bytes_data_ptr(raw), raw.length()))
+}
+
+/// Unprotect a secret key previously returned by `protect_key`.
+pub fn unprotect_key(sealed : Bytes) -> Bytes {
+  if sealed.length() == 0 { return "".to_bytes() }
+  take(native_unprotect_key(bytes_data_ptr(sealed), sealed.length()))
 }
 
 /// Main thread, once at start. Whether a Windows build before 0.1.4 had its own launch-at-login entry, which this

@@ -46,6 +46,7 @@ fetch = { std = true }
 fs = { std = true }
 ioerr = { std = true }
 os = { std = true }
+rand = { std = true }
 
 [dev-dependencies]
 svg = { workspace = true }

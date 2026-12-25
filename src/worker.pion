@@ -10,6 +10,7 @@ import "ui"
 pub enum Cmd {
   LoadSettings
   SaveSettings(String)
+  RecordUse(String, Int, Int, Int)
   LoadApps
   Icon(String)
   Launch(String)
@@ -110,8 +111,9 @@ fn bind_workers(
 /// `data_root`: the host's data folder (`hostapi::data_root()`, read once on the main thread), where settings are kept.
 pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
   match cmd {
-    Cmd::LoadSettings => emit(Ev::Settings(load_settings(world, data_root, legacy=fs::is_windows())))
-    Cmd::SaveSettings(text) => emit(Ev::Saved(save_settings(world, data_root, text)))
+    Cmd::LoadSettings => emit(Ev::Settings(load_settings_db(world, data_root, legacy=fs::is_windows())))
+    Cmd::SaveSettings(text) => emit(Ev::Saved(save_settings_db(world, data_root, text)))
+    Cmd::RecordUse(id, count, last_seq, seq) => emit(Ev::Saved(record_use_db(world, data_root, id, count, last_seq, seq)))
     Cmd::LoadApps => {
       let apps : Array[(String, String)] = []
       for a in desktop::applications() {

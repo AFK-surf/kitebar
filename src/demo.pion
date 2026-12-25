@@ -157,7 +157,7 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
   let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) {
     match cmd {
       Cmd::LoadSettings => emit(Ev::Settings(""))
-      Cmd::SaveSettings(_) => emit(Ev::Saved(true))
+      Cmd::SaveSettings(_) | Cmd::RecordUse(_, _, _, _) => emit(Ev::Saved(true))
       Cmd::LoadApps => emit(Ev::Apps(apps_text(demo_apps(mac=mac))))
       Cmd::Icon(path) => {
         let png = if mac { demo_icon(path) } else { "".to_bytes() }

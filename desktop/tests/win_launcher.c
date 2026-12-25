@@ -336,23 +336,25 @@ static int hotkeys_ready(void) {
 static void fresh_preferences(void) {
   PWSTR base = NULL;
   REQUIRE(SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base)));
-  REQUIRE(swprintf(preferences, 32768, L"%ls\\surf.afk.kitebar\\settings.json", base) > 0);
+  REQUIRE(swprintf(preferences, 32768, L"%ls\\surf.afk.kitebar\\kitebar.db", base) > 0);
   CoTaskMemFree(base);
   REQUIRE(GetFileAttributesW(preferences) == INVALID_FILE_ATTRIBUTES &&
           (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND));
 }
 
 static int recording_enabled(void) {
-  HANDLE f = CreateFileW(preferences, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+  HANDLE f = CreateFileW(preferences, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                          OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
   if (f == INVALID_HANDLE_VALUE) return 0;
-  char data[16384];
+  char data[65536];
   DWORD n = 0;
-  BOOL ok = ReadFile(f, data, sizeof(data) - 1, &n, NULL);
+  BOOL ok = ReadFile(f, data, sizeof(data), &n, NULL);
   CloseHandle(f);
-  if (!ok) return 0;
-  data[n] = 0;
-  return strstr(data, "\"clip_on\":true") != NULL;
+  if (!ok || n < 11) return 0;
+  for (DWORD i = 0; i + 11 <= n; ++i) {
+    if (!memcmp(data + i, "clip_ontrue", 11)) return 1;
+  }
+  return 0;
 }
 
 // Keep processing activation and edit messages through a human-scale copy

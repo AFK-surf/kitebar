@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <compressapi.h>
+#include <dpapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlguid.h>
@@ -562,7 +563,7 @@ static IWICBitmapFrameDecode *decode(IWICImagingFactory *wic, Blob *image, int d
   return frame;
 }
 
-static UINT formats[KB_FMT_FORMATS], own, exclude, history_flag, cloud_flag;
+static UINT formats[KB_FMT_FORMATS], own, exclude, history_flag, cloud_flag, viewer_ignore;
 static int init_formats(void) {
   formats[KB_FMT_TEXT] = CF_UNICODETEXT;
   formats[KB_FMT_RTF] = RegisterClipboardFormatW(L"Rich Text Format");
@@ -574,7 +575,8 @@ static int init_formats(void) {
   exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
   history_flag = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
   cloud_flag = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
-  return own && exclude && history_flag && cloud_flag && formats[KB_FMT_PNG] &&
+  viewer_ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+  return own && exclude && history_flag && cloud_flag && viewer_ignore && formats[KB_FMT_PNG] &&
          formats[KB_FMT_RTF] && formats[KB_FMT_HTML];
 }
 static int allowed_flag(UINT flag) {
@@ -588,7 +590,30 @@ static int allowed_flag(UINT flag) {
 }
 static int allowed_content(void) {
   return !IsClipboardFormatAvailable(own) && !IsClipboardFormatAvailable(exclude) &&
-         !IsClipboardFormatAvailable(CF_HDROP) && allowed_flag(history_flag) && allowed_flag(cloud_flag);
+         !IsClipboardFormatAvailable(viewer_ignore) && !IsClipboardFormatAvailable(CF_HDROP) &&
+         allowed_flag(history_flag) && allowed_flag(cloud_flag);
+}
+static int is_excluded_exe(const wchar_t *path) {
+  if (!path || !*path) return 0;
+  const wchar_t *base = PathFindFileNameW(path);
+  static const wchar_t *const blocked[] = {
+      L"1Password.exe", L"Bitwarden.exe", L"KeePass.exe", L"KeePassXC.exe",
+      L"LastPass.exe", L"Dashlane.exe", L"Enpass.exe", L"Proton Pass.exe",
+  };
+  for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); ++i) {
+    if (!_wcsicmp(base, blocked[i])) return 1;
+  }
+  return 0;
+}
+static int clip_has_private_key(Clip *c) {
+  if (!c || !c->parts[KB_FMT_TEXT]) return 0;
+  const char *p = c->text;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+  if (strncmp(p, "-----BEGIN ", 11) != 0) return 0;
+  char *full = utf8((const wchar_t *)c->parts[KB_FMT_TEXT]->bytes);
+  int hit = full ? is_private_key_block(full, strlen(full)) : 0;
+  free(full);
+  return hit;
 }
 static int copy_part(Clip *c, int format, const void *bytes, size_t n) {
   if (!bytes || !n || n > part_room(c, format)) return 0;
@@ -777,8 +802,19 @@ static void observe(void) {
   if (process) {
     wchar_t path[32768];
     DWORD size = 32768;
-    if (QueryFullProcessImageNameW(process, 0, path, &size)) source_from_path(c, path);
+    if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+      if (is_excluded_exe(path)) {
+        CloseHandle(process);
+        drop(c);
+        return;
+      }
+      source_from_path(c, path);
+    }
     CloseHandle(process);
+  }
+  if (clip_has_private_key(c)) {
+    drop(c);
+    return;
   }
   prepare_image(c);
   finish_read(g, seq, GetClipboardSequenceNumber(), c);
@@ -1275,3 +1311,26 @@ static int take_run_value(const wchar_t *subkey) {
 }
 
 int kb_take_legacy_run_entry(void) { return take_run_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"); }
+
+Blob *kb_protect_key(const void *bytes, int n) {
+  if (!bytes || n <= 0 || n > 4096) return NULL;
+  DATA_BLOB in = {(DWORD)n, (BYTE *)bytes};
+  DATA_BLOB out = {0};
+  if (!CryptProtectData(&in, L"Kitebar", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out))
+    return NULL;
+  Blob *b = blob(out.pbData, out.cbData);
+  LocalFree(out.pbData);
+  return b;
+}
+
+Blob *kb_unprotect_key(const void *bytes, int n) {
+  if (!bytes || n <= 0 || n > 65536) return NULL;
+  DATA_BLOB in = {(DWORD)n, (BYTE *)bytes};
+  DATA_BLOB out = {0};
+  if (!CryptUnprotectData(&in, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out))
+    return NULL;
+  Blob *b = blob(out.pbData, out.cbData);
+  SecureZeroMemory(out.pbData, out.cbData);
+  LocalFree(out.pbData);
+  return b;
+}

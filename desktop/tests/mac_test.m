@@ -288,6 +288,39 @@ int main(int argc, const char *argv[]) {
       assert(kb_open_clip_image(-1) == 0);
       puts("clip image export passed");
     }
+    {
+      // Sensitive filtering: excluded bundle IDs and PEM/OpenSSH private key blocks.
+      assert(is_excluded_bundle(@"com.apple.Passwords"));
+      assert(is_excluded_bundle(@"com.1password.1password"));
+      assert(is_excluded_bundle(@"org.keepassxc.keepassxc"));
+      assert(!is_excluded_bundle(@"com.apple.Notes"));
+      const char *pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----\n";
+      assert(is_private_key_block(pem, strlen(pem)));
+      const char *pub = "-----BEGIN PUBLIC KEY-----\nabc123\n-----END PUBLIC KEY-----\n";
+      assert(!is_private_key_block(pub, strlen(pub)));
+      const char *prose = "example:\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----";
+      assert(!is_private_key_block(prose, strlen(prose)));
+      NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+      kb_clear();
+      reset_monitor(1, pb.changeCount);
+      cache_front_app(@"Passwords", @"com.apple.Passwords");
+      [pb clearContents];
+      assert([pb setString:@"secret-pass" forType:NSPasteboardTypeString]);
+      observe(pb, nil);
+      assert(length == 0);
+      cache_front_app(@"Notes", @"com.apple.Notes");
+      [pb clearContents];
+      assert([pb setString:[NSString stringWithUTF8String:pem] forType:NSPasteboardTypeString]);
+      observe(pb, nil);
+      assert(length == 0);
+      [pb clearContents];
+      assert([pb setString:@"normal note" forType:NSPasteboardTypeString]);
+      observe(pb, nil);
+      assert(length == 1);
+      kb_clear();
+      cache_front_name(nil);
+      puts("sensitive filtering passed");
+    }
     puts("no legacy launch-at-login entry, timestamp, folder paths and invalid targets passed");
   }
   return 0;

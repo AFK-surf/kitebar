@@ -273,6 +273,48 @@ static void capture_part(Clip *c, int i, NSData *d) {
   add_part(c, i, d.bytes, d.length);
 }
 
+static BOOL is_excluded_bundle(NSString *bundleId) {
+  if (!bundleId.length) return NO;
+  NSString *low = bundleId.lowercaseString;
+  static NSSet<NSString *> *blocked;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    blocked = [NSSet setWithArray:@[
+      @"com.apple.passwords",
+      @"com.apple.keychainaccess",
+      @"com.1password.1password",
+      @"com.1password.1password7",
+      @"com.agilebits.onepassword7",
+      @"com.bitwarden.desktop",
+      @"org.keepassxc.keepassxc",
+      @"com.lastpass.lastpass",
+      @"com.dashlane.dashlane",
+      @"in.sinew.enpass-desktop",
+      @"me.proton.pass.electron",
+    ]];
+  });
+  return [blocked containsObject:low];
+}
+
+static NSString *declared_source_bundle(NSPasteboardItem *item) {
+  NSString *type = @"org.nspasteboard.source";
+  enum { capacity = sizeof(((Clip *)0)->source) };
+  if (![item.types containsObject:type]) return nil;
+  NSData *data = [item dataForType:type];
+  if (!data.length || data.length >= capacity) return nil;
+  const unsigned char *bytes = data.bytes;
+  for (NSUInteger i = 0; i < data.length; ++i) {
+    unsigned char ch = bytes[i];
+    if (ch == '.') {
+      if (!i || i + 1 == data.length || bytes[i - 1] == '.') return nil;
+    } else if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
+               !(ch >= '0' && ch <= '9') && ch != '-') {
+      return nil;
+    }
+  }
+  return utf8(data.bytes, (int)data.length);
+}
+
 // NSPasteboard.org's source marker is display metadata only. Even an empty
 // marker is intentional: the writer does not know the original application.
 static NSString *clip_source(NSPasteboardItem *item, NSString *frontmost) {
@@ -285,22 +327,8 @@ static NSString *clip_source(NSPasteboardItem *item, NSString *frontmost) {
     prefix(name, frontmost.UTF8String, sizeof(name) - 1);
     return [[NSString stringWithUTF8String:name] stringByAppendingString:@"（推测）"];
   }
-
-  NSData *data = [item dataForType:type];
-  if (!data.length || data.length >= capacity) return nil;
-  // Bundle IDs use an ASCII subset of UTF-8. Check the entire payload,
-  // including any embedded NULs, before passing it to AppKit.
-  const unsigned char *bytes = data.bytes;
-  for (NSUInteger i = 0; i < data.length; ++i) {
-    unsigned char ch = bytes[i];
-    if (ch == '.') {
-      if (!i || i + 1 == data.length || bytes[i - 1] == '.') return nil;
-    } else if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
-               !(ch >= '0' && ch <= '9') && ch != '-') {
-      return nil;
-    }
-  }
-  NSString *identifier = utf8(data.bytes, (int)data.length);
+  NSString *identifier = declared_source_bundle(item);
+  if (!identifier.length) return nil;
   for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier]) {
     NSString *name = app.localizedName;
     if (name.length) return name;
@@ -308,11 +336,13 @@ static NSString *clip_source(NSPasteboardItem *item, NSString *frontmost) {
   return identifier;
 }
 
-static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *frontmost) {
+static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *frontmost, NSString *frontBundle) {
   if (skip_types(pb.types) || pb.changeCount != seq) return NULL;
+  if (is_excluded_bundle(frontBundle)) return NULL;
   NSArray<NSPasteboardItem *> *items = pb.pasteboardItems;
   if (items.count != 1 || skip_types(items.firstObject.types) || pb.changeCount != seq) return NULL;
   NSPasteboardItem *item = items.firstObject;
+  if (is_excluded_bundle(declared_source_bundle(item))) return NULL;
   NSString *source = clip_source(item, frontmost);
   if (pb.changeCount != seq) return NULL;
   Clip *c = new_clip(source.UTF8String);
@@ -322,6 +352,11 @@ static Clip *read_clip(NSPasteboard *pb, NSInteger seq, NSString *frontmost) {
     if (![item.types containsObject:types[i]] || pb.changeCount != seq) continue;
     if (i == KB_FMT_BITMAP && c->thumb) continue;
     capture_part(c, i, [item dataForType:types[i]]);
+  }
+  if (c->parts[KB_FMT_TEXT] &&
+      is_private_key_block((const char *)c->parts[KB_FMT_TEXT]->bytes, (size_t)c->parts[KB_FMT_TEXT]->size)) {
+    drop(c);
+    return NULL;
   }
   return c;
 }
@@ -337,11 +372,17 @@ static dispatch_queue_t capture_queue(void) {
 
 static id activationToken;
 static NSString *frontName;
+static NSString *frontBundleId;
 
-static void cache_front_name(NSString *name) {
+static void cache_front_app(NSString *name, NSString *bundleId) {
   lock_state();
   frontName = name;
+  frontBundleId = bundleId;
   unlock_state();
+}
+
+static void cache_front_name(NSString *name) {
+  cache_front_app(name, nil);
 }
 
 static NSString *cached_front_name(void) {
@@ -354,12 +395,21 @@ static NSString *cached_front_name(void) {
   return name;
 }
 
+static NSString *cached_front_bundle(void) {
+  lock_state();
+  NSString *bundle = frontBundleId;
+  unlock_state();
+  return bundle;
+}
+
 static void observe(NSPasteboard *pb, NSString *frontmost) {
   uint64_t g = ticket();
   if (!g) return;
   NSInteger seq = pb.changeCount;
   if (!begin_read(g, seq)) return;
-  Clip *c = read_clip(pb, seq, frontmost ?: cached_front_name());
+  NSString *name = frontmost ?: cached_front_name();
+  NSString *bundle = frontmost ? nil : cached_front_bundle();
+  Clip *c = read_clip(pb, seq, name, bundle);
   finish_read(g, seq, pb.changeCount, c);
 }
 
@@ -389,9 +439,10 @@ int kb_monitor(int on) {
   activationToken = [workspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
       object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    cache_front_name(app.localizedName);
+    cache_front_app(app.localizedName, app.bundleIdentifier);
   }];
-  cache_front_name(workspace.frontmostApplication.localizedName);
+  NSRunningApplication *front = workspace.frontmostApplication;
+  cache_front_app(front.localizedName, front.bundleIdentifier);
   reset_monitor(1, NSPasteboard.generalPasteboard.changeCount);
   dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
                             150 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
@@ -728,3 +779,8 @@ int kb_open_clip_image(int id) {
     return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]] ? 1 : 0;
   }
 }
+
+// Phase 1 on macOS uses a 0600 private key file inside the 0700 data directory (FileVault-backed)
+// until Developer ID signing provisions Data Protection Keychain entitlements.
+Blob *kb_protect_key(const void *bytes, int n) { (void)bytes; (void)n; return NULL; }
+Blob *kb_unprotect_key(const void *bytes, int n) { (void)bytes; (void)n; return NULL; }

@@ -268,6 +268,24 @@ static void test_identical_shortcut_dedup(void) {
     assert(kb_open_clip_image(-1) == 0);
     puts("clip image export passed");
   }
+  {
+    assert(is_excluded_exe(L"C:\\Program Files\\1Password\\1Password.exe"));
+    assert(is_excluded_exe(L"C:\\Program Files\\KeePassXC\\keepassxc.exe"));
+    assert(!is_excluded_exe(L"C:\\Windows\\System32\\notepad.exe"));
+    const char *pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\r\n";
+    assert(is_private_key_block(pem, strlen(pem)));
+    const char *pub = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkq\n-----END PUBLIC KEY-----";
+    assert(!is_private_key_block(pub, strlen(pub)));
+    unsigned char raw[32];
+    for (int i = 0; i < 32; ++i) raw[i] = (unsigned char)(i * 13 + 7);
+    Blob *sealed = kb_protect_key(raw, 32);
+    assert(sealed && sealed->size > 32);
+    Blob *opened = kb_unprotect_key(sealed->bytes, sealed->size);
+    assert(opened && opened->size == 32 && !memcmp(opened->bytes, raw, 32));
+    kb_free(sealed);
+    kb_free(opened);
+    puts("sensitive filtering and DPAPI key protection passed");
+  }
 }
 
 static Blob *fixture_png(Blob *dib, UINT side) {
