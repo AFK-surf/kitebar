@@ -687,3 +687,62 @@ test "panel model separates clipboard page menu with clear confirmation and pres
   debug_assert(!k.page_menu_open.get() && k.clip_records.get().length() == 1 && k.clip_records.get()[0].id == 11, "confirm clears unpinned and keeps pinned")
   worker.close()
 }
+
+test "panel model supports clip link open, calc paste, resolved shortcut target, file open, and save-url" {
+  let calls = Calls::new(demo_clips(mac=false))
+  let resolved_exe = "C:\\Program Files\\Tool\\Tool.exe"
+  let lnk_path = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Tool.lnk"
+  let sys = Sys::{
+    ..fixture_sys(calls, mac=false),
+    resolve_target: fn(p) { if p == lnk_path { resolved_exe } else { p } },
+  }
+  let worker = ui::Worker::inline(fn(_cmd : Cmd, _emit : (Ev) -> Unit) { () })
+  let k = Kite::new(sys, fn(c : Cmd) { worker.send(c) |> ignore })
+  k.event(Ev::Settings(""))
+  k.event(Ev::Apps(apps_entries_text([("Tool", lnk_path, true)])))
+  k.shown.set(true)
+
+  // 1. .lnk reveal & copy resolve to real target exe while row id stays .lnk.
+  k.set_query("Tool")
+  debug_assert(cur(k) == "app:" + lnk_path, "row id keeps .lnk")
+  k.run_act("copy")
+  debug_assert(calls.copied.v == resolved_exe, "copy path resolves .lnk target")
+  k.run_act("reveal")
+  debug_assert(calls.log.contains("reveal " + resolved_exe), "reveal resolves .lnk target")
+
+  // 2. file: Enter opens path; reveal is secondary action.
+  k.shown.set(true)
+  k.set_query("C:\\Users\\demo\\Documents")
+  debug_assert(cur(k) == "file:C:\\Users\\demo\\Documents", "file row active")
+  let file_ids : Array[String] = []
+  for a in k.acts() { file_ids.push(a.id) }
+  debug_assert(file_ids == ["default", "reveal", "copy"], "file actions: open, reveal, copy")
+  k.key(ui::key_code_enter, 0) |> ignore
+  debug_assert(calls.log.contains("open_path C:\\Users\\demo\\Documents") && !k.shown.get(), "Enter opens file path")
+  k.shown.set(true)
+  k.run_act("reveal")
+  debug_assert(calls.log.contains("reveal C:\\Users\\demo\\Documents"), "reveal still works")
+
+  // 3. calc: Ctrl+Enter pastes result via put_text.
+  k.shown.set(true)
+  k.set_query("6 * 7")
+  k.key(ui::key_code_enter, ui::mod_ctrl) |> ignore
+  debug_assert(calls.log.contains("put_text paste=true 42"), "Ctrl+Enter pastes calc result")
+
+  // 4. url: save-link opens LinkForm prefilled with host & URL.
+  k.shown.set(true)
+  k.set_query("https://example.com/guide")
+  k.run_act("save-link")
+  debug_assert(k.page.get() == Page::LinkForm && k.name_f.text() == "example.com" && k.url_f.text() == "https://example.com/guide", "save-link prefills form")
+
+  // 5. Link clip opens URL in default browser.
+  k.enable_clips()
+  k.summon(Page::Clips)
+  debug_assert(cur(k) == "clip:9", "first clip is a link")
+  let link_clip_ids : Array[String] = []
+  for a in k.acts() { link_clip_ids.push(a.id) }
+  debug_assert(link_clip_ids.contains("open-url"), "link clip offers open-url")
+  k.run_act("open-url")
+  debug_assert(calls.log.contains("open https://example.com/docs/getting-started") && !k.shown.get(), "link clip opens in browser")
+  worker.close()
+}

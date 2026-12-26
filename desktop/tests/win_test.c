@@ -747,6 +747,11 @@ int main(void) {
     assert(kb_take_captured_clip() == NULL);
     Blob *encoded = kb_encode_text_payload("migrated-win", 12);
     assert(encoded && encoded->size > 16 && memcmp(encoded->bytes, "KBPF", 4) == 0);
+    Blob *decoded = kb_decode_text_payload(encoded->bytes, encoded->size);
+    assert(decoded && decoded->size == 12 && !memcmp(decoded->bytes, "migrated-win", 12));
+    kb_free(decoded);
+    assert(kb_resolve_target("unknown", 7) == NULL);
+    assert(kb_open_path("C:\\definitely-missing-kitebar-path-99999", 39) == 0);
     int tid = kb_prepare_clip(encoded->bytes, encoded->size, NULL, 0);
     assert(tid > 0);
     kb_discard_ticket(tid);

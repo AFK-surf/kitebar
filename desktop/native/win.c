@@ -403,6 +403,57 @@ int kb_launch(const char *s, int n) { return launch_path(s, n, 0) == 1; }
 
 int kb_launch_admin(const char *s, int n) { return launch_path(s, n, 1); }
 
+Blob *kb_resolve_target(const char *s, int n) {
+  if (!known(s, n)) return NULL;
+  wchar_t *path = wide(s, n);
+  if (!path) return NULL;
+  Blob *out = NULL;
+  if (!_wcsicmp(PathFindExtensionW(path), L".lnk")) {
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IShellLinkW *link = NULL;
+    IPersistFile *file = NULL;
+    wchar_t target[MAX_PATH] = {0};
+    if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                   &IID_IShellLinkW, (void **)&link)) && link &&
+        SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file)) && file &&
+        SUCCEEDED(IPersistFile_Load(file, path, STGM_READ)) &&
+        SUCCEEDED(IShellLinkW_GetPath(link, target, MAX_PATH, NULL, 0)) && target[0] &&
+        GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) {
+      char *u = utf8(target);
+      if (u) {
+        size_t len = strlen(u);
+        if (len > 0) out = blob(u, len);
+        free(u);
+      }
+    }
+    if (file) IPersistFile_Release(file);
+    if (link) IShellLinkW_Release(link);
+    if (SUCCEEDED(hr)) CoUninitialize();
+  }
+  free(path);
+  return out;
+}
+
+int kb_open_path(const char *s, int n) {
+  if (!s || n <= 0 || n > 32767 || memchr(s, 0, n)) return 0;
+  wchar_t *path = wide(s, n);
+  if (!path) return 0;
+  int ok = 0;
+  if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    SHELLEXECUTEINFOW op = {0};
+    op.cbSize = sizeof(op);
+    op.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    op.lpVerb = L"open";
+    op.lpFile = path;
+    op.nShow = SW_SHOWNORMAL;
+    ok = ShellExecuteExW(&op);
+    if (SUCCEEDED(hr)) CoUninitialize();
+  }
+  free(path);
+  return ok;
+}
+
 #ifdef KB_ICON_DIAGNOSTICS
 static HRESULT icon_status(const char *operation, HRESULT hr) {
   if (FAILED(hr)) fprintf(stderr, "icon %s HRESULT=0x%08lx\n", operation, (unsigned long)hr);
@@ -1161,6 +1212,26 @@ Blob *kb_encode_text_payload(const char *s, int n) {
   Blob *out = (c && add_part(c, KB_FMT_TEXT, text, (wcslen(text) + 1) * sizeof(wchar_t)))
               ? serialize_payload(c) : NULL;
   free(text);
+  drop(c);
+  return out;
+}
+
+Blob *kb_decode_text_payload(const unsigned char *payload, int n) {
+  if (!payload || n <= 0) return NULL;
+  Clip *c = deserialize_payload(payload, (size_t)n, NULL, 0);
+  Blob *out = NULL;
+  if (c && c->parts[KB_FMT_TEXT] && c->parts[KB_FMT_TEXT]->size >= (int)sizeof(wchar_t)) {
+    const wchar_t *w = (const wchar_t *)c->parts[KB_FMT_TEXT]->bytes;
+    size_t bound = (size_t)c->parts[KB_FMT_TEXT]->size / sizeof(wchar_t);
+    if (wcsnlen(w, bound) < bound) {
+      char *u = utf8(w);
+      if (u) {
+        size_t len = strlen(u);
+        if (len > 0) out = blob(u, len);
+        free(u);
+      }
+    }
+  }
   drop(c);
   return out;
 }

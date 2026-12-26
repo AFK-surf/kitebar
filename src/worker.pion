@@ -44,6 +44,8 @@ pub enum Cmd {
   Launch(String)
   LaunchAdmin(String)
   OpenClipImage(Int)
+  /// Storage worker: read & decrypt full untruncated URL text for a stored link clip (`clip_id`).
+  ResolveClipUrl(Int)
   SystemAction(String, String)
   /// Paste retries and smoke steps wake the host even when all windows are hidden.
   Wait(Int, String)
@@ -84,6 +86,8 @@ pub enum Ev {
   /// Result of launching an app as administrator: `(path, status)` (0=failed, 1=ok, 2=cancelled, 3=unsupported).
   LaunchedAdmin(String, Int)
   ClipImageOpened(Bool)
+  /// Full untruncated text resolved for opening a persisted link clip in the browser.
+  ClipUrlReady(String)
   SystemAction(String, Bool)
   Saved(Bool)
   Waited(String)
@@ -210,7 +214,7 @@ fn is_storage_cmd(cmd : Cmd) -> Bool {
     Cmd::LoadClips(_) | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) |
     Cmd::PreparePaste(_, _, _, _) | Cmd::SetClipPinned(_, _) | Cmd::DeleteStoredClip(_) |
     Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::StageClipOcr(_) |
-    Cmd::SaveClipOcr(_, _) | Cmd::FlushClips | Cmd::OpenClipImage(_) => true
+    Cmd::SaveClipOcr(_, _) | Cmd::FlushClips | Cmd::OpenClipImage(_) | Cmd::ResolveClipUrl(_) => true
     _ => false
   }
 }
@@ -351,6 +355,13 @@ pub fn handle_storage(world : World, store : ClipStore, cmd : Cmd, emit : (Ev) -
         None => desktop::open_clip_image(id)
       }
       emit(Ev::ClipImageOpened(ok))
+    }
+    Cmd::ResolveClipUrl(id) => {
+      let text = match store.read_payload(world, id) {
+        Some((payload, _)) => desktop::decode_text_payload(payload)
+        None => ""
+      }
+      emit(Ev::ClipUrlReady(text))
     }
     Cmd::FlushClips => {
       drain_captured_into_store(world, store, emit)

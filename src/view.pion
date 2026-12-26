@@ -924,7 +924,7 @@ fn primary_words_of(page : Page, clip_on : Bool, current : Option[Row], mac : Bo
             "command" => "运行"
             "calc" => "复制结果"
             "url" => "打开网址"
-            "file" => if mac { "在访达中显示" } else { "在资源管理器中显示" }
+            "file" => "打开"
             "clip" => "粘贴"
             _ => if r.id.starts_with("go:") { "搜索" } else { "打开" }
           }
