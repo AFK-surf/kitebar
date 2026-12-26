@@ -153,7 +153,7 @@ test "panel model offers run as administrator for Windows apps only" {
   }
   debug_assert(ids == ["default", "admin", "reveal", "copy", "favorite"], "admin right after open on Windows")
   debug_assert(admin_title == "以管理员模式运行", "admin label")
-  wk.set_action_query("管理")
+  wk.set_action_query("管理员")
   debug_assert(wk.acts().length() == 1 && wk.acts()[0].id == "admin", "action filter matches admin")
   wk.run_act("admin")
   debug_assert(win_calls.log.contains("launch_admin " + path) && !wk.shown.get(), "dispatches LaunchAdmin and dismisses")
