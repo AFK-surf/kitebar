@@ -125,7 +125,7 @@ static char *shortcut_identity(const wchar_t *title, const wchar_t *path, int *c
   return key;
 }
 
-static void add_app(AppScan *scan, const wchar_t *title, const wchar_t *path, int can_admin) {
+static void add_app_flags(AppScan *scan, const wchar_t *title, const wchar_t *path, int can_admin) {
   if (!title || !*title || !path || !*path || skip_title(title)) return;
   char *name = utf8(title), *target = utf8(path), *ident = NULL;
   if (name && target) {
@@ -157,6 +157,10 @@ done:
   free(ident);
   free(name);
   free(target);
+}
+
+static void add_app(AppScan *scan, const wchar_t *title, const wchar_t *path) {
+  add_app_flags(scan, title, path, 0);
 }
 
 static wchar_t *join(const wchar_t *base, const wchar_t *file) {
@@ -193,7 +197,7 @@ static void shortcuts(AppScan *r, const wchar_t *dir, int depth) {
                       info.szDisplayName : fd.cFileName;
       wchar_t *ext = PathFindExtensionW(name);
       if (!_wcsicmp(ext, L".lnk")) *ext = 0;
-      add_app(r, name, path, 0);
+      add_app(r, name, path);
     }
     free(path);
   } while (kb_count(r->rows) < KB_MAX_APPS && FindNextFileW(search, &fd));
@@ -232,7 +236,7 @@ static void store_apps(AppScan *r) {
           wcschr(id, L'!') && !wcspbrk(id, L"\\/:") &&
           SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_NORMALDISPLAY, &name))) {
         wchar_t *path = join(L"shell:AppsFolder", id);
-        add_app(r, name, path, store_item_can_admin(item));
+        add_app_flags(r, name, path, store_item_can_admin(item));
         free(path);
       }
       CoTaskMemFree(id);

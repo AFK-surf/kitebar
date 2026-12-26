@@ -125,6 +125,7 @@ static int known(const char *s, int n) {
   kb_release(r);
   return found;
 }
+#ifdef _WIN32
 static int known_admin(const char *s, int n) {
   if (!s || n <= 0 || n > 131072 || memchr(s, 0, n)) return 0;
   lock_state();
@@ -139,6 +140,7 @@ static int known_admin(const char *s, int n) {
   kb_release(r);
   return found;
 }
+#endif
 
 // One platform representation per slot. The text representation stays in
 // native encoding, independent of the bounded UTF-8 string used for search.
