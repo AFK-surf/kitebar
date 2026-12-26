@@ -21,14 +21,17 @@ pub fn main(world : World) -> Int {
     let worker = start_worker(world, s, data_root)
     let storage_worker = start_storage_worker(world, s, data_root)
     let capture_worker = start_clip_capture_worker(s)
+    let ocr_worker = start_ocr_worker(s)
     let timer = start_worker(world, s, data_root)
     let updater_worker = start_worker(world, s, data_root)
     let update_timer = start_worker(world, s, data_root)
     let update_sched = start_worker(world, s, data_root)
-    run_app(worker, storage_worker, capture_worker, timer, updater_worker, update_timer, update_sched, home)
+    run_app(worker, storage_worker, capture_worker, ocr_worker, timer, updater_worker, update_timer, update_sched, home)
     desktop::monitor(false) |> ignore
     desktop::stop_clip_handoff()
+    desktop::discard_ocr_token(0)
     capture_worker.close()
+    ocr_worker.close()
     storage_worker.send(Cmd::FlushClips) |> ignore
     update_sched.close()
     update_timer.close()
@@ -217,6 +220,7 @@ fn run_app(
   worker : ui::Worker[Cmd, Ev],
   storage_worker : ui::Worker[Cmd, Ev],
   capture_worker : ui::Worker[Cmd, Ev],
+  ocr_worker : ui::Worker[Cmd, Ev],
   timer : ui::Worker[Cmd, Ev],
   updater_worker : ui::Worker[Cmd, Ev],
   update_timer : ui::Worker[Cmd, Ev],
@@ -236,6 +240,7 @@ fn run_app(
     update_sched,
     storage_worker=Some(storage_worker),
     capture_worker=Some(capture_worker),
+    ocr_worker=Some(ocr_worker),
   )
   ui::on_message("invar.hotkey", fn(json : String, _b : Option[Bytes]) {
     match hotkey_id(json) {

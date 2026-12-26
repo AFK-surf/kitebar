@@ -2,6 +2,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
+#import <Vision/Vision.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -811,5 +812,60 @@ int kb_open_clip_payload(int clip_id, const unsigned char *payload, int n, const
     drop(c);
     if (!path.length) return 0;
     return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]] ? 1 : 0;
+  }
+}
+
+static Blob *ocr_image_bytes(const void *bytes, size_t n) {
+  if (!bytes || !n) return NULL;
+  NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:n freeWhenDone:NO];
+  CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+  if (!src) return NULL;
+  CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+  CFRelease(src);
+  if (!cg) return NULL;
+  VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
+  req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+  req.usesLanguageCorrection = YES;
+  if (@available(macOS 13.0, *)) {
+    req.automaticallyDetectsLanguage = YES;
+  } else {
+    req.recognitionLanguages = @[@"zh-Hans", @"zh-Hant", @"en-US"];
+  }
+  VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
+  NSError *err = nil;
+  BOOL ok = [handler performRequests:@[req] error:&err];
+  CGImageRelease(cg);
+  if (!ok || req.results.count == 0) return NULL;
+  NSMutableString *joined = [NSMutableString string];
+  for (VNRecognizedTextObservation *obs in req.results) {
+    VNRecognizedText *top = [obs topCandidates:1].firstObject;
+    if (!top.string.length) continue;
+    if (joined.length) [joined appendString:@"\n"];
+    [joined appendString:top.string];
+    if (joined.length >= KB_MAX_TEXT) break;
+  }
+  if (!joined.length) return NULL;
+  char bounded[KB_MAX_TEXT + 1] = {0};
+  prefix(bounded, joined.UTF8String, KB_MAX_TEXT);
+  size_t out_len = strlen(bounded);
+  if (!out_len || is_private_key_block(bounded, out_len)) return NULL;
+  return blob(bounded, out_len);
+}
+
+static Blob *ocr_clip(Clip *c) {
+  if (!c) return NULL;
+  Blob *src = c->parts[KB_FMT_PNG] ? c->parts[KB_FMT_PNG]
+            : c->parts[KB_FMT_BITMAP] ? c->parts[KB_FMT_BITMAP]
+            : c->thumb;
+  return src && src->size > 0 ? ocr_image_bytes(src->bytes, (size_t)src->size) : NULL;
+}
+
+Blob *kb_ocr_token(int token) {
+  @autoreleasepool {
+    Clip *c = take_ocr_token(token);
+    if (!c) return NULL;
+    Blob *out = ocr_clip(c);
+    drop(c);
+    return out;
   }
 }

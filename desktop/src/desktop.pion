@@ -47,6 +47,9 @@ extern "C" fn native_prepare_clip(payload : Ptr, n : Int, thumb : Ptr, tn : Int)
 extern "C" fn native_discard_ticket(ticket_id : Int) -> Unit = "kb_discard_ticket"
 extern "C" fn native_put_ticket(ticket_id : Int, plain : Int, paste : Int) -> Int = "kb_put_ticket"
 extern "C" fn native_encode_text_payload(data : Ptr, n : Int) -> Ptr = "kb_encode_text_payload"
+extern "C" fn native_stage_ocr_payload(payload : Ptr, n : Int, thumb : Ptr, tn : Int) -> Int = "kb_stage_ocr_payload"
+extern "C" fn native_discard_ocr_token(token : Int) -> Unit = "kb_discard_ocr_token"
+extern "C" fn native_ocr_token(token : Int) -> Ptr = "kb_ocr_token"
 extern "C" fn native_take_legacy_run_entry() -> Int = "kb_take_legacy_run_entry"
 
 fn take(p : Ptr) -> Bytes {
@@ -205,6 +208,21 @@ pub fn open_clip_payload(clip_id : Int, payload : Bytes, thumb : Bytes) -> Bool 
 pub fn encode_text_payload(text : String) -> Bytes {
   let b = text.to_bytes()
   take(native_encode_text_payload(bytes_data_ptr(b), b.length()))
+}
+
+/// Worker-safe: stage a persisted `KBPF` image payload (+ optional thumb) for off-thread OCR, returning a token (> 0).
+pub fn stage_ocr_payload(payload : Bytes, thumb : Bytes) -> Int {
+  native_stage_ocr_payload(bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length())
+}
+
+/// Discard a staged OCR token without running recognition.
+pub fn discard_ocr_token(token : Int) -> Unit {
+  native_discard_ocr_token(token)
+}
+
+/// OCR worker only: consume a staged token and run native on-device OCR (Apple Vision / WinRT OcrEngine).
+pub fn ocr_token(token : Int) -> String {
+  take(native_ocr_token(token)).to_string()
 }
 
 /// Main thread, once at start. Whether a Windows build before 0.1.4 had its own launch-at-login entry, which this

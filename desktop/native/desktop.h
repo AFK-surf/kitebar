@@ -151,6 +151,10 @@ static Clip *handoff_q[KB_HANDOFF_CAP];
 static int handoff_head, handoff_count;
 static int prepared_ticket_id, next_ticket_id;
 static Clip *prepared_clip;
+enum { KB_OCR_SLOTS = 8 };
+typedef struct { int token; Clip *clip; } OcrSlot;
+static OcrSlot ocr_slots[KB_OCR_SLOTS];
+static int next_ocr_token;
 
 static void put_u32_le(unsigned char *p, uint32_t v) {
   p[0] = (unsigned char)(v & 0xffu);
@@ -552,6 +556,65 @@ static Clip *take_prepared_ticket(int ticket_id) {
     c = prepared_clip;
     prepared_clip = NULL;
     prepared_ticket_id = 0;
+  }
+  unlock_state();
+  return c;
+}
+
+int kb_stage_ocr_payload(const unsigned char *payload, int n, const unsigned char *thumb, int tn) {
+  if (!payload || n <= 0) return 0;
+  Clip *c = deserialize_payload(payload, (size_t)n, thumb, tn > 0 ? (size_t)tn : 0);
+  if (!c) return 0;
+  lock_state();
+  int slot = -1;
+  for (int i = 0; i < KB_OCR_SLOTS; ++i) {
+    if (!ocr_slots[i].clip) { slot = i; break; }
+  }
+  Clip *evicted = NULL;
+  if (slot < 0) {
+    slot = 0;
+    evicted = ocr_slots[0].clip;
+  }
+  if (next_ocr_token == INT32_MAX) next_ocr_token = 0;
+  int tok = ++next_ocr_token;
+  ocr_slots[slot].token = tok;
+  ocr_slots[slot].clip = c;
+  unlock_state();
+  drop(evicted);
+  return tok;
+}
+
+void kb_discard_ocr_token(int token) {
+  lock_state();
+  Clip *old = NULL;
+  for (int i = 0; i < KB_OCR_SLOTS; ++i) {
+    if (ocr_slots[i].clip && (token <= 0 || ocr_slots[i].token == token)) {
+      old = ocr_slots[i].clip;
+      ocr_slots[i].clip = NULL;
+      ocr_slots[i].token = 0;
+      if (token > 0) break;
+      unlock_state();
+      drop(old);
+      old = NULL;
+      lock_state();
+    }
+  }
+  unlock_state();
+  drop(old);
+}
+
+static Clip *take_ocr_token(int token) {
+  lock_state();
+  Clip *c = NULL;
+  if (token > 0) {
+    for (int i = 0; i < KB_OCR_SLOTS; ++i) {
+      if (ocr_slots[i].clip && ocr_slots[i].token == token) {
+        c = ocr_slots[i].clip;
+        ocr_slots[i].clip = NULL;
+        ocr_slots[i].token = 0;
+        break;
+      }
+    }
   }
   unlock_state();
   return c;

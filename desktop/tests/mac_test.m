@@ -346,6 +346,41 @@ int main(int argc, const char *argv[]) {
       kb_clear();
       puts("stateless handoff and one-shot ticket passed");
     }
+    {
+      // Real on-device Apple Vision OCR on a synthesized PNG containing text.
+      NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+          initWithBitmapDataPlanes:NULL pixelsWide:480 pixelsHigh:120 bitsPerSample:8 samplesPerPixel:4
+                          hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+                       bytesPerRow:0 bitsPerPixel:0];
+      NSGraphicsContext *gctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+      [NSGraphicsContext saveGraphicsState];
+      [NSGraphicsContext setCurrentContext:gctx];
+      [[NSColor whiteColor] setFill];
+      NSRectFill(NSMakeRect(0, 0, 480, 120));
+      NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:48.0],
+        NSForegroundColorAttributeName: [NSColor blackColor],
+      };
+      [@"KITEBAR 2026" drawAtPoint:NSMakePoint(32, 34) withAttributes:attrs];
+      [NSGraphicsContext restoreGraphicsState];
+      NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+      assert(png.length > 0);
+      Clip *c = new_clip("Preview");
+      assert(add_part(c, KB_FMT_PNG, png.bytes, png.length));
+      Blob *pay = serialize_payload(c);
+      drop(c);
+      assert(pay && pay->size > 16);
+      int tok = kb_stage_ocr_payload(pay->bytes, pay->size, NULL, 0);
+      assert(tok > 0);
+      Blob *ocr = kb_ocr_token(tok);
+      kb_free(pay);
+      assert(ocr && ocr->size > 0);
+      NSString *text = [[NSString alloc] initWithBytes:ocr->bytes length:(NSUInteger)ocr->size encoding:NSUTF8StringEncoding];
+      kb_free(ocr);
+      assert([text.uppercaseString containsString:@"KITEBAR"] && [text containsString:@"2026"]);
+      assert(kb_ocr_token(tok) == NULL); // token consumed once
+      puts("macOS Apple Vision image OCR passed");
+    }
     puts("no legacy launch-at-login entry, timestamp, folder paths and invalid targets passed");
   }
   return 0;

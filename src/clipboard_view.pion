@@ -172,7 +172,7 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
       for r in signals::untracked(fn() { k.clip_records.get() }) {
         if r.id == id {
           let c = desktop::Clip::{ id: r.id, text: r.text, source: r.source, image: r.image }
-          clip_detail(right, k, key, c, pinned=r.pinned)
+          clip_detail(right, k, key, c, pinned=r.pinned, ocr=r.ocr)
           break
         }
       }
@@ -187,13 +187,16 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
   }, at_once=true)
 }
 
-fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pinned~ : Bool = false) -> Unit {
+fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pinned~ : Bool = false, ocr~ : String = "") -> Unit {
   let kind = clip_kind(c)
   let type_val = if pinned { "置顶（\{clip_type_label(kind)}）" } else { clip_type_label(kind) }
   let info : Array[(String, String)] = [
     ("来源", if c.source == "" { "未知" } else { c.source }),
     ("类型", type_val),
   ]
+  if c.image && ocr != "" {
+    info.push(("识别文字", clip_title(ocr)))
+  }
   right.box(fn(preview : view::View) {
     preview.fill().clips(true)
     if c.image {

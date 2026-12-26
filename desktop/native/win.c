@@ -1332,6 +1332,351 @@ int kb_open_clip_payload(int clip_id, const unsigned char *payload, int n, const
   return result > 32 ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Offline image OCR via WinRT Windows.Media.Ocr.OcrEngine (dynamically loaded combase.dll, pure C COM ABI).
+
+typedef void *KbHString;
+typedef struct {
+  union {
+    void *reserved1;
+#ifdef _WIN64
+    char reserved2[24];
+#else
+    char reserved2[20];
+#endif
+  } u;
+} KbHStringHeader;
+
+typedef HRESULT (WINAPI *KbRoInitFn)(int);
+typedef void (WINAPI *KbRoUninitFn)(void);
+typedef HRESULT (WINAPI *KbRoGetFactoryFn)(KbHString, const IID *, void **);
+typedef HRESULT (WINAPI *KbWinStrRefFn)(const wchar_t *, UINT32, KbHStringHeader *, KbHString *);
+typedef const wchar_t *(WINAPI *KbWinStrRawFn)(KbHString, UINT32 *);
+typedef HRESULT (WINAPI *KbWinStrDelFn)(KbHString);
+
+typedef struct {
+  HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, const IID *, void **);
+  ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+  ULONG (STDMETHODCALLTYPE *Release)(void *);
+  HRESULT (STDMETHODCALLTYPE *GetIids)(void *, ULONG *, IID **);
+  HRESULT (STDMETHODCALLTYPE *GetRuntimeClassName)(void *, KbHString *);
+  HRESULT (STDMETHODCALLTYPE *GetTrustLevel)(void *, int *);
+} KbInspVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *Create)(void *, UINT32, void **);
+} KbBufFactoryVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *get_Capacity)(void *, UINT32 *);
+  HRESULT (STDMETHODCALLTYPE *get_Length)(void *, UINT32 *);
+  HRESULT (STDMETHODCALLTYPE *put_Length)(void *, UINT32);
+} KbBufVtbl;
+
+typedef struct {
+  HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, const IID *, void **);
+  ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+  ULONG (STDMETHODCALLTYPE *Release)(void *);
+  HRESULT (STDMETHODCALLTYPE *Buffer)(void *, BYTE **);
+} KbBufByteAccessVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  void *Copy;
+  void *Convert;
+  void *ConvertWithAlpha;
+  HRESULT (STDMETHODCALLTYPE *CreateCopyFromBuffer)(void *, void *, int32_t, int32_t, int32_t, void **);
+  HRESULT (STDMETHODCALLTYPE *CreateCopyWithAlphaFromBuffer)(void *, void *, int32_t, int32_t, int32_t, int32_t, void **);
+} KbSwBmpStaticsVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *get_MaxImageDimension)(void *, UINT32 *);
+  HRESULT (STDMETHODCALLTYPE *get_AvailableRecognizerLanguages)(void *, void **);
+  void *IsLanguageSupported;
+  HRESULT (STDMETHODCALLTYPE *TryCreateFromLanguage)(void *, void *, void **);
+  HRESULT (STDMETHODCALLTYPE *TryCreateFromUserProfileLanguages)(void *, void **);
+} KbOcrStaticsVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *GetAt)(void *, UINT32, void **);
+  HRESULT (STDMETHODCALLTYPE *get_Size)(void *, UINT32 *);
+} KbVecViewVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *RecognizeAsync)(void *, void *, void **);
+  void *get_RecognizerLanguage;
+} KbOcrEngineVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *get_Id)(void *, UINT32 *);
+  HRESULT (STDMETHODCALLTYPE *get_Status)(void *, int32_t *);
+  HRESULT (STDMETHODCALLTYPE *get_ErrorCode)(void *, HRESULT *);
+  HRESULT (STDMETHODCALLTYPE *Cancel)(void *);
+  HRESULT (STDMETHODCALLTYPE *Close)(void *);
+} KbAsyncInfoVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  void *put_Completed;
+  void *get_Completed;
+  HRESULT (STDMETHODCALLTYPE *GetResults)(void *, void **);
+} KbAsyncOpVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *get_Lines)(void *, void **);
+  void *get_TextAngle;
+  HRESULT (STDMETHODCALLTYPE *get_Text)(void *, KbHString *);
+} KbOcrResultVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  void *get_Words;
+  HRESULT (STDMETHODCALLTYPE *get_Text)(void *, KbHString *);
+} KbOcrLineVtbl;
+
+static void kb_com_release(void *p) {
+  if (p) (*(KbInspVtbl **)p)->Release(p);
+}
+
+static int is_cjk_wchar(wchar_t c) {
+  return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF);
+}
+
+// Windows.Media.Ocr inserts spaces between every CJK character ("剪 贴 板");
+// collapse a space only when both neighbors are CJK so English words stay intact.
+static size_t compact_cjk_spaces(const wchar_t *src, size_t n, wchar_t *dst, size_t cap) {
+  size_t out = 0;
+  for (size_t i = 0; i < n && out + 1 < cap; ++i) {
+    wchar_t ch = src[i];
+    if (ch == L' ' && out > 0 && is_cjk_wchar(dst[out - 1]) && i + 1 < n && is_cjk_wchar(src[i + 1])) {
+      continue;
+    }
+    dst[out++] = ch;
+  }
+  dst[out] = 0;
+  return out;
+}
+
+static IWICBitmapFrameDecode *decode_clip_for_ocr(IWICImagingFactory *wic, Clip *c) {
+  if (!wic || !c) return NULL;
+  if (c->parts[KB_FMT_PNG]) {
+    IWICBitmapFrameDecode *f = decode(wic, c->parts[KB_FMT_PNG], 0);
+    if (f) return f;
+  }
+  if (c->parts[KB_FMT_BITMAP]) {
+    Blob *src = c->parts[KB_FMT_BITMAP];
+    Blob *unpacked = NULL;
+    if (c->dib_bytes > 0) {
+      if (c->dib_bytes > KB_MAX_HISTORY) return NULL;
+      unpacked = malloc(sizeof(Blob) + (size_t)c->dib_bytes);
+      if (!unpacked) return NULL;
+      DECOMPRESSOR_HANDLE decoder;
+      SIZE_T used = 0;
+      int ok = CreateDecompressor(COMPRESS_ALGORITHM_XPRESS, NULL, &decoder);
+      if (ok) {
+        ok = Decompress(decoder, src->bytes, (SIZE_T)src->size, unpacked->bytes, (SIZE_T)c->dib_bytes, &used) &&
+             used == (SIZE_T)c->dib_bytes;
+        CloseDecompressor(decoder);
+      }
+      if (!ok) {
+        free(unpacked);
+        return NULL;
+      }
+      unpacked->size = c->dib_bytes;
+      src = unpacked;
+    }
+    IWICBitmapFrameDecode *f = decode(wic, src, 1);
+    free(unpacked);
+    if (f) return f;
+  }
+  if (c->thumb) return decode(wic, c->thumb, 0);
+  return NULL;
+}
+
+static Blob *ocr_clip(Clip *c) {
+  static const IID iid_buf_factory = {0x71AF914D, 0xC10F, 0x484B, {0xBC,0x50,0x14,0xBC,0x62,0x3B,0x3A,0x27}};
+  static const IID iid_buf_bytes   = {0x905A0FEF, 0xBC53, 0x11DF, {0x8C,0x49,0x00,0x1E,0x4F,0xC6,0x86,0xDA}};
+  static const IID iid_sw_statics  = {0xDF0385DB, 0x672F, 0x4A9D, {0x80,0x6E,0xC2,0x44,0x2F,0x34,0x3E,0x86}};
+  static const IID iid_ocr_statics = {0x5BFFA85A, 0x3384, 0x3540, {0x99,0x40,0x69,0x91,0x20,0xD4,0x28,0xA8}};
+  static const IID iid_async_info  = {0x00000036, 0x0000, 0x0000, {0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+
+  if (!c) return NULL;
+  HMODULE combase = LoadLibraryW(L"combase.dll");
+  if (!combase) return NULL;
+  KbRoInitFn ro_init = (KbRoInitFn)(void *)GetProcAddress(combase, "RoInitialize");
+  KbRoUninitFn ro_uninit = (KbRoUninitFn)(void *)GetProcAddress(combase, "RoUninitialize");
+  KbRoGetFactoryFn ro_factory = (KbRoGetFactoryFn)(void *)GetProcAddress(combase, "RoGetActivationFactory");
+  KbWinStrRefFn str_ref = (KbWinStrRefFn)(void *)GetProcAddress(combase, "WindowsCreateStringReference");
+  KbWinStrRawFn str_raw = (KbWinStrRawFn)(void *)GetProcAddress(combase, "WindowsGetStringRawBuffer");
+  KbWinStrDelFn str_del = (KbWinStrDelFn)(void *)GetProcAddress(combase, "WindowsDeleteString");
+  if (!ro_init || !ro_uninit || !ro_factory || !str_ref || !str_raw || !str_del) {
+    FreeLibrary(combase);
+    return NULL;
+  }
+
+  HRESULT ro_hr = ro_init(1 /* RO_INIT_MULTITHREADED */);
+  int need_uninit = SUCCEEDED(ro_hr);
+  Blob *out_blob = NULL;
+
+  void *ocr_statics = NULL, *engine = NULL, *buf_factory = NULL, *ibuf = NULL;
+  void *byte_access = NULL, *sw_statics = NULL, *sw_bmp = NULL, *async_op = NULL;
+  void *async_info = NULL, *ocr_res = NULL, *lines = NULL;
+  IWICImagingFactory *wic = NULL;
+  IWICBitmapFrameDecode *frame = NULL;
+  IWICBitmapScaler *scaler = NULL;
+  IWICFormatConverter *conv = NULL;
+
+  KbHStringHeader hdr;
+  KbHString hname = NULL;
+  if (FAILED(str_ref(L"Windows.Media.Ocr.OcrEngine", 27, &hdr, &hname)) ||
+      FAILED(ro_factory(hname, &iid_ocr_statics, &ocr_statics)) || !ocr_statics) goto cleanup;
+
+  UINT32 max_dim = 2048;
+  (*(KbOcrStaticsVtbl **)ocr_statics)->get_MaxImageDimension(ocr_statics, &max_dim);
+  if (max_dim == 0 || max_dim > 2048) max_dim = 2048;
+
+  (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromUserProfileLanguages(ocr_statics, &engine);
+  if (!engine) {
+    void *langs = NULL;
+    if (SUCCEEDED((*(KbOcrStaticsVtbl **)ocr_statics)->get_AvailableRecognizerLanguages(ocr_statics, &langs)) && langs) {
+      UINT32 nlangs = 0;
+      if (SUCCEEDED((*(KbVecViewVtbl **)langs)->get_Size(langs, &nlangs))) {
+        for (UINT32 i = 0; i < nlangs && !engine; ++i) {
+          void *lang = NULL;
+          if (SUCCEEDED((*(KbVecViewVtbl **)langs)->GetAt(langs, i, &lang)) && lang) {
+            (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromLanguage(ocr_statics, lang, &engine);
+            kb_com_release(lang);
+          }
+        }
+      }
+      kb_com_release(langs);
+    }
+  }
+  if (!engine) goto cleanup;
+
+  wic = factory();
+  frame = decode_clip_for_ocr(wic, c);
+  if (!frame) goto cleanup;
+
+  UINT w = 0, h = 0;
+  if (FAILED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) || !w || !h) goto cleanup;
+  IWICBitmapSource *src = (IWICBitmapSource *)frame;
+  UINT tw = w, th = h;
+  if (w > max_dim || h > max_dim) {
+    if (w >= h) { tw = max_dim; th = (UINT)(((uint64_t)h * max_dim + w / 2) / w); }
+    else { th = max_dim; tw = (UINT)(((uint64_t)w * max_dim + h / 2) / h); }
+    if (!tw) tw = 1;
+    if (!th) th = 1;
+    if (FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &scaler)) ||
+        FAILED(IWICBitmapScaler_Initialize(scaler, src, tw, th, WICBitmapInterpolationModeFant))) goto cleanup;
+    src = (IWICBitmapSource *)scaler;
+  }
+  if (FAILED(IWICImagingFactory_CreateFormatConverter(wic, &conv)) ||
+      FAILED(IWICFormatConverter_Initialize(conv, src, &GUID_WICPixelFormat32bppBGRA,
+                                            WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto cleanup;
+
+  uint64_t byte_len64 = (uint64_t)tw * (uint64_t)th * 4ULL;
+  if (byte_len64 == 0 || byte_len64 > (32ULL << 20)) goto cleanup;
+  UINT32 byte_len = (UINT32)byte_len64;
+
+  if (FAILED(str_ref(L"Windows.Storage.Streams.Buffer", 30, &hdr, &hname)) ||
+      FAILED(ro_factory(hname, &iid_buf_factory, &buf_factory)) || !buf_factory) goto cleanup;
+  if (FAILED((*(KbBufFactoryVtbl **)buf_factory)->Create(buf_factory, byte_len, &ibuf)) || !ibuf) goto cleanup;
+  if (FAILED((*(KbInspVtbl **)ibuf)->QueryInterface(ibuf, &iid_buf_bytes, &byte_access)) || !byte_access) goto cleanup;
+
+  BYTE *dst_pixels = NULL;
+  if (FAILED((*(KbBufByteAccessVtbl **)byte_access)->Buffer(byte_access, &dst_pixels)) || !dst_pixels) goto cleanup;
+  if (FAILED(IWICBitmapSource_CopyPixels((IWICBitmapSource *)conv, NULL, tw * 4, byte_len, dst_pixels))) goto cleanup;
+  if (FAILED((*(KbBufVtbl **)ibuf)->put_Length(ibuf, byte_len))) goto cleanup;
+
+  if (FAILED(str_ref(L"Windows.Graphics.Imaging.SoftwareBitmap", 39, &hdr, &hname)) ||
+      FAILED(ro_factory(hname, &iid_sw_statics, &sw_statics)) || !sw_statics) goto cleanup;
+  if (FAILED((*(KbSwBmpStaticsVtbl **)sw_statics)->CreateCopyWithAlphaFromBuffer(
+          sw_statics, ibuf, 87 /* Bgra8 */, (int32_t)tw, (int32_t)th, 0 /* Premultiplied */, &sw_bmp)) || !sw_bmp) goto cleanup;
+
+  if (FAILED((*(KbOcrEngineVtbl **)engine)->RecognizeAsync(engine, sw_bmp, &async_op)) || !async_op) goto cleanup;
+  if (FAILED((*(KbInspVtbl **)async_op)->QueryInterface(async_op, &iid_async_info, &async_info)) || !async_info) goto cleanup;
+
+  int32_t status = 0;
+  for (int tries = 0; tries < 1000; ++tries) {
+    if (FAILED((*(KbAsyncInfoVtbl **)async_info)->get_Status(async_info, &status)) || status != 0) break;
+    Sleep(5);
+  }
+  if (status == 1 && SUCCEEDED((*(KbAsyncOpVtbl **)async_op)->GetResults(async_op, &ocr_res)) && ocr_res) {
+    wchar_t acc[KB_MAX_TEXT + 2];
+    size_t acc_len = 0;
+    acc[0] = 0;
+    if (SUCCEEDED((*(KbOcrResultVtbl **)ocr_res)->get_Lines(ocr_res, &lines)) && lines) {
+      UINT32 nlines = 0;
+      if (SUCCEEDED((*(KbVecViewVtbl **)lines)->get_Size(lines, &nlines))) {
+        for (UINT32 i = 0; i < nlines && acc_len + 2 < KB_MAX_TEXT; ++i) {
+          void *line = NULL;
+          if (FAILED((*(KbVecViewVtbl **)lines)->GetAt(lines, i, &line)) || !line) continue;
+          KbHString hline = NULL;
+          if (SUCCEEDED((*(KbOcrLineVtbl **)line)->get_Text(line, &hline)) && hline) {
+            UINT32 slen = 0;
+            const wchar_t *raw = str_raw(hline, &slen);
+            if (raw && slen > 0) {
+              if (acc_len > 0 && acc_len + 2 < KB_MAX_TEXT) acc[acc_len++] = L'\n';
+              acc_len += compact_cjk_spaces(raw, (size_t)slen, acc + acc_len, KB_MAX_TEXT - acc_len);
+            }
+            str_del(hline);
+          }
+          kb_com_release(line);
+        }
+      }
+    }
+    if (acc_len > 0) {
+      char *u8 = utf8(acc);
+      if (u8) {
+        char bounded[KB_MAX_TEXT + 1] = {0};
+        prefix(bounded, u8, KB_MAX_TEXT);
+        size_t ulen = strlen(bounded);
+        if (ulen > 0 && !is_private_key_block(bounded, ulen)) {
+          out_blob = blob(bounded, ulen);
+        }
+        free(u8);
+      }
+    }
+  }
+  (*(KbAsyncInfoVtbl **)async_info)->Close(async_info);
+
+cleanup:
+  kb_com_release(lines);
+  kb_com_release(ocr_res);
+  kb_com_release(async_info);
+  kb_com_release(async_op);
+  kb_com_release(sw_bmp);
+  kb_com_release(sw_statics);
+  kb_com_release(byte_access);
+  kb_com_release(ibuf);
+  kb_com_release(buf_factory);
+  kb_com_release(engine);
+  kb_com_release(ocr_statics);
+  if (conv) IWICFormatConverter_Release(conv);
+  if (scaler) IWICBitmapScaler_Release(scaler);
+  if (frame) IWICBitmapFrameDecode_Release(frame);
+  if (wic) IWICImagingFactory_Release(wic);
+  if (need_uninit) ro_uninit();
+  FreeLibrary(combase);
+  return out_blob;
+}
+
+Blob *kb_ocr_token(int token) {
+  Clip *c = take_ocr_token(token);
+  if (!c) return NULL;
+  Blob *out = ocr_clip(c);
+  drop(c);
+  return out;
+}
+
 // Kitebar 0.1.1-0.1.3 kept its own "Kitebar" Run value; the host now owns Run\<app id>.
 // Delete the old value once and say whether it named a command.
 static int take_run_value(const wchar_t *subkey) {

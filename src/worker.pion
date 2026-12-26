@@ -31,6 +31,12 @@ pub enum Cmd {
   ClearStoredClips
   /// Re-apply retention expiry when the user shortens retention or on periodic wake.
   PruneExpiredClips(String)
+  /// Stage a stored image clip payload into native memory for off-thread OCR (`clip_id`).
+  StageClipOcr(Int)
+  /// Run native on-device OCR on a staged token on the dedicated `ocr_worker` (`clip_id, token`).
+  RunClipOcr(Int, Int)
+  /// Persist encrypted OCR text into `kitebar.db` (`clip_id, ocr_text`).
+  SaveClipOcr(Int, String)
   /// Drain remaining captures and close `kitebar.db` cleanly before exit or auto-update restart.
   FlushClips
   LoadApps
@@ -55,8 +61,12 @@ pub enum Ev {
   ClipsAvailable
   /// Encoded lightweight clipboard index (`encode_clip_records`).
   ClipsLoaded(String)
-  /// Single captured/deduplicated clip upserted into `kitebar.db`: `(id, copied_at, pinned_at, text, source, image)`.
-  ClipUpserted(Int, Int64, Int64, String, String, Bool)
+  /// Single captured/deduplicated clip upserted into `kitebar.db`: `(id, copied_at, pinned_at, text, source, image, ocr, ocr_done)`.
+  ClipUpserted(Int, Int64, Int64, String, String, Bool, String, Bool)
+  /// Image clip payload staged for OCR worker: `(clip_id, token_or_0)`.
+  ClipOcrStaged(Int, Int)
+  /// On-device OCR finished for an image clip: `(clip_id, recognized_text)`.
+  ClipOcrDone(Int, String)
   /// Decrypted thumbnail PNG in base64 for `clip:<id>`.
   ClipThumb(Int, String)
   /// One-shot native restore ticket ready: `(req_id, ticket_id, plain, paste)`.
@@ -151,12 +161,27 @@ fn start_clip_capture_worker(s : Scope) -> ui::Worker[Cmd, Ev] {
   worker
 }
 
+/// Dedicated background worker for on-device image OCR so Vision / WinRT OCR never blocks storage or UI.
+fn start_ocr_worker(s : Scope) -> ui::Worker[Cmd, Ev] {
+  let (worker, ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  spawn(s, fn() -> Unit {
+    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) {
+      match cmd {
+        Cmd::RunClipOcr(id, token) => emit(Ev::ClipOcrDone(id, desktop::ocr_token(token)))
+        _ => ()
+      }
+    })
+  })
+  worker
+}
+
 fn is_storage_cmd(cmd : Cmd) -> Bool {
   match cmd {
     Cmd::LoadSettings | Cmd::SaveSettings(_) | Cmd::RecordUse(_, _, _, _) |
     Cmd::LoadClips(_) | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) |
     Cmd::PreparePaste(_, _, _, _) | Cmd::SetClipPinned(_, _) | Cmd::DeleteStoredClip(_) |
-    Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::FlushClips | Cmd::OpenClipImage(_) => true
+    Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::StageClipOcr(_) |
+    Cmd::SaveClipOcr(_, _) | Cmd::FlushClips | Cmd::OpenClipImage(_) => true
     _ => false
   }
 }
@@ -173,6 +198,7 @@ fn bind_workers(
   update_sched : ui::Worker[Cmd, Ev],
   storage_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
   capture_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
+  ocr_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
 ) -> Kite {
   let k = Kite::new(sys, fn(cmd : Cmd) {
     match cmd {
@@ -180,6 +206,11 @@ fn bind_workers(
         match capture_worker {
           Some(cw) => cw.send(cmd) |> ignore
           None => ()
+        }
+      Cmd::RunClipOcr(_, _) =>
+        match ocr_worker {
+          Some(ow) => ow.send(cmd) |> ignore
+          None => worker.send(cmd) |> ignore
         }
       Cmd::Wait(_, _) => timer.send(cmd) |> ignore
       Cmd::FetchUpdateFeed(_, _) => updater_worker.send(cmd) |> ignore
@@ -207,6 +238,10 @@ fn bind_workers(
     Some(cw) => cw.bind(receive)
     None => ()
   }
+  match ocr_worker {
+    Some(ow) => ow.bind(receive)
+    None => ()
+  }
   updater_worker.bind(receive)
   update_timer.bind(receive)
   update_sched.bind(receive)
@@ -221,7 +256,7 @@ fn drain_captured_into_store(world : World, store : ClipStore, emit : (Ev) -> Un
     }
     let now = updater_sys::wall_unix()
     match store.ingest_envelope(world, raw, now) {
-      Some(rec) => emit(Ev::ClipUpserted(rec.id, rec.copied_at, rec.pinned_at, rec.text, rec.source, rec.image))
+      Some(rec) => emit(Ev::ClipUpserted(rec.id, rec.copied_at, rec.pinned_at, rec.text, rec.source, rec.image, rec.ocr, rec.ocr_done))
       None => ()
     }
   }
@@ -273,6 +308,14 @@ pub fn handle_storage(world : World, store : ClipStore, cmd : Cmd, emit : (Ev) -
         emit(Ev::ClipsLoaded(encode_clip_records(rows)))
       }
     }
+    Cmd::StageClipOcr(id) => {
+      let token = match store.read_payload(world, id) {
+        Some((payload, thumb)) => desktop::stage_ocr_payload(payload, thumb)
+        None => 0
+      }
+      emit(Ev::ClipOcrStaged(id, token))
+    }
+    Cmd::SaveClipOcr(id, text) => store.save_ocr(world, id, text) |> ignore
     Cmd::OpenClipImage(id) => {
       let ok = match store.read_payload(world, id) {
         Some((payload, thumb)) => desktop::open_clip_payload(id, payload, thumb)
