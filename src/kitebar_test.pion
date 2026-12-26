@@ -177,6 +177,8 @@ test "clipboard history is off until asked, then pastes, copies, deletes and cle
   t.hold_mods(0)
   k.summon(Page::Clips)
   k.run_act("clear")
+  debug_assert(k.clip_clear_confirm.get() && k.clips.get().length() > 0, "clear asks for confirmation first")
+  k.confirm_clear_clips()
   debug_assert(k.clips.get().length() == 0, "cleared")
   w.close()
   t.dispose()
@@ -1130,7 +1132,7 @@ fn assert_key_glyph(t : ui::Tester, button : ui::SemNode, key : String, cap~ : B
 test "fixed panel refreshes vector icons in reused result and action rows" {
   let (k, w) = demo_kite(Calls::new([]))
   let item = signals::signal(Row::{ id: "cmd:clips", kind: "command", title: "剪贴板历史", icon: "copy", image: "", tag: "", hint: "", subtitle: "" })
-  let action = signals::signal((0, Act::{ id: "pause", title: "暂停记录", icon: "pause", keys: "", danger: false }))
+  let action = signals::signal((0, make_act("pause", "暂停记录", "pause")))
   let t = ui::Tester::tree(fn(root : view::View) {
     item_icon(root, k, fn() { item.get() })
     root.box(fn(a : view::View) { action_row(a, k, action) })

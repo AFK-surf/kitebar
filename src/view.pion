@@ -341,7 +341,7 @@ pub fn panel(
       panel_surface(surface, k, menu, acrylic, shadow)
     })
     // A sibling of the panel, so the picker owns input above every list and field.
-    host.show(fn() { menu.get() >= 0 || k.types_open.get() || k.actions_open.get() }, fn(layer : view::View) {
+    host.show(fn() { menu.get() >= 0 || k.types_open.get() || k.actions_open.get() || k.page_menu_open.get() }, fn(layer : view::View) {
       // A modal focus trap would reject the model's immediate focus restoration.
       let step_menu = fn(code : Int) {
         if menu.get() >= 0 { return menu_key(k, menu, code) }
@@ -353,6 +353,9 @@ pub fn panel(
         .on_action("menu.previous", fn(_a : view::ActionAt) { step_menu(ui::key_code_up) })
       layer.show(fn() { menu.get() >= 0 }, fn(m : view::View) {
         kite_menu(m, k, menu)
+      }, at_once=true)
+      layer.show(fn() { k.page_menu_open.get() }, fn(m : view::View) {
+        clip_page_menu(m, k)
       }, at_once=true)
       layer.show(fn() { k.types_open.get() }, fn(m : view::View) {
         m.over(true)
@@ -795,10 +798,31 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
               menu.set(0)
             })
           glyph_node(b, "more-vertical", size=16.0, ink=fn() { pal().muted }) |> ignore
+        } else if page == Page::Clips {
+          b.row(true).rigid().height(26.0).padding((4.0, 0.0, 6.0, 0.0)).gap(6.0).radius(r_control).align_items(view::Along::Middle)
+            .ground(fn() {
+              if !k.settings.get().clip_on { 0L } else if b.pressed() { pal().pressed } else if b.pointed() || k.page_menu_open.get() { pal().hover } else { 0L }
+            })
+            .says(fn() {
+              if k.settings.get().clip_on {
+                Some(view::said(view::Role::Button, label="剪贴板历史菜单", expanded=k.page_menu_open.get(), haspopup=view::SaidPopup::Menu))
+              } else {
+                None
+              }
+            })
+            .on_press(fn() { k.toggle_page_menu() })
+          symbol_tile(b, "copy", 18.0, 13.0)
+          b.show(fn() { k.settings.get().clip_on && k.notice.get() == "" && k.key_error.get() == "" }, fn(lbl : view::View) {
+            lbl.row(true).gap(4.0).align_items(view::Along::Middle)
+            lbl.box(fn(w : view::View) {
+              w.words(fn() { if !k.watching.get() { "剪贴板历史（已暂停）" } else { "剪贴板历史" } }, look=look(12.0, weight=500))
+                .ink(fn() { pal().muted })
+            })
+            glyph_node(lbl, "chevron-up", size=11.0, ink=fn() { pal().faint }) |> ignore
+          }, at_once=true)
         } else {
-          let icon = if page == Page::Clips { "copy" } else { "link" }
           b.row(true).padding((4.0, 0.0, 0.0, 0.0))
-          symbol_tile(b, icon, 18.0, 13.0)
+          symbol_tile(b, "link", 18.0, 13.0)
         }
       }, at_once=true)
       left.show(fn() {
@@ -837,7 +861,7 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
             if k.notice.get() != "" { return k.notice.get() }
             if k.key_error.get() != "" { return k.key_error.get() }
             match k.page.get() {
-              Page::Clips => if k.settings.get().clip_on && !k.watching.get() { "剪贴板历史（已暂停）" } else { "剪贴板历史" }
+              Page::Clips => if k.settings.get().clip_on { "" } else { "剪贴板历史" }
               Page::Links => "搜索快捷链接"
               Page::LinkForm => "快捷链接"
               _ => ""
@@ -950,7 +974,9 @@ fn menu_row(
 fn kite_menu(layer : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
   layer.over(true)
   layer.box(fn(outside : view::View) {
-    outside.over(true).says(Some(view::said(view::Role::Button, label="关闭 Kitebar 菜单"))).on_press(fn() { menu_choose(k, menu, "") })
+    outside.over(true).says(Some(view::said(view::Role::Button, label="关闭 Kitebar 菜单")))
+      .on_press(fn() { menu_choose(k, menu, "") })
+      .on_menu(fn(_m : view::Menu) { menu_choose(k, menu, "") })
   })
   layer.box(fn(m : view::View) {
     m.over(true, edges=(Some(8.0), None, None, Some(50.0))).width(222.0)
@@ -967,6 +993,62 @@ fn kite_menu(layer : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit 
         })
       })
     }
+  })
+}
+
+fn clip_page_menu(layer : view::View, k : Kite) -> Unit {
+  layer.over(true)
+  layer.box(fn(outside : view::View) {
+    outside.over(true).says(Some(view::said(view::Role::Button, label="关闭剪贴板菜单")))
+      .on_press(fn() { k.close_menus() })
+      .on_menu(fn(_m : view::Menu) { k.close_menus() })
+  })
+  layer.box(fn(m : view::View) {
+    m.over(true, edges=(Some(8.0), None, None, Some(50.0))).width(260.0)
+      .radius(r_card).ground(fn() { pal().menu }).inset_shadows(fn() { top_light() })
+      .edge(fn() { (1.0, pal().menu_edge) })
+      .padding((6.0, 6.0, 6.0, 6.0)).shadow(fn() { (20.0, 6.0, pal().shadow) })
+      .says(Some(view::said(view::Role::Menu, label="剪贴板历史菜单")))
+      .on_drag(fn(_) { })
+    m.show(fn() { k.clip_clear_confirm.get() }, fn(prompt : view::View) {
+      prompt.padding((8.0, 6.0, 8.0, 6.0))
+      prompt.box(fn(w : view::View) {
+        w.words("将删除所有未置顶记录，保留置顶条目", look=look(12.0, weight=500))
+          .wraps(true).ink(fn() { pal().muted })
+      })
+    }, at_once=true)
+    m.each(
+      fn() {
+        let out : Array[(Int, Act)] = []
+        let acts = k.page_menu_acts()
+        for i in 0..<acts.length() {
+          out.push((i, acts[i]))
+        }
+        out
+      },
+      fn(e : (Int, Act)) { e.1.id },
+      fn(group : view::View, e : signals::Signal[(Int, Act)]) {
+        group.rigid()
+        group.show(fn() {
+          let i = e.get().0
+          let acts = k.page_menu_acts()
+          !k.clip_clear_confirm.get() && i > 0 && i < acts.length() && acts[i].danger && !acts[i-1].danger
+        }, fn(sep : view::View) {
+          sep.height(13.0).lies_along(view::Lies::Middle)
+          sep.box(fn(line : view::View) { line.height(1.0).ground(fn() { pal().line }) })
+        }, at_once=true)
+        group.box(fn(a : view::View) {
+          let act = fn() { e.get().1 }
+          menu_row(a, fn() { act().title }, fn() { k.page_menu_sel.get() == e.get().0 }, fn() { k.run_page_act(act().id) }, fn(body : view::View) {
+            glyph_node(body, act().icon, size=15.0, ink=fn() { if act().danger { pal().danger } else { pal().muted } }) |> ignore
+            body.box(fn(w : view::View) {
+              w.words(fn() { act().title }, look=look(13.0, weight=500)).ink(fn() { if act().danger { pal().danger } else { pal().ink } })
+            })
+          })
+        })
+      },
+      at_once=true,
+    )
   })
 }
 

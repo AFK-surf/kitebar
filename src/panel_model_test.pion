@@ -164,6 +164,12 @@ test "panel model offers run as administrator only for admin-capable Windows app
   debug_assert(admin_keys == "Ctrl+Shift+Enter", "admin shortcut cap")
   wk.set_action_query("管理员")
   debug_assert(wk.acts().length() == 1 && wk.acts()[0].id == "admin", "action filter matches admin")
+  wk.set_action_query("admin")
+  debug_assert(wk.acts().length() == 1 && wk.acts()[0].id == "admin", "English keyword matches admin")
+  wk.set_action_query("gly")
+  debug_assert(wk.acts().length() == 1 && wk.acts()[0].id == "admin", "pinyin initials match admin")
+  wk.set_action_query("fz")
+  debug_assert(wk.acts().length() == 1 && wk.acts()[0].id == "copy", "pinyin initials match copy")
   wk.key(ui::key_escape, 0) |> ignore
 
   // Admin-capable Store app (Terminal) hides both reveal and copy path, supports Ctrl+Shift+Enter directly.
@@ -284,7 +290,7 @@ test "panel model keeps delete last when adding and removing a saved link favori
       let acts = k.acts()
       let ids : Array[String] = []
       for a in acts { ids.push(a.id) }
-      debug_assert(ids == ["default", "edit", "copy", "favorite", "delete"], "safe actions first")
+      debug_assert(ids == ["default", "copy", "edit", "favorite", "delete"], "unified order: use -> take -> organize -> delete")
       let enter = if mac { "↵" } else { "Enter" }
       debug_assert(acts[0].keys == enter && acts[3].title == title && !acts[3].danger && acts[4].danger, "default key and danger")
       k.key(ui::key_code_up, 0) |> ignore
@@ -409,10 +415,10 @@ test "panel model clipboard menu shortcuts cannot fall through to another action
       ("copy", "", enter, primary, "put 8 plain=false paste=false"),
       ("plain", "", enter, shift, "put 8 plain=true paste=true"),
       ("delete", "", remove, primary, "delete 8"),
-      ("clear-only", "清空", enter, primary, ""),
-      ("hidden-delete", "清空", remove, primary, ""),
-      ("hidden-plain", "清空", enter, shift, ""),
-      ("wrong-mods", "清空", enter, primary | shift, ""),
+      ("delete-only-copy", "删除", enter, primary, ""),
+      ("hidden-delete", "删除", remove, primary, ""),
+      ("hidden-plain", "删除", enter, shift, ""),
+      ("wrong-mods", "删除", enter, primary | shift, ""),
       ("image", "", enter, shift, ""),
       ("filtered-enter", "复制", enter, 0, "put 8 plain=false paste=false"),
     ] {
@@ -431,8 +437,8 @@ test "panel model clipboard menu shortcuts cannot fall through to another action
       t.frame(ms=16.0)
       if filter != "" { t.type_text(filter) }
       debug_assert(cur(k) == "clip:8" && k.action_field.focused(), "second clip selected")
-      if filter == "清空" {
-        debug_assert(k.acts().length() == 1 && k.acts()[0].id == "clear", "only destructive action left")
+      if filter == "删除" {
+        debug_assert(k.acts().length() == 1 && k.acts()[0].id == "delete", "only destructive action left")
       }
       t.hold_mods(mods)
       t.key(code, mods=mods)
@@ -605,4 +611,79 @@ test "panel model disambiguates duplicate app names with concise path subtitles"
   debug_assert(subtitle_of(by_id_mac, "app:" + home + "/Applications/Notes.app") == "~/Applications", "user applications")
   debug_assert(subtitle_of(by_id_mac, "app:/Applications/Solo.app") == "", "unique mac app stays clean")
   w_mac.close()
+}
+
+test "panel model expands go: URL on copy and supports unified copy-path shortcut" {
+  for mac in [false, true] {
+    let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let calls = Calls::new([])
+    let (k, w) = demo_kite(calls, mac=mac)
+    k.shown.set(true)
+    // go: row expands {query} on copy instead of copying the raw template.
+    k.set_query("gh invar")
+    debug_assert(cur(k).starts_with("go:"), "go row active")
+    k.key(ui::key_of_char('c'), primary | ui::mod_shift_key) |> ignore
+    debug_assert(calls.copied.v == "https://github.com/search?q=invar", "expanded URL copied via shortcut")
+    // App row copies path via the same unified shortcut.
+    k.set_query("计算器")
+    let app_path = cur(k).slice(4, cur(k).length())
+    k.key(ui::key_of_char('c'), primary | ui::mod_shift_key) |> ignore
+    debug_assert(calls.copied.v == app_path, "app path copied via shortcut")
+    // Direct URL copies normalized URL via the same shortcut.
+    k.set_query("github.com/AFK-surf/kitebar")
+    k.key(ui::key_of_char('c'), primary | ui::mod_shift_key) |> ignore
+    debug_assert(calls.copied.v == "https://github.com/AFK-surf/kitebar", "direct url copied via shortcut")
+    w.close()
+  }
+}
+
+test "panel model separates clipboard page menu with clear confirmation and preserves action selection across async OCR" {
+  let calls = Calls::new(demo_clips(mac=false))
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), persistent_clips: true }
+  let worker = ui::Worker::inline(fn(_cmd : Cmd, _emit : (Ev) -> Unit) { () })
+  let k = Kite::new(sys, fn(c : Cmd) { worker.send(c) |> ignore })
+  k.event(Ev::Settings(""))
+  k.enable_clips()
+  k.clip_records.set([
+    ClipRecord::{ id: 10, text: "", source: "Snip", image: true, pinned: false, copied_at: 200L, pinned_at: 0L, ocr: "", ocr_done: false },
+    ClipRecord::{ id: 11, text: "pinned note", source: "Notes", image: false, pinned: true, copied_at: 100L, pinned_at: 150L, ocr: "", ocr_done: true },
+  ])
+  k.summon(Page::Clips)
+
+  // Clip row menu omits page-level pause and clear actions.
+  k.toggle_actions()
+  let ids : Array[String] = []
+  for a in k.acts() { ids.push(a.id) }
+  debug_assert(ids == ["default", "copy", "open", "pin", "delete"], "clip row menu has only item actions")
+
+  // Highlight "pin" (index 3), then async OCR arrives and inserts "copy-ocr" at index 3: selection stays on "pin"!
+  k.key(ui::key_code_down, 0) |> ignore
+  k.key(ui::key_code_down, 0) |> ignore
+  k.key(ui::key_code_down, 0) |> ignore
+  debug_assert(k.acts()[k.action_sel.get()].id == "pin", "highlighted pin before OCR")
+  k.event(Ev::ClipOcrDone(10, "Kitebar OCR text"))
+  let ids_after : Array[String] = []
+  for a in k.acts() { ids_after.push(a.id) }
+  debug_assert(ids_after == ["default", "copy", "open", "copy-ocr", "pin", "delete"], "OCR inserted action (max 6 items)")
+  debug_assert(k.acts()[k.action_sel.get()].id == "pin", "selection stayed on pin after async OCR insertion")
+  k.key(ui::key_escape, 0) |> ignore
+
+  // Page menu owns pause & clear with default-cancel confirmation.
+  k.toggle_page_menu()
+  debug_assert(k.page_menu_open.get() && !k.clip_clear_confirm.get(), "page menu opened")
+  let page_ids : Array[String] = []
+  for a in k.page_menu_acts() { page_ids.push(a.id) }
+  debug_assert(page_ids == ["pause", "clear"], "page menu exposes pause and clear")
+  k.key(ui::key_code_down, 0) |> ignore
+  k.key(ui::key_code_enter, 0) |> ignore
+  debug_assert(k.clip_clear_confirm.get() && k.page_menu_sel.get() == 0, "clear enters confirmation defaulting to cancel")
+  // Default Enter cancels without clearing.
+  k.key(ui::key_code_enter, 0) |> ignore
+  debug_assert(!k.page_menu_open.get() && k.clip_records.get().length() == 2, "default cancel keeps all clips")
+  // Explicitly moving down to confirm clears unpinned while keeping pinned.
+  k.request_clear_clips()
+  k.key(ui::key_code_down, 0) |> ignore
+  k.key(ui::key_code_enter, 0) |> ignore
+  debug_assert(!k.page_menu_open.get() && k.clip_records.get().length() == 1 && k.clip_records.get()[0].id == 11, "confirm clears unpinned and keeps pinned")
+  worker.close()
 }
