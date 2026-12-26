@@ -24,6 +24,8 @@ pub struct ClipRecord {
   pub pinned : Bool
   pub copied_at : Int64
   pub pinned_at : Int64
+  pub ocr : String
+  pub ocr_done : Bool
 }
 
 pub struct ParsedCapture {
@@ -159,9 +161,11 @@ pub fn encode_clip_records(records : Array[ClipRecord]) -> String {
   let sb = StringBuilder::new()
   for r in records {
     let img = if r.image { 1 } else { 0 }
-    sb.write_string("\{r.id}|\{r.copied_at}|\{r.pinned_at}|\{img}|\{r.text.length()}|\{r.source.length()}\n")
+    let od = if r.ocr_done { 1 } else { 0 }
+    sb.write_string("\{r.id}|\{r.copied_at}|\{r.pinned_at}|\{img}|\{od}|\{r.text.length()}|\{r.source.length()}|\{r.ocr.length()}\n")
     sb.write_string(r.text)
     sb.write_string(r.source)
+    sb.write_string(r.ocr)
     sb.write_string("\n")
   }
   sb.to_string()
@@ -182,22 +186,26 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
     let header = wire.slice(pos, nl)
     pos = nl + 1
     let parts = header.split("|")
-    if parts.length() != 6 {
+    if parts.length() != 8 {
       break
     }
     let id = parse_int64_str(parts[0]).to_int()
     let copied_at = parse_int64_str(parts[1])
     let pinned_at = parse_int64_str(parts[2])
     let image = parts[3] == "1"
-    let tlen = parse_int64_str(parts[4]).to_int()
-    let slen = parse_int64_str(parts[5]).to_int()
-    if tlen < 0 || slen < 0 || pos + tlen + slen > n {
+    let ocr_done = parts[4] == "1"
+    let tlen = parse_int64_str(parts[5]).to_int()
+    let slen = parse_int64_str(parts[6]).to_int()
+    let olen = parse_int64_str(parts[7]).to_int()
+    if tlen < 0 || slen < 0 || olen < 0 || pos + tlen + slen + olen > n {
       break
     }
     let text = if tlen > 0 { wire.slice(pos, pos + tlen) } else { "" }
     pos += tlen
     let source = if slen > 0 { wire.slice(pos, pos + slen) } else { "" }
     pos += slen
+    let ocr = if olen > 0 { wire.slice(pos, pos + olen) } else { "" }
+    pos += olen
     if pos < n && wire.code_unit_at(pos) == 10 {
       pos += 1
     }
@@ -209,6 +217,8 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
       pinned: pinned_at > 0L,
       copied_at,
       pinned_at,
+      ocr,
+      ocr_done,
     })
   }
   out
@@ -313,18 +323,33 @@ fn remove_ext_file(world : World, data_root : String, rel_name : String) -> Bool
   }
 }
 
-fn seal_meta(world : World, key : Bytes, id : Int, text : String, source : String) -> Result[Bytes, String] {
+fn seal_meta(
+  world : World,
+  key : Bytes,
+  id : Int,
+  text : String,
+  source : String,
+  ocr~ : String = "",
+  ocr_done~ : Bool = false,
+) -> Result[Bytes, String] {
   let tb = text.to_bytes()
   let sb = source.to_bytes()
-  let plain = Bytes::new(8 + tb.length() + sb.length())
+  let ob = ocr.to_bytes()
+  let plain = Bytes::new(13 + tb.length() + sb.length() + ob.length())
   write_u32_le(plain, 0, tb.length())
   for i in 0..<tb.length() { plain[4 + i] = tb[i] }
-  write_u32_le(plain, 4 + tb.length(), sb.length())
-  for i in 0..<sb.length() { plain[8 + tb.length() + i] = sb[i] }
+  let s_off = 4 + tb.length()
+  write_u32_le(plain, s_off, sb.length())
+  for i in 0..<sb.length() { plain[s_off + 4 + i] = sb[i] }
+  let o_off = s_off + 4 + sb.length()
+  plain[o_off] = (if ocr_done { 1 } else { 0 }).to_byte()
+  write_u32_le(plain, o_off + 1, ob.length())
+  for i in 0..<ob.length() { plain[o_off + 5 + i] = ob[i] }
   seal_clip_data(world, key, "kitebar:meta:v1:\{id}".to_bytes(), plain)
 }
 
-fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String)] {
+/// Backward-compatible metadata reader: seamlessly reads both v1 (text + source) and v2 (+ ocr_done + ocr).
+fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, String, Bool)] {
   let plain = match open_clip_data(key, "kitebar:meta:v1:\{id}".to_bytes(), sealed) {
     Ok(b) => b
     Err(_) => return None
@@ -338,12 +363,25 @@ fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String)] 
     return None
   }
   let slen = read_u32_le(plain, 4 + tlen)
-  if slen < 0 || 8 + tlen + slen != n {
+  if slen < 0 || 8 + tlen + slen > n {
     return None
   }
   let text = if tlen > 0 { plain.slice(4, 4 + tlen).to_string() } else { "" }
-  let source = if slen > 0 { plain.slice(8 + tlen, n).to_string() } else { "" }
-  Some((text, source))
+  let source = if slen > 0 { plain.slice(8 + tlen, 8 + tlen + slen).to_string() } else { "" }
+  let tail = 8 + tlen + slen
+  if tail == n {
+    return Some((text, source, "", false))
+  }
+  if tail + 5 > n {
+    return None
+  }
+  let flags = plain[tail].to_int() & 255
+  let olen = read_u32_le(plain, tail + 1)
+  if olen < 0 || tail + 5 + olen != n {
+    return None
+  }
+  let ocr = if olen > 0 { plain.slice(tail + 5, n).to_string() } else { "" }
+  Some((text, source, ocr, (flags & 1) != 0))
 }
 
 fn drain_pending_deletes(world : World, db : sqlite::Db, data_root : String) -> Unit {
@@ -759,7 +797,7 @@ pub fn ClipStore::load_index(
             let kind = match st.column_text(3) { Ok(v) => v, Err(_) => "text" }
             let sealed = match st.column_blob(4) { Ok(v) => v, Err(_) => Bytes::new(0) }
             match open_meta(key, id, sealed) {
-              Some((text, source)) =>
+              Some((text, source, ocr, ocr_done)) =>
                 out.push(ClipRecord::{
                   id,
                   text,
@@ -768,6 +806,8 @@ pub fn ClipStore::load_index(
                   pinned: pinned_at > 0L,
                   copied_at,
                   pinned_at,
+                  ocr,
+                  ocr_done: ocr_done || kind != "image",
                 })
               None => ()
             }
@@ -813,13 +853,15 @@ fn ClipStore::ingest_envelope_pinned(
   // Check duplicate by keyed fingerprint (indexed via idx_clips_fp).
   let mut existing_id = 0
   let mut existing_pinned = 0L
-  match db.prepare("SELECT id, COALESCE(pinned_at, 0) FROM clips WHERE fingerprint = ?1 LIMIT 1") {
+  let mut existing_meta = Bytes::new(0)
+  match db.prepare("SELECT id, COALESCE(pinned_at, 0), sealed_meta FROM clips WHERE fingerprint = ?1 LIMIT 1") {
     Ok(st) => {
       st.bind_blob(1, fp) |> ignore
       match st.step() {
         Ok(sqlite::StepResult::Row) => {
           existing_id = match st.column_int64(0) { Ok(v) => v.to_int(), Err(_) => 0 }
           existing_pinned = match st.column_int64(1) { Ok(v) => v, Err(_) => 0L }
+          existing_meta = match st.column_blob(2) { Ok(v) => v, Err(_) => Bytes::new(0) }
         }
         _ => ()
       }
@@ -830,7 +872,11 @@ fn ClipStore::ingest_envelope_pinned(
 
   if existing_id > 0 {
     let next_pinned = if existing_pinned > 0L { existing_pinned } else { force_pinned_at }
-    let sealed_m = match seal_meta(world, key, existing_id, cap.text, cap.source) {
+    let (prev_ocr, prev_ocr_done) = match open_meta(key, existing_id, existing_meta) {
+      Some((_, _, o, od)) => (o, od || !cap.has_image)
+      None => ("", !cap.has_image)
+    }
+    let sealed_m = match seal_meta(world, key, existing_id, cap.text, cap.source, ocr=prev_ocr, ocr_done=prev_ocr_done) {
       Ok(b) => b
       Err(_) => return None
     }
@@ -864,6 +910,8 @@ fn ClipStore::ingest_envelope_pinned(
         pinned: next_pinned > 0L,
         copied_at: now_sec,
         pinned_at: next_pinned,
+        ocr: prev_ocr,
+        ocr_done: prev_ocr_done,
       })
     }
     return None
@@ -923,7 +971,8 @@ fn ClipStore::ingest_envelope_pinned(
       return None
     }
   }
-  let sealed_m = match seal_meta(world, key, new_id, cap.text, cap.source) {
+  let init_ocr_done = !cap.has_image
+  let sealed_m = match seal_meta(world, key, new_id, cap.text, cap.source, ocr="", ocr_done=init_ocr_done) {
     Ok(b) => b
     Err(_) => {
       if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
@@ -980,6 +1029,8 @@ fn ClipStore::ingest_envelope_pinned(
       pinned: force_pinned_at > 0L,
       copied_at: now_sec,
       pinned_at: force_pinned_at,
+      ocr: "",
+      ocr_done: init_ocr_done,
     })
   } else {
     if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
@@ -1109,6 +1160,57 @@ pub fn ClipStore::set_pinned(self : ClipStore, world : World, id : Int, pinned :
     st.finalize()
   })
   if tx.is_ok() { Some(ts) } else { None }
+}
+
+/// Persist recognized OCR text (encrypted inside `sealed_meta`) and mark `ocr_done = true` so empty photos
+/// are not re-OCR'd on subsequent restarts.
+pub fn ClipStore::save_ocr(self : ClipStore, world : World, id : Int, ocr_text : String) -> Bool {
+  if id <= 0 {
+    return false
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return false
+  }
+  let key = match self.ensure_key(world) {
+    Some(k) => k
+    None => return false
+  }
+  let mut existing_meta = Bytes::new(0)
+  let mut found = false
+  match db.prepare("SELECT sealed_meta FROM clips WHERE id = ?1") {
+    Ok(st) => {
+      st.bind_int64(1, id.to_int64()) |> ignore
+      match st.step() {
+        Ok(sqlite::StepResult::Row) => {
+          found = true
+          existing_meta = match st.column_blob(0) { Ok(v) => v, Err(_) => Bytes::new(0) }
+        }
+        _ => ()
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return false
+  }
+  if !found {
+    return false
+  }
+  let (text, source) = match open_meta(key, id, existing_meta) {
+    Some((t, s, _, _)) => (t, s)
+    None => return false
+  }
+  let clean_ocr = truncate_utf8(ocr_text.trim(), 4096)
+  let resealed = match seal_meta(world, key, id, text, source, ocr=clean_ocr, ocr_done=true) {
+    Ok(b) => b
+    Err(_) => return false
+  }
+  db.transaction(fn(d : sqlite::Db) {
+    let up = d.prepare("UPDATE clips SET sealed_meta = ?1 WHERE id = ?2")?
+    up.bind_blob(1, resealed)?
+    up.bind_int64(2, id.to_int64())?
+    let _ = up.step()?
+    up.finalize()
+  }).is_ok()
 }
 
 pub fn ClipStore::delete_clip(self : ClipStore, world : World, id : Int, now_sec : Int64) -> Bool {

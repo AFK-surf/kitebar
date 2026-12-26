@@ -100,6 +100,7 @@ struct Catalog {
 struct CachedClipEntry {
   text : String
   source : String
+  ocr : String
   image : Bool
   pinned : Bool
   item : engine::Item
@@ -162,6 +163,9 @@ pub struct Kite {
   ignore_blur_until_ms : signals::Ref[Double]
   /// Last single-clicked clip row `(row_id, timestamp_ms)` for double-click-to-paste detection on `Page::Clips`.
   last_clip_click : signals::Ref[Option[(String, Double)]]
+  /// Sequential background OCR queue for image clips (newest first; never spikes CPU).
+  ocr_queue : signals::Ref[Array[Int]]
+  ocr_busy : signals::Ref[Bool]
   /// Only the current wake may retry a paste. No clip data crosses the worker boundary.
   paste_wake : signals::Ref[Option[(String, Double)]]
   paste_seq : signals::Ref[Int]
@@ -304,7 +308,29 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let acts_list = signals::computed_by(
     fn(_old) {
       let s = settings.get()
-      acts_matching(row_actions_of(mac, current_row.get(), page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips), action_query.get())
+      let cur = current_row.get()
+      let has_ocr = if persistent_clips {
+        match cur {
+          Some(r) if r.kind == "clip" && r.id.starts_with("clip:") => {
+            let cid = digits(r.id.slice(5, r.id.length()))
+            let mut hit = false
+            for rec in clip_records.get() {
+              if rec.id == cid && rec.image && rec.ocr != "" {
+                hit = true
+                break
+              }
+            }
+            hit
+          }
+          _ => false
+        }
+      } else {
+        false
+      }
+      acts_matching(
+        row_actions_of(mac, cur, page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips, has_ocr=has_ocr),
+        action_query.get(),
+      )
     },
     same=fn(a, b) { a == b },
   )
@@ -366,6 +392,8 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     pending_exit_action: signals::ref_new(None),
     ignore_blur_until_ms: signals::ref_new(0.0),
     last_clip_click: signals::ref_new(None),
+    ocr_queue: signals::ref_new([]),
+    ocr_busy: signals::ref_new(false),
     paste_wake: signals::ref_new(None),
     paste_seq: signals::ref_new(0),
     update: signals::signal_by(UpdateUiState::Idle, same=fn(a, b) { a == b }),
@@ -1150,7 +1178,7 @@ fn clip_catalog_persistent(records : Array[ClipRecord], old : Option[Catalog]) -
   let rows : Array[Row] = []
   for r in records {
     match prev.get(r.id) {
-      Some(hit) if hit.text == r.text && hit.source == r.source && hit.image == r.image && hit.pinned == r.pinned => {
+      Some(hit) if hit.text == r.text && hit.source == r.source && hit.ocr == r.ocr && hit.image == r.image && hit.pinned == r.pinned => {
         next.set(r.id, hit)
         items.push(hit.item)
         rows.push(hit.row)
@@ -1159,7 +1187,12 @@ fn clip_catalog_persistent(records : Array[ClipRecord], old : Option[Catalog]) -
         let kind = clip_kind_raw(r.text, r.image)
         let title = if r.image { if r.text != "" { r.text } else { "图片" } } else { clip_title(r.text) }
         let id = "clip:\{r.id}"
-        let it = engine::item(id, title, r.source, "clip", if r.image { [] } else { [r.text] }, 0, 0)
+        let keywords = if r.image {
+          if r.ocr != "" { [r.ocr] } else { [] }
+        } else {
+          [r.text]
+        }
+        let it = engine::item(id, title, r.source, "clip", keywords, 0, 0)
         let row = Row::{
           id,
           title,
@@ -1173,6 +1206,7 @@ fn clip_catalog_persistent(records : Array[ClipRecord], old : Option[Catalog]) -
         next.set(r.id, CachedClipEntry::{
           text: r.text,
           source: r.source,
+          ocr: r.ocr,
           image: r.image,
           pinned: r.pinned,
           item: it,
@@ -2007,12 +2041,64 @@ pub fn Kite::open_clip_image(self : Kite, id : Int) -> Unit {
   (self.send)(Cmd::OpenClipImage(id))
 }
 
+fn Kite::clip_ocr_text(self : Kite, id : Int) -> String {
+  for r in self.clip_records.get() {
+    if r.id == id { return r.ocr }
+  }
+  ""
+}
+
+fn Kite::enqueue_ocr(self : Kite, id : Int, front~ : Bool = false) -> Unit {
+  if !self.sys.persistent_clips || id <= 0 {
+    return
+  }
+  if self.ocr_queue.v.contains(id) {
+    return
+  }
+  if front {
+    let next : Array[Int] = [id]
+    for x in self.ocr_queue.v { next.push(x) }
+    self.ocr_queue.v = next
+  } else {
+    self.ocr_queue.v.push(id)
+  }
+  self.pump_ocr()
+}
+
+fn Kite::pump_ocr(self : Kite) -> Unit {
+  if !self.sys.persistent_clips || self.ocr_busy.v {
+    return
+  }
+  while self.ocr_queue.v.length() > 0 {
+    let id = self.ocr_queue.v[0]
+    self.ocr_queue.v.remove(0) |> ignore
+    let mut needs = false
+    for r in self.clip_records.get() {
+      if r.id == id && r.image && !r.ocr_done {
+        needs = true
+        break
+      }
+    }
+    if needs {
+      self.ocr_busy.v = true
+      (self.send)(Cmd::StageClipOcr(id))
+      return
+    }
+  }
+}
+
 fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
   if id < 0 {
     return
   }
   match act {
     "open" if self.clip_is_image(id) => self.open_clip_image(id)
+    "copy-ocr" if self.sys.persistent_clips => {
+      let ocr = self.clip_ocr_text(id)
+      if ocr != "" {
+        self.copy_text(ocr, "已复制图片文字")
+      }
+    }
     "pin" | "unpin" if self.sys.persistent_clips => {
       let want_pin = act == "pin"
       let now = updater_sys::wall_unix()
@@ -2504,8 +2590,18 @@ fn Kite::retry_after(self : Kite, tag : String) -> Unit {
 
 fn Kite::row_actions(self : Kite) -> Array[Act] {
   let s = self.settings.get()
-  row_actions_of(self.sys.mac, self.current(), self.page.get(), s.clip_on, s.favorites, self.watching.get(),
-    fn() { self.clip_delete_enabled() }, persistent_clips=self.sys.persistent_clips)
+  let cur = self.current()
+  let has_ocr = if self.sys.persistent_clips {
+    match cur {
+      Some(r) if r.kind == "clip" && r.id.starts_with("clip:") =>
+        self.clip_ocr_text(digits(r.id.slice(5, r.id.length()))) != ""
+      _ => false
+    }
+  } else {
+    false
+  }
+  row_actions_of(self.sys.mac, cur, self.page.get(), s.clip_on, s.favorites, self.watching.get(),
+    fn() { self.clip_delete_enabled() }, persistent_clips=self.sys.persistent_clips, has_ocr=has_ocr)
 }
 
 /// The actions of row `current` (none selected: the clips page's own), `can_delete` asked only of a clip.
@@ -2518,6 +2614,7 @@ fn row_actions_of(
   watching : Bool,
   can_delete : () -> Bool,
   persistent_clips~ : Bool = false,
+  has_ocr~ : Bool = false,
 ) -> Array[Act] {
   let cmd = if mac { "⌘" } else { "Ctrl+" }
   let enter = if mac { "↵" } else { "Enter" }
@@ -2582,6 +2679,9 @@ fn row_actions_of(
           ]
           if is_image {
             out.push(Act::{ id: "open", title: "用默认应用打开", keys: "", icon: "external-link", danger: false })
+            if has_ocr {
+              out.push(Act::{ id: "copy-ocr", title: "复制图片文字", keys: "", icon: "file-text", danger: false })
+            }
           } else {
             out.push(Act::{ id: "plain", title: "粘贴为纯文本", keys: if mac { "⇧↵" } else { "Shift+Enter" }, icon: "file-text", danger: false })
           }
@@ -3065,13 +3165,24 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
     Ev::Settings(text) => self.settings_came(text)
     Ev::ClipsAvailable => (self.send)(Cmd::DrainCapturedClips)
     Ev::ClipsLoaded(wire) => {
-      self.clip_records.set(decode_clip_records(wire))
+      let recs = decode_clip_records(wire)
+      self.clip_records.set(recs)
       let n = self.rows.get().length()
       if self.selected.get() >= n {
         self.select(if n > 0 { n - 1 } else { 0 })
       }
+      if self.sys.persistent_clips {
+        let mut queued = 0
+        for r in recs {
+          if r.image && !r.ocr_done {
+            self.enqueue_ocr(r.id)
+            queued += 1
+            if queued >= 200 { break }
+          }
+        }
+      }
     }
-    Ev::ClipUpserted(id, copied_at, pinned_at, text, source, image) => {
+    Ev::ClipUpserted(id, copied_at, pinned_at, text, source, image, ocr, ocr_done) => {
       let prev_id = match self.current() { Some(r) => r.id, None => "" }
       let rec = ClipRecord::{
         id,
@@ -3081,11 +3192,44 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
         pinned: pinned_at > 0L,
         copied_at,
         pinned_at,
+        ocr,
+        ocr_done,
       }
       self.clip_records.set(insert_clip_record(self.clip_records.get(), rec))
       if self.page.get() == Page::Clips && prev_id != "" {
         self.select_id(prev_id) |> ignore
       }
+      if image && !ocr_done {
+        self.enqueue_ocr(id, front=true)
+      }
+    }
+    Ev::ClipOcrStaged(id, token) => {
+      if token > 0 {
+        (self.send)(Cmd::RunClipOcr(id, token))
+      } else {
+        self.ocr_busy.v = false
+        self.pump_ocr()
+      }
+    }
+    Ev::ClipOcrDone(id, text) => {
+      let clean = truncate_utf8(text.trim(), 4096)
+      let cur = self.clip_records.get()
+      let next : Array[ClipRecord] = []
+      let mut changed = false
+      for r in cur {
+        if r.id == id {
+          next.push(ClipRecord::{ ..r, ocr: clean, ocr_done: true })
+          changed = true
+        } else {
+          next.push(r)
+        }
+      }
+      if changed {
+        self.clip_records.set(next)
+      }
+      (self.send)(Cmd::SaveClipOcr(id, clean))
+      self.ocr_busy.v = false
+      self.pump_ocr()
     }
     Ev::ClipThumb(id, png64) => {
       let key = "clip:\{id}"

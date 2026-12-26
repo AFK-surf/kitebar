@@ -412,7 +412,7 @@ def native_tests(windows):
     else:
         for name in ("mac_test", "mac_focus_test"):
             run("clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", f"desktop/tests/{name}.m",
-                "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ImageIO",
+                "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ImageIO", "-framework", "Vision",
                 "-o", OUT / name)
         run(OUT / "mac_test")
 

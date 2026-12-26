@@ -734,7 +734,74 @@ int main(void) {
     kb_free(encoded);
     kb_set_handoff(0);
     kb_clear();
-    puts("timestamp formatter, known folder paths, put_text guard, handoff ticket and unknown system action passed");
+    {
+      // CJK space compaction for Windows.Media.Ocr + token staging/OCR smoke test.
+      wchar_t compacted[128];
+      const wchar_t cjk_in[] = L"\x526a \x8d34 \x677f \x5386 \x53f2";
+      assert(compact_cjk_spaces(cjk_in, wcslen(cjk_in), compacted, 128) == 5);
+      assert(!wcscmp(compacted, L"\x526a\x8d34\x677f\x5386\x53f2"));
+      const wchar_t mixed_in[] = L"hello world \x526a \x8d34 \x677f 123";
+      compact_cjk_spaces(mixed_in, wcslen(mixed_in), compacted, 128);
+      assert(!wcscmp(compacted, L"hello world \x526a\x8d34\x677f 123"));
+      assert(cjk_lang_group(L"zh-Hans-CN") == 1 && cjk_lang_group(L"zh-CN") == 1);
+      assert(cjk_lang_group(L"zh-Hant-TW") == 2 && cjk_lang_group(L"zh-HK") == 2);
+      assert(cjk_lang_group(L"ja") == 3 && cjk_lang_group(L"ja-JP") == 3);
+      assert(cjk_lang_group(L"ko-KR") == 4 && cjk_lang_group(L"en-US") == 0);
+
+      // Render a crisp 480x120 GDI DIB with "KITEBAR 2026" and exercise WinRT OcrEngine path safely.
+      BITMAPINFO bmi = {0};
+      bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      bmi.bmiHeader.biWidth = 480;
+      bmi.bmiHeader.biHeight = -120;
+      bmi.bmiHeader.biPlanes = 1;
+      bmi.bmiHeader.biBitCount = 32;
+      bmi.bmiHeader.biCompression = BI_RGB;
+      void *bits = NULL;
+      HDC dc = CreateCompatibleDC(NULL);
+      HBITMAP hbmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+      assert(dc && hbmp && bits);
+      HGDIOBJ old_bmp = SelectObject(dc, hbmp);
+      RECT rc = {0, 0, 480, 120};
+      FillRect(dc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+      HFONT font = CreateFontW(-56, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+      HGDIOBJ old_font = font ? SelectObject(dc, font) : NULL;
+      SetBkMode(dc, TRANSPARENT);
+      SetTextColor(dc, RGB(0, 0, 0));
+      DrawTextW(dc, L"KITEBAR 2026", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      GdiFlush();
+      size_t dib_sz = sizeof(BITMAPINFOHEADER) + 480u * 120u * 4u;
+      unsigned char *dib_buf = malloc(dib_sz);
+      assert(dib_buf);
+      memcpy(dib_buf, &bmi.bmiHeader, sizeof(BITMAPINFOHEADER));
+      memcpy(dib_buf + sizeof(BITMAPINFOHEADER), bits, 480u * 120u * 4u);
+      if (old_font) SelectObject(dc, old_font);
+      if (font) DeleteObject(font);
+      SelectObject(dc, old_bmp);
+      DeleteObject(hbmp);
+      DeleteDC(dc);
+
+      Clip *ic = new_clip("Paint");
+      assert(add_part(ic, KB_FMT_BITMAP, dib_buf, dib_sz));
+      free(dib_buf);
+      Blob *pay = serialize_payload(ic);
+      drop(ic);
+      assert(pay && pay->size > 16);
+      int tok = kb_stage_ocr_payload(pay->bytes, pay->size, NULL, 0);
+      assert(tok > 0);
+      Blob *ocr = kb_ocr_token(tok);
+      kb_free(pay);
+      assert(kb_ocr_token(tok) == NULL); // consumed once
+      if (ocr) {
+        fprintf(stderr, "Windows WinRT OCR recognized: %.*s\n", ocr->size, (const char *)ocr->bytes);
+        assert(strstr((const char *)ocr->bytes, "2026") != NULL);
+        kb_free(ocr);
+      } else {
+        fprintf(stderr, "Windows WinRT OCR returned empty (step=%d status=%d hr=0x%08lx)\n",
+                ocr_diag_step, (int)ocr_diag_status, (unsigned long)ocr_diag_hr);
+        assert(ocr_diag_step == 4);
+      }
+    }
+    puts("timestamp formatter, known folder paths, put_text guard, handoff ticket, OCR and unknown system action passed");
   }
   CoUninitialize();
   return 0;

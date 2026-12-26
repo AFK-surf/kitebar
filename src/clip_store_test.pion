@@ -75,15 +75,15 @@ test "clip_store: encrypts at rest, splits small vs large/image blobs, survives 
   let store = ClipStore::new(data, file_only_key=true)
   let c1 = match store.ingest_envelope(w, build_capture_envelope(false, small_secret, "记事本", Bytes::new(0), small_payload), now) {
     Some(r) => r
-    None => { debug_assert(false, "ingest small clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+    None => { debug_assert(false, "ingest small clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true } }
   }
   let c2 = match store.ingest_envelope(w, build_capture_envelope(false, large_secret.slice(0, 4096), "终端", Bytes::new(0), large_payload), now + 1L) {
     Some(r) => r
-    None => { debug_assert(false, "ingest large clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+    None => { debug_assert(false, "ingest large clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true } }
   }
   let c3 = match store.ingest_envelope(w, build_capture_envelope(true, "", "PinShot", thumb_bytes, img_payload), now + 2L) {
     Some(r) => r
-    None => { debug_assert(false, "ingest image clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+    None => { debug_assert(false, "ingest image clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: false } }
   }
   store.close(w)
 
@@ -141,12 +141,23 @@ test "clip_store: encrypts at rest, splits small vs large/image blobs, survives 
   }
   debug_assert(store2.read_thumb(w, c3.id) == thumb_bytes, "lazy read_thumb exact match")
 
-  // Pin BOTH the image clip AND the >64 KiB text clip; duplicate image copy preserves pin & updates source.
+  // Persist encrypted OCR text for image clip c3, verify 0 plaintext in kitebar.db, and verify dedup preserves OCR!
+  debug_assert(!loaded[0].ocr_done && loaded[0].ocr == "", "new image clip initially pending OCR")
+  let ocr_secret = "SECRET_OCR_INVOICE_2026_中文测试"
+  debug_assert(store2.save_ocr(w, c3.id, ocr_secret), "save_ocr ok")
+  store2.close(w)
+  let db_after_ocr = file_read_all(w, fs::join(data, STORAGE_DB_FILE))
+  debug_assert(!bytes_contains(db_after_ocr, "SECRET_OCR_INVOICE_2026".to_bytes()), "OCR text encrypted in sqlite")
+  let store2 = ClipStore::new(data, file_only_key=true)
+  let loaded_ocr = store2.load_index(w, "3m", now + 15L)
+  debug_assert(loaded_ocr[0].id == c3.id && loaded_ocr[0].ocr_done && loaded_ocr[0].ocr == ocr_secret, "OCR persisted across reopen")
+
+  // Pin BOTH the image clip AND the >64 KiB text clip; duplicate image copy preserves pin, OCR & updates source.
   debug_assert(store2.set_pinned(w, c3.id, true, now + 20L).is_some(), "pin image clip")
   debug_assert(store2.set_pinned(w, c2.id, true, now + 21L).is_some(), "pin >64KiB text clip")
   let dup = store2.ingest_envelope(w, build_capture_envelope(true, "", "Chrome", thumb_bytes, img_payload), now + 30L)
   match dup {
-    Some(r) => debug_assert(r.id == c3.id && r.pinned && r.source == "Chrome", "duplicate reuses id, keeps pin, updates source")
+    Some(r) => debug_assert(r.id == c3.id && r.pinned && r.source == "Chrome" && r.ocr_done && r.ocr == ocr_secret, "duplicate reuses id, keeps pin + OCR, updates source")
     None => debug_assert(false, "dedup image")
   }
 
@@ -193,7 +204,7 @@ test "clip_store: migrates legacy pinned_clips once and enforces time-based rete
   let _ = store.ingest_envelope(w, build_capture_envelope(false, "clip-100-days-old", "C", Bytes::new(0), p100), now - 100L * day)
   let old_pin = match store.ingest_envelope(w, build_capture_envelope(false, "clip-100-days-pinned", "D", Bytes::new(0), p100_pin), now - 100L * day) {
     Some(r) => r
-    None => { debug_assert(false, "ingest old pin"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+    None => { debug_assert(false, "ingest old pin"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true } }
   }
   debug_assert(store.set_pinned(w, old_pin.id, true, now - 100L * day).is_some(), "pin 100d clip")
 
@@ -227,6 +238,9 @@ test "persistent Kite UI: pins images, rejects stale paste tickets, and flushes 
       Cmd::LoadClips(r) => cmds.push("load_clips:" + r)
       Cmd::SetClipPinned(id, on) => cmds.push("pin:\{id}:\{on}")
       Cmd::PreparePaste(req, id, plain, paste) => cmds.push("prepare:\{req}:\{id}:\{plain}:\{paste}")
+      Cmd::StageClipOcr(id) => cmds.push("stage_ocr:\{id}")
+      Cmd::RunClipOcr(id, tok) => cmds.push("run_ocr:\{id}:\{tok}")
+      Cmd::SaveClipOcr(id, txt) => cmds.push("save_ocr:\{id}:" + txt)
       Cmd::FlushClips => cmds.push("flush")
       Cmd::PruneExpiredClips(r) => cmds.push("prune:" + r)
       _ => ()
@@ -236,21 +250,37 @@ test "persistent Kite UI: pins images, rejects stale paste tickets, and flushes 
   debug_assert(cmds.contains("load_clips:3m"), "startup loads clip index with default 3m retention")
 
   let records = [
-    ClipRecord::{ id: 10, text: "", source: "PinShot", image: true, pinned: false, copied_at: 200L, pinned_at: 0L },
-    ClipRecord::{ id: 11, text: "hello world", source: "记事本", image: false, pinned: false, copied_at: 100L, pinned_at: 0L },
+    ClipRecord::{ id: 10, text: "", source: "PinShot", image: true, pinned: false, copied_at: 200L, pinned_at: 0L, ocr: "", ocr_done: false },
+    ClipRecord::{ id: 11, text: "hello world", source: "记事本", image: false, pinned: false, copied_at: 100L, pinned_at: 0L, ocr: "", ocr_done: true },
   ]
   k.event(Ev::ClipsLoaded(encode_clip_records(records)))
+  debug_assert(cmds.contains("stage_ocr:10"), "un-OCRd image clip queued automatically on load")
+  k.event(Ev::ClipOcrStaged(10, 42))
+  debug_assert(cmds.contains("run_ocr:10:42"), "staged OCR token dispatched to ocr_worker")
+  k.event(Ev::ClipOcrDone(10, "订单号 INV-2026-8899\n总计 ¥199"))
+  debug_assert(cmds.contains("save_ocr:10:订单号 INV-2026-8899\n总计 ¥199"), "OCR result persisted encrypted")
   k.summon(Page::Clips)
   let t = panel_tester(k)
 
-  // Image clip can be pinned in persistent mode AND still offers open in default app.
+  // Search by Chinese & English OCR text finds the image clip immediately!
+  k.set_query("INV-2026-8899")
+  debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id == "clip:10", "image clip matched by OCR English token")
+  k.set_query("订单号")
+  debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id == "clip:10", "image clip matched by OCR Chinese token")
+  k.set_query("")
+
+  // Image clip with OCR offers pin, open, AND copy-ocr ("复制图片文字").
   let mut has_pin = false
   let mut has_open = false
+  let mut has_copy_ocr = false
   for a in k.acts() {
     if a.id == "pin" { has_pin = true }
     if a.id == "open" { has_open = true }
+    if a.id == "copy-ocr" && a.title == "复制图片文字" { has_copy_ocr = true }
   }
-  debug_assert(has_pin && has_open, "persistent image clip offers both pin and open")
+  debug_assert(has_pin && has_open && has_copy_ocr, "persistent OCR image clip offers pin, open, and copy-ocr")
+  k.run_act("copy-ocr")
+  debug_assert(calls.copied.v == "订单号 INV-2026-8899\n总计 ¥199", "copy-ocr copies recognized text")
   k.toggle_pin_key("clip:10")
   debug_assert(cmds.contains("pin:10:true"), "pin command sent")
   debug_assert(k.clip_records.get()[0].pinned, "optimistic pin applied")
@@ -304,6 +334,8 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
       pinned: i == 0,
       copied_at: (1800000000 - i).to_int64(),
       pinned_at: if i == 0 { 1800000000L } else { 0L },
+      ocr: if is_img { "发票代码 OCR_BENCH_9500" } else { "" },
+      ocr_done: true,
     })
   }
   let cat = clip_catalog_persistent(records, None)
@@ -314,9 +346,11 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
   let browse_ms = hostapi::now() - t0
   debug_assert(all_rows.length() == 10000, "all 10,000 rows exposed without 100-item cap")
 
-  // 2. Type filter finds image at position 9,500 (proves no pre-truncation before type filter).
+  // 2. Type filter & OCR search find image at position 9,500 across 10,000 entries.
   let img_rows = clip_rows(cat, "", "image")
   debug_assert(img_rows.length() == 1 && img_rows[0].id == "clip:500", "image at index 9500 found by type filter")
+  let ocr_hits = clip_rows(cat, "OCR_BENCH_9500", "all")
+  debug_assert(ocr_hits.length() == 1 && ocr_hits[0].id == "clip:500", "image at index 9500 found by OCR search")
 
   // 3. Incremental upsert of 1 new clip reuses 10,000 cached lowercased entries in O(1).
   let next_records = insert_clip_record(records, ClipRecord::{
@@ -327,6 +361,8 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
     pinned: false,
     copied_at: 1800000001L,
     pinned_at: 0L,
+    ocr: "",
+    ocr_done: true,
   })
   let t1 = hostapi::now()
   let cat2 = clip_catalog_persistent(next_records, Some(cat))
@@ -533,7 +569,7 @@ test "chaos monkey: 300 randomized mutations, crash/reopens, AEAD tamper, orphan
   let tamper_payload = desktop::encode_text_payload("TAMPER_TARGET_" + utf16::str_repeat("T", 70000))
   let tamper_rec = match store.ingest_envelope(w, build_capture_envelope(false, "TAMPER_TARGET", "Test", Bytes::new(0), tamper_payload), clock + 1L) {
     Some(r) => r
-    None => { debug_assert(false, "ingest tamper target"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L } }
+    None => { debug_assert(false, "ingest tamper target"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true } }
   }
   let clips_folder = fs::join(data, CLIPS_SUBDIR)
   let mut tampered_any = false
