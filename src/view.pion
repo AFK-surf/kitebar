@@ -14,6 +14,18 @@ pub let panel_w : Double = 750.0
 
 pub let panel_h : Double = 475.0
 
+pub let panel_shadow_pad_l : Double = 50.0
+
+pub let panel_shadow_pad_t : Double = 38.0
+
+pub let panel_shadow_pad_r : Double = 50.0
+
+pub let panel_shadow_pad_b : Double = 62.0
+
+pub let panel_win_w : Double = panel_w + panel_shadow_pad_l + panel_shadow_pad_r
+
+pub let panel_win_h : Double = panel_h + panel_shadow_pad_t + panel_shadow_pad_b
+
 let panel_radius : Int = 12
 
 /// The panel's colours, light or dark as the system is: one semantic token per role, never a raw value in a view.
@@ -60,6 +72,8 @@ struct Pal {
   knob : Int64
   knob_shadow : Int64
   shadow : Int64
+  panel_shadow_ambient : Int64
+  panel_shadow_contact : Int64
   // Windows grounds: opaque without Acrylic, a tint over it, and the dark opaque ground's diagonal sheen
   win_ground : Int64
   acrylic : Int64
@@ -102,6 +116,8 @@ let light_pal : Pal = Pal::{
   knob: 0xFFFFFFFFL,
   knob_shadow: 0x00000033L,
   shadow: 0x00000038L,
+  panel_shadow_ambient: 0x00000038L,
+  panel_shadow_contact: 0x0000001FL,
   win_ground: 0xFAFAFAFFL,
   acrylic: 0xFAFAFAD9L,
   sheen: 0x00000000L,
@@ -142,6 +158,8 @@ let dark_pal : Pal = Pal::{
   knob: 0xFFFFFFFFL,
   knob_shadow: 0x00000033L,
   shadow: 0x00000038L,
+  panel_shadow_ambient: 0x00000080L,
+  panel_shadow_contact: 0x00000052L,
   win_ground: 0x191919FFL,
   acrylic: 0x171717B8L,
   sheen: 0xFFFFFF10L,
@@ -170,6 +188,14 @@ fn look(size : Double, weight~ : Int = 400, tabular~ : Bool = false) -> view::Wo
 fn top_light() -> Array[paint::InsetShadow] {
   let p = pal()
   if p.top_highlight == 0L { [] } else { [paint::inset_shadow(color=p.top_highlight, dy=1.0)] }
+}
+
+fn panel_shadows() -> Array[paint::DropShadow] {
+  let p = pal()
+  [
+    paint::drop_shadow(color=p.panel_shadow_ambient, dy=12.0, blur=32.0),
+    paint::drop_shadow(color=p.panel_shadow_contact, dy=3.0, blur=8.0),
+  ]
 }
 
 /// A kind's symbol on a quiet neutral tile: the glyph says the kind, never a hue of its own.
@@ -291,8 +317,13 @@ fn button(
 
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The live window and the offscreen tester share one fixed canvas.
-pub fn panel(root : view::View, k : Kite, acrylic~ : () -> Bool = fn() { false }) -> Unit {
+/// The live window and the offscreen tester share one fixed canvas; `shadow=true` adds transparent halo room and casts the panel's outer drop shadow.
+pub fn panel(
+  root : view::View,
+  k : Kite,
+  acrylic~ : () -> Bool = fn() { false },
+  shadow~ : Bool = false,
+) -> Unit {
   let menu = signals::signal(-1)
   root.reacts(fn() { k.shown.get() && k.page.get() == Page::Search }, fn(active : Bool) {
     if !active { menu.set(-1) }
@@ -305,32 +336,44 @@ pub fn panel(root : view::View, k : Kite, acrylic~ : () -> Bool = fn() { false }
   ])).on_key_first(fn(key : view::Key) {
     if menu.get() >= 0 { menu_key(k, menu, key.code) } else { k.loaded.get() && k.key(key.code, key.mods) }
   })
-  root.box(fn(surface : view::View) {
-    surface.fixed(panel_w, panel_h)
-    panel_surface(surface, k, menu, acrylic)
-  })
-  // A sibling of the panel, so the picker owns input above every list and field.
-  root.show(fn() { menu.get() >= 0 || k.types_open.get() || k.actions_open.get() }, fn(layer : view::View) {
-    // A modal focus trap would reject the model's immediate focus restoration.
-    let step_menu = fn(code : Int) {
-      if menu.get() >= 0 { return menu_key(k, menu, code) }
-      if k.type_field.composing() || k.action_field.composing() { return true }
-      k.key(code, 0)
-    }
-    layer.over(true).over_all(true).on_wheel_moves(fn(_wheel : view::Wheel) { true })
-      .on_action("menu.next", fn(_a : view::ActionAt) { step_menu(ui::key_code_down) })
-      .on_action("menu.previous", fn(_a : view::ActionAt) { step_menu(ui::key_code_up) })
-    layer.show(fn() { menu.get() >= 0 }, fn(m : view::View) {
-      kite_menu(m, k, menu)
+  let mount_panel = fn(host : view::View) {
+    host.box(fn(surface : view::View) {
+      surface.fixed(panel_w, panel_h)
+      panel_surface(surface, k, menu, acrylic, shadow)
+    })
+    // A sibling of the panel, so the picker owns input above every list and field.
+    host.show(fn() { menu.get() >= 0 || k.types_open.get() || k.actions_open.get() }, fn(layer : view::View) {
+      // A modal focus trap would reject the model's immediate focus restoration.
+      let step_menu = fn(code : Int) {
+        if menu.get() >= 0 { return menu_key(k, menu, code) }
+        if k.type_field.composing() || k.action_field.composing() { return true }
+        k.key(code, 0)
+      }
+      layer.over(true).over_all(true).on_wheel_moves(fn(_wheel : view::Wheel) { true })
+        .on_action("menu.next", fn(_a : view::ActionAt) { step_menu(ui::key_code_down) })
+        .on_action("menu.previous", fn(_a : view::ActionAt) { step_menu(ui::key_code_up) })
+      layer.show(fn() { menu.get() >= 0 }, fn(m : view::View) {
+        kite_menu(m, k, menu)
+      }, at_once=true)
+      layer.show(fn() { k.types_open.get() }, fn(m : view::View) {
+        m.over(true)
+        clip_type_overlay(m, k)
+      }, at_once=true)
+      layer.show(fn() { k.actions_open.get() }, fn(m : view::View) {
+        action_menu(m, k)
+      }, at_once=true)
     }, at_once=true)
-    layer.show(fn() { k.types_open.get() }, fn(m : view::View) {
-      m.over(true)
-      clip_type_overlay(m, k)
-    }, at_once=true)
-    layer.show(fn() { k.actions_open.get() }, fn(m : view::View) {
-      action_menu(m, k)
-    }, at_once=true)
-  }, at_once=true)
+  }
+  if shadow {
+    root.fixed(panel_win_w, panel_win_h)
+      .padding((panel_shadow_pad_l, panel_shadow_pad_t, panel_shadow_pad_r, panel_shadow_pad_b))
+    root.box(fn(frame : view::View) {
+      frame.fixed(panel_w, panel_h)
+      mount_panel(frame)
+    }) |> ignore
+  } else {
+    mount_panel(root)
+  }
 }
 
 fn panel_ground(mac : Bool, dark : Bool, acrylic : Bool) -> Int64 {
@@ -338,7 +381,7 @@ fn panel_ground(mac : Bool, dark : Bool, acrylic : Bool) -> Int64 {
   if mac { p.ground } else if acrylic { p.acrylic } else { p.win_ground }
 }
 
-fn panel_surface(root : view::View, k : Kite, menu : signals::Signal[Int], acrylic : () -> Bool) -> Unit {
+fn panel_surface(root : view::View, k : Kite, menu : signals::Signal[Int], acrylic : () -> Bool, shadow : Bool) -> Unit {
   let mac = k.sys.mac
   root
     .radius(r_panel)
@@ -351,6 +394,9 @@ fn panel_surface(root : view::View, k : Kite, menu : signals::Signal[Int], acryl
       } else { None }
     })
     .edge(fn() { (1.0, pal().edge) })
+  if shadow {
+    root.shadows(fn() { panel_shadows() }).shadow_outside(true) |> ignore
+  }
 
   root.pick(fn() { k.loaded.get() }, fn(content : view::View, ready : Bool) {
     content.fill()

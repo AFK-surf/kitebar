@@ -52,7 +52,7 @@ extern "C" fn native_discard_ocr_token(token : Int) -> Unit = "kb_discard_ocr_to
 extern "C" fn native_ocr_token(token : Int) -> Ptr = "kb_ocr_token"
 extern "C" fn native_take_legacy_run_entry() -> Int = "kb_take_legacy_run_entry"
 
-fn take(p : Ptr) -> Bytes {
+unsafe fn take(p : Ptr) -> Bytes {
   let n = size(p)
   let out = if n > 0 { bytes_from_ptr(data(p), n) } else { "".to_bytes() }
   free_blob(p)
@@ -61,33 +61,35 @@ fn take(p : Ptr) -> Bytes {
 
 /// Monotonic counter bumped whenever watched application directories change.
 pub fn apps_generation() -> Int {
-  native_apps_generation()
+  unsafe { native_apps_generation() }
 }
 
 /// Worker only. A path is an opaque identifier from the current catalogue.
 pub fn applications() -> Array[App] {
-  let rows = native_apps()
-  let result : Array[App] = []
-  for i in 0..<count(rows) {
-    result.push(App::{ title: cstr_to_str(first(rows, i)), path: cstr_to_str(second(rows, i)) })
+  unsafe {
+    let rows = native_apps()
+    let result : Array[App] = []
+    for i in 0..<count(rows) {
+      result.push(App::{ title: cstr_to_str(first(rows, i)), path: cstr_to_str(second(rows, i)) })
+    }
+    release(rows)
+    result
   }
-  release(rows)
-  result
 }
 
 pub fn launch(path : String) -> Bool {
   let b = path.to_bytes()
-  native_launch(bytes_data_ptr(b), b.length()) != 0
+  unsafe { native_launch(bytes_data_ptr(b), b.length()) != 0 }
 }
 
 pub fn icon(path : String) -> Bytes {
   let b = path.to_bytes()
-  take(native_icon(bytes_data_ptr(b), b.length()))
+  unsafe { take(native_icon(bytes_data_ptr(b), b.length())) }
 }
 
 /// Main thread. Call immediately before bringing the panel forward.
 pub fn capture_target() -> Unit {
-  native_capture()
+  unsafe { native_capture() }
 }
 
 fn flag(on : Bool) -> Int {
@@ -96,137 +98,139 @@ fn flag(on : Bool) -> Int {
 
 /// Enabling starts at the current sequence. Pausing retains existing entries.
 pub fn monitor(enabled : Bool) -> Bool {
-  native_monitor(flag(enabled)) != 0
+  unsafe { native_monitor(flag(enabled)) != 0 }
 }
 
 pub fn clips() -> Array[Clip] {
-  let rows = native_clips()
-  let result : Array[Clip] = []
-  for i in 0..<count(rows) {
-    result.push(Clip::{
-      id: clip_id(rows, i),
-      text: cstr_to_str(first(rows, i)),
-      source: cstr_to_str(second(rows, i)),
-      image: has_image(rows, i) != 0,
-    })
+  unsafe {
+    let rows = native_clips()
+    let result : Array[Clip] = []
+    for i in 0..<count(rows) {
+      result.push(Clip::{
+        id: clip_id(rows, i),
+        text: cstr_to_str(first(rows, i)),
+        source: cstr_to_str(second(rows, i)),
+        image: has_image(rows, i) != 0,
+      })
+    }
+    release(rows)
+    result
   }
-  release(rows)
-  result
 }
 
 pub fn preview(id : Int) -> Bytes {
-  take(native_preview(id))
+  unsafe { take(native_preview(id)) }
 }
 
 pub fn delete_clip(id : Int) -> Unit {
-  native_delete(id)
+  unsafe { native_delete(id) }
 }
 
 pub fn clear_clips() -> Unit {
-  native_clear()
+  unsafe { native_clear() }
 }
 
 /// After hiding the panel. 0 = failed, 1 = copied, 2 = paste initiated,
 /// 3 = copied and waiting for the original destination to regain focus.
 pub fn put_clip(id : Int, plain : Bool, paste : Bool) -> Int {
-  native_put(id, flag(plain), flag(paste))
+  unsafe { native_put(id, flag(plain), flag(paste)) }
 }
 
 /// Main thread. Retry only after result 3. Never writes the clipboard.
 pub fn retry_paste() -> Int {
-  native_retry_paste()
+  unsafe { native_retry_paste() }
 }
 
 /// Copy app-generated text without recording it as another app’s clip.
 pub fn copy_text(text : String) -> Bool {
   let b = text.to_bytes()
-  native_copy(bytes_data_ptr(b), b.length()) != 0
+  unsafe { native_copy(bytes_data_ptr(b), b.length()) != 0 }
 }
 
 pub fn format_unix_local(secs : Int64) -> String {
-  take(native_format_unix_local(secs)).to_string()
+  unsafe { take(native_format_unix_local(secs)).to_string() }
 }
 
 /// Write UTF-8 text to clipboard and optionally paste into the captured target.
 /// Returns 0 = failed, 1 = copied, 2 = paste initiated, 3 = waiting for focus.
 pub fn put_text(text : String, paste : Bool) -> Int {
   let b = text.to_bytes()
-  native_put_text(bytes_data_ptr(b), b.length(), flag(paste))
+  unsafe { native_put_text(bytes_data_ptr(b), b.length(), flag(paste)) }
 }
 
 pub fn system_action(action : String) -> Bool {
   let b = action.to_bytes()
-  native_system_action(bytes_data_ptr(b), b.length()) != 0
+  unsafe { native_system_action(bytes_data_ptr(b), b.length()) != 0 }
 }
 
 /// Export a full-resolution image clip to a temporary file and open it in the OS default viewer.
 pub fn open_clip_image(id : Int) -> Bool {
-  native_open_clip_image(id) != 0
+  unsafe { native_open_clip_image(id) != 0 }
 }
 
 /// Enable stateless clipboard capture handoff queue (clips go to Pion storage worker instead of native RAM history).
 pub fn set_handoff(on : Bool) -> Unit {
-  native_set_handoff(flag(on))
+  unsafe { native_set_handoff(flag(on)) }
 }
 
 /// Wake and stop any blocking `wait_clip_event` loop on shutdown.
 pub fn stop_clip_handoff() -> Unit {
-  native_stop_clip_handoff()
+  unsafe { native_stop_clip_handoff() }
 }
 
 /// Block with 0% CPU until a new clip arrives in the handoff queue (returns new seq > 0) or stopped (returns 0).
 pub fn wait_clip_event(seen_seq : Int64) -> Int64 {
-  native_wait_clip_event(seen_seq)
+  unsafe { native_wait_clip_event(seen_seq) }
 }
 
 /// Non-blocking pop of one serialized `KBCP` captured clip envelope (empty bytes if queue drained).
 pub fn take_captured_clip() -> Bytes {
-  take(native_take_captured_clip())
+  unsafe { take(native_take_captured_clip()) }
 }
 
 /// Worker-safe: deserialize a persisted `KBPF` payload (+ optional thumb) into a one-shot restore ticket (> 0).
 pub fn prepare_clip(payload : Bytes, thumb : Bytes) -> Int {
-  native_prepare_clip(bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length())
+  unsafe { native_prepare_clip(bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length()) }
 }
 
 /// Discard a prepared restore ticket without touching the system clipboard.
 pub fn discard_ticket(ticket_id : Int) -> Unit {
-  native_discard_ticket(ticket_id)
+  unsafe { native_discard_ticket(ticket_id) }
 }
 
 /// Main thread: consume a prepared one-shot ticket, restore clipboard formats, and run the 200ms focus paste flow.
 pub fn put_ticket(ticket_id : Int, plain : Bool, paste : Bool) -> Int {
-  native_put_ticket(ticket_id, flag(plain), flag(paste))
+  unsafe { native_put_ticket(ticket_id, flag(plain), flag(paste)) }
 }
 
 /// Worker-safe: export a persisted `KBPF` image payload to a temp file and open in the OS default viewer.
 pub fn open_clip_payload(clip_id : Int, payload : Bytes, thumb : Bytes) -> Bool {
-  native_open_clip_payload(clip_id, bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length()) != 0
+  unsafe { native_open_clip_payload(clip_id, bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length()) != 0 }
 }
 
 /// Encode plain UTF-8 text into a native `KBPF` payload (for lossless migration of legacy pinned text).
 pub fn encode_text_payload(text : String) -> Bytes {
   let b = text.to_bytes()
-  take(native_encode_text_payload(bytes_data_ptr(b), b.length()))
+  unsafe { take(native_encode_text_payload(bytes_data_ptr(b), b.length())) }
 }
 
 /// Worker-safe: stage a persisted `KBPF` image payload (+ optional thumb) for off-thread OCR, returning a token (> 0).
 pub fn stage_ocr_payload(payload : Bytes, thumb : Bytes) -> Int {
-  native_stage_ocr_payload(bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length())
+  unsafe { native_stage_ocr_payload(bytes_data_ptr(payload), payload.length(), bytes_data_ptr(thumb), thumb.length()) }
 }
 
 /// Discard a staged OCR token without running recognition.
 pub fn discard_ocr_token(token : Int) -> Unit {
-  native_discard_ocr_token(token)
+  unsafe { native_discard_ocr_token(token) }
 }
 
 /// OCR worker only: consume a staged token and run native on-device OCR (Apple Vision / WinRT OcrEngine).
 pub fn ocr_token(token : Int) -> String {
-  take(native_ocr_token(token)).to_string()
+  unsafe { take(native_ocr_token(token)).to_string() }
 }
 
 /// Main thread, once at start. Whether a Windows build before 0.1.4 had its own launch-at-login entry, which this
 /// removes; the host's `hostapi::set_auto_launch` keeps the one that replaces it.
 pub fn take_legacy_run_entry() -> Bool {
-  native_take_legacy_run_entry() != 0
+  unsafe { native_take_legacy_run_entry() != 0 }
 }

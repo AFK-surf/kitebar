@@ -44,10 +44,27 @@ pub fn main(world : World) -> Int {
 }
 
 /// The panel's window as the host opens it: a borderless floating panel that takes the keys without bringing Kitebar
-/// in front, so the app the person was in stays the one a paste goes to. Invar cuts it to the panel's corner radius and
-/// keeps its drawing surfaces while hidden, so the next summon shows at once.
+/// in front, so the app the person was in stays the one a paste goes to. Its transparent canvas is padded for the
+/// outer drop shadow; `panel_hit_rects` and `set_window_backdrop_rect` keep input and Windows Acrylic inside the
+/// rounded card, and `keepWarm` retains its drawing surfaces while hidden so the next summon shows at once.
 fn panel_spec() -> String {
-  "{\"panel\":true,\"noActivate\":true,\"borderless\":true,\"clear\":true,\"cornerRadius\":\{panel_radius},\"keepWarm\":true,\"level\":\"floating\",\"visible\":false,\"w\":750,\"h\":475,\"title\":\"Kitebar\",\"what\":\"kitebar-panel\"}"
+  let w = panel_win_w.to_int()
+  let h = panel_win_h.to_int()
+  "{\"panel\":true,\"noActivate\":true,\"borderless\":true,\"clear\":true,\"keepWarm\":true,\"level\":\"floating\",\"visible\":false,\"w\":\{w},\"h\":\{h},\"title\":\"Kitebar\",\"what\":\"kitebar-panel\"}"
+}
+
+// Five-rect interior cover for the 12pt-rounded card so both the shadow halo and the outer corner tips pass clicks through.
+fn panel_hit_rects() -> Array[(Double, Double, Double, Double)] {
+  let x = panel_shadow_pad_l
+  let y = panel_shadow_pad_t
+  let r = panel_radius.to_double()
+  [
+    (x + r, y, panel_w - 2.0 * r, panel_h),
+    (x, y + r, panel_w, panel_h - 2.0 * r),
+    (x + 6.0, y + 2.0, panel_w - 12.0, panel_h - 4.0),
+    (x + 2.0, y + 6.0, panel_w - 4.0, panel_h - 12.0),
+    (x + 4.0, y + 4.0, panel_w - 8.0, panel_h - 8.0),
+  ]
 }
 
 fn panel_acrylic_supported() -> Bool {
@@ -56,7 +73,8 @@ fn panel_acrylic_supported() -> Bool {
 
 // A clipboard check in the first window can build the panel's tree before
 // the host switches windows. Request the material once, on the panel's own
-// first frame. Invar takes it off while it cannot show (transparency
+// first frame, clipped to the rounded card rect so Acrylic never spills into
+// the shadow halo. Invar takes it off while it cannot show (transparency
 // effects off, battery saver, remote desktop, a software adapter) and puts
 // it back later, so the tint follows support on each of the panel's frames.
 fn panel_material(root : view::View, wid : Int) -> () -> Bool {
@@ -65,7 +83,15 @@ fn panel_material(root : view::View, wid : Int) -> () -> Bool {
   let live = signals::signal(false)
   ui::after(root, 0.0, fn() {
     if ui::current_window_id() != wid || hostapi::window_current() != wid || !panel_acrylic_supported() { return }
-    if !hostapi::set_window_backdrop(hostapi::WindowBackdrop::Acrylic) { return }
+    if !hostapi::set_window_backdrop_rect(
+      panel_shadow_pad_l,
+      panel_shadow_pad_t,
+      panel_w,
+      panel_h,
+      panel_radius.to_double(),
+    ) {
+      return
+    }
     applied.set(true)
     live.set(true)
     let hook = ui::on_before_frame(fn() {
@@ -173,10 +199,17 @@ fn show_panel() -> Bool {
     hostapi::log("kitebar: the panel window could not be opened")
     return false
   }
+  ui::window_set_hit_rects(wid, panel_hit_rects())
   ui::window_move_to_cursor_screen(wid) |> ignore
   let (x, y, w, h) = ui::screen_work_area(wid)
   if w > 0.0 && h > 0.0 {
-    hostapi::window_set_frame(wid, x + (w - panel_w) / 2.0, panel_top(y, h), panel_w, panel_h)
+    hostapi::window_set_frame(
+      wid,
+      x + (w - panel_w) / 2.0 - panel_shadow_pad_l,
+      panel_top(y, h) - panel_shadow_pad_t,
+      panel_win_w,
+      panel_win_h,
+    )
   }
   hostapi::window_set_visible(wid, true)
   ui::window_focus_no_activate(wid) || ui::window_front_here(wid)
@@ -206,7 +239,8 @@ fn install_window_tree(k : Kite) -> Unit {
     fn(root : view::View) {
       ui::set_tree_theme(theme_fn)
       if what.contains("kitebar-panel") {
-        panel(root, k, acrylic=panel_material(root, wid))
+        ui::window_set_hit_rects(wid, panel_hit_rects())
+        panel(root, k, acrylic=panel_material(root, wid), shadow=true)
       } else if what.contains("kitebar-toast") {
         toast_view(root, toast_state, fn() {
           if toast_wid.v == wid { hostapi::window_set_visible(wid, false) }

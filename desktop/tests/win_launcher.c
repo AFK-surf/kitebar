@@ -384,7 +384,12 @@ static int luma(COLORREF c) {
 struct corner_probe {
   RECT bounds;   // panel window rect when sampling began
   RECT area;     // screen rect of the patch and the capture
+  int pad_l;     // left shadow halo in device pixels
+  int pad_t;     // top shadow halo in device pixels
+  int margin;    // patch extension outside the panel window in device pixels
   int radius;    // panel radius in device pixels
+  int shadow_dx; // sample distance left of card edge in device pixels
+  int shadow_dy; // sample distance below top corner arc in device pixels
   int size;      // side of the captured square
   int *delta;    // white minus black luma for each captured pixel
 };
@@ -456,31 +461,35 @@ static void click(void) {
   REQUIRE(SendInput(2, in, sizeof(INPUT)) == 2);
 }
 
-// Pixels outside the top-left arc must follow the patch exactly, the arc
-// must keep antialiased pixels between background and panel, and a click
-// outside the arc must reach the patch in this process.
-static const char *probe_corner(struct corner_probe *probe, int *corner, int *control, int *inside, int *partial) {
+// Pixels outside the panel window follow the patch exactly, pixels in the
+// shadow halo beside the card are visibly darkened by the drop shadow, the
+// rounded arc keeps antialiased pixels between shadow and card interior, and
+// clicks in both the shadow halo and outside the rounded corner pass through.
+static const char *probe_corner(struct corner_probe *probe, int *corner, int *shadow, int *control, int *inside, int *partial) {
   ZeroMemory(probe->delta, sizeof(int) * probe->size * probe->size);
   for (int white = 0; white <= 1; ++white) {
     const char *reason = capture_fill(probe, white);
     if (reason) return reason;
   }
-  int n = probe->size, half = n / 2, r = probe->radius;
-  // (half, half) is the panel's top-left pixel. The control lies left of the
-  // panel on the patch, the inside point well within the arc.
-  *corner = probe->delta[half * n + half];
-  *control = probe->delta[(half + r) * n + (half - r / 2 - 2)];
-  *inside = probe->delta[(half + r + 2) * n + (half + r + 2)];
+  int n = probe->size, r = probe->radius;
+  int cx = probe->margin + probe->pad_l;
+  int cy = probe->margin + probe->pad_t;
+  *control = probe->delta[(cy + r) * n + (probe->margin / 2)];
+  *shadow = probe->delta[(cy + r + probe->shadow_dy) * n + (cx - probe->shadow_dx)];
+  *corner = probe->delta[cy * n + cx];
+  *inside = probe->delta[(cy + r + 2) * n + (cx + r + 2)];
   *partial = 0;
-  int low = (*inside > 0 ? *inside : 0) + 16, high = *control - 16;
+  int low = (*inside > 0 ? *inside : 0) + 16, high = *corner - 16;
   for (int y = 0; y <= r; ++y)
     for (int x = 0; x <= r; ++x) {
-      int d = probe->delta[(half + y) * n + half + x];
+      int d = probe->delta[(cy + y) * n + cx + x];
       if (d > low && d < high) ++*partial;
     }
   if (*control < 200) return "inconclusive control";
   if (*inside < 0 || *inside >= 100) return "inside follows the background";
-  if (abs(*corner - *control) > 8) return "corner pixel differs from the background";
+  if (*shadow <= *inside + 60) return "shadow halo unexpectedly opaque";
+  if (*control - *shadow < 10) return "panel drop shadow not visible in halo";
+  if (*corner <= *inside + 60) return "corner pixel unexpectedly opaque";
   if (!*partial) return "no antialiased pixel on the arc";
   return NULL;
 }
@@ -495,11 +504,17 @@ static void check_panel(const char *label) {
   REQUIRE(dpi > 0);
   struct corner_probe probe = {0};
   REQUIRE(GetWindowRect(panel, &probe.bounds));
+  probe.pad_l = MulDiv(50, dpi, 96);
+  probe.pad_t = MulDiv(38, dpi, 96);
+  probe.margin = MulDiv(16, dpi, 96);
   probe.radius = MulDiv(12, dpi, 96);
-  int half = probe.radius + 12;
-  probe.size = 2 * half;
-  POINT corner = {probe.bounds.left, probe.bounds.top};
-  SetRect(&probe.area, corner.x - half, corner.y - half, corner.x + half, corner.y + half);
+  probe.shadow_dx = MulDiv(2, dpi, 96);
+  if (probe.shadow_dx < 2) probe.shadow_dx = 2;
+  probe.shadow_dy = MulDiv(16, dpi, 96);
+  probe.size = probe.margin + probe.pad_l + probe.radius + probe.margin;
+  POINT corner = {probe.bounds.left + probe.pad_l, probe.bounds.top + probe.pad_t};
+  SetRect(&probe.area, probe.bounds.left - probe.margin, probe.bounds.top - probe.margin,
+          probe.bounds.left - probe.margin + probe.size, probe.bounds.top - probe.margin + probe.size);
   POINT far_corner = {probe.area.right - 1, probe.area.bottom - 1};
   POINT near_corner = {probe.area.left, probe.area.top};
   REQUIRE(MonitorFromPoint(near_corner, MONITOR_DEFAULTTONULL) && MonitorFromPoint(far_corner, MONITOR_DEFAULTTONULL));
@@ -511,29 +526,36 @@ static void check_panel(const char *label) {
   REQUIRE(patch && SetWindowPos(patch, panel, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE));
 
   // A just revealed panel may still be composing: retry until it settles.
-  int c = 0, control = 0, inside = 0, partial = 0, tries = 0;
+  int c = 0, sh = 0, control = 0, inside = 0, partial = 0, tries = 0;
   const char *reason = "not sampled";
   ULONGLONG until = GetTickCount64() + 2000;
   do {
     if (tries++) pump(16);
-    reason = probe_corner(&probe, &c, &control, &inside, &partial);
+    reason = probe_corner(&probe, &c, &sh, &control, &inside, &partial);
   } while (reason && GetTickCount64() < until);
-  printf("%s panel dpi=%d radius_px=%d region=none luma_delta corner=%d control=%d inside=%d "
-         "arc_partial_pixels=%d tries=%d\n", label, dpi, probe.radius, c, control, inside, partial, tries);
+  printf("%s panel dpi=%d radius_px=%d region=none luma_delta corner=%d shadow=%d control=%d inside=%d "
+         "arc_partial_pixels=%d tries=%d\n", label, dpi, probe.radius, c, sh, control, inside, partial, tries);
   if (reason) fail(reason, __LINE__);
 
-  // Click outside the arc. Invar lets it through to the window underneath.
+  // Click in the shadow halo and outside the rounded corner. Invar lets both through to the window underneath.
   int before = patch_clicks;
-  cursor_to(corner);
-  AWAIT(WindowFromPoint(corner) == patch, 2000);
+  POINT halo_pt = {corner.x - probe.shadow_dx, corner.y + probe.radius + probe.shadow_dy};
+  cursor_to(halo_pt);
+  AWAIT(WindowFromPoint(halo_pt) == patch, 2000);
   click();
   AWAIT(patch_clicks == before + 1, 2000);
   settle(50);
   REQUIRE(patch_clicks == before + 1 && focused(panel));
+  cursor_to(corner);
+  AWAIT(WindowFromPoint(corner) == patch, 2000);
+  click();
+  AWAIT(patch_clicks == before + 2, 2000);
+  settle(50);
+  REQUIRE(patch_clicks == before + 2 && focused(panel));
   POINT within = {corner.x + probe.radius + 2, corner.y + probe.radius + 2};
   cursor_to(within);
   AWAIT(WindowFromPoint(within) == panel, 2000);
-  printf("%s panel corner click passed through to fixture pid=%lu, inside hit panel pid=%lu\n",
+  printf("%s panel halo+corner clicks passed through to fixture pid=%lu, inside hit panel pid=%lu\n",
          label, GetCurrentProcessId(), app.dwProcessId);
   // Park the pointer away from the panel so hover never changes its rows.
   POINT park = {GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN) +
