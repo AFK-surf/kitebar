@@ -137,6 +137,38 @@ test "panel model filters actions independently and returns to the main query" {
   w.close()
 }
 
+test "panel model offers run as administrator for Windows apps only" {
+  let win_calls = Calls::new([])
+  let (wk, ww) = demo_kite(win_calls, mac=false)
+  wk.set_query("计算器")
+  let id = cur(wk)
+  debug_assert(id.starts_with("app:"), "app found")
+  let path = id.slice(4, id.length())
+  wk.toggle_actions()
+  let ids : Array[String] = []
+  let mut admin_title = ""
+  for a in wk.acts() {
+    ids.push(a.id)
+    if a.id == "admin" { admin_title = a.title }
+  }
+  debug_assert(ids == ["default", "admin", "reveal", "copy", "favorite"], "admin right after open on Windows")
+  debug_assert(admin_title == "以管理员模式运行", "admin label")
+  wk.set_action_query("管理")
+  debug_assert(wk.acts().length() == 1 && wk.acts()[0].id == "admin", "action filter matches admin")
+  wk.run_act("admin")
+  debug_assert(win_calls.log.contains("launch_admin " + path) && !wk.shown.get(), "dispatches LaunchAdmin and dismisses")
+  ww.close()
+
+  let mac_calls = Calls::new([])
+  let (mk, mw) = demo_kite(mac_calls, mac=true)
+  mk.set_query("计算器")
+  mk.toggle_actions()
+  for a in mk.acts() {
+    debug_assert(a.id != "admin", "no admin action on macOS")
+  }
+  mw.close()
+}
+
 test "panel model changes clip type by keyboard without pasting" {
   let calls = Calls::new(demo_clips())
   let (k, w) = demo_kite(calls, mac=false)

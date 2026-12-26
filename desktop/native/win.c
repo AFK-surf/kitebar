@@ -345,7 +345,7 @@ int kb_apps_generation(void) {
   return (int)InterlockedCompareExchange(&app_generation, 0, 0);
 }
 
-int kb_launch(const char *s, int n) {
+static int launch_path(const char *s, int n, int admin) {
   if (!known(s, n)) return 0;
   wchar_t *path = wide(s, n);
   if (!path) return 0;
@@ -356,15 +356,21 @@ int kb_launch(const char *s, int n) {
     SHELLEXECUTEINFOW op = {0};
     op.cbSize = sizeof(op);
     op.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    op.lpVerb = admin ? L"runas" : NULL;
     op.lpIDList = (void *)pidl;
     op.nShow = SW_SHOWNORMAL;
     ok = ShellExecuteExW(&op);
+    if (!ok && admin && GetLastError() == ERROR_CANCELLED) ok = 1;
     ILFree(pidl);
   }
   if (SUCCEEDED(hr)) CoUninitialize();
   free(path);
   return ok;
 }
+
+int kb_launch(const char *s, int n) { return launch_path(s, n, 0); }
+
+int kb_launch_admin(const char *s, int n) { return launch_path(s, n, 1); }
 
 #ifdef KB_ICON_DIAGNOSTICS
 static HRESULT icon_status(const char *operation, HRESULT hr) {

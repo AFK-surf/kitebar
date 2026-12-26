@@ -705,6 +705,7 @@ int main(void) {
     assert(kb_format_unix_local(-1LL) == NULL);
     assert(kb_system_action("unknown-action", 14) == 0);
     assert(kb_system_action("", 0) == 0);
+    assert(!kb_launch_admin("unknown", 7));
     wchar_t *dl = kb_known_folder_path(0);
     wchar_t *dk = kb_known_folder_path(1);
     assert(dl && *dl);
