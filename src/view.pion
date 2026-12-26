@@ -799,26 +799,27 @@ fn foot(root : view::View, k : Kite, menu : signals::Signal[Int]) -> Unit {
             })
           glyph_node(b, "more-vertical", size=16.0, ink=fn() { pal().muted }) |> ignore
         } else if page == Page::Clips {
-          b.row(true).rigid().height(26.0).padding((4.0, 0.0, 6.0, 0.0)).gap(6.0).radius(r_control).align_items(view::Along::Middle)
-            .ground(fn() {
-              if !k.settings.get().clip_on { 0L } else if b.pressed() { pal().pressed } else if b.pointed() || k.page_menu_open.get() { pal().hover } else { 0L }
-            })
-            .says(fn() {
-              if k.settings.get().clip_on {
-                Some(view::said(view::Role::Button, label="剪贴板历史菜单", expanded=k.page_menu_open.get(), haspopup=view::SaidPopup::Menu))
-              } else {
-                None
-              }
-            })
-            .on_press(fn() { k.toggle_page_menu() })
-          symbol_tile(b, "copy", 18.0, 13.0)
-          b.show(fn() { k.settings.get().clip_on && k.notice.get() == "" && k.key_error.get() == "" }, fn(lbl : view::View) {
-            lbl.row(true).gap(4.0).align_items(view::Along::Middle)
-            lbl.box(fn(w : view::View) {
-              w.words(fn() { if !k.watching.get() { "剪贴板历史（已暂停）" } else { "剪贴板历史" } }, look=look(12.0, weight=500))
-                .ink(fn() { pal().muted })
-            })
-            glyph_node(lbl, "chevron-up", size=11.0, ink=fn() { pal().faint }) |> ignore
+          b.pick(fn() { k.settings.get().clip_on }, fn(slot : view::View, clip_on : Bool) {
+            if clip_on {
+              slot.row(true).rigid().height(26.0).padding((4.0, 0.0, 6.0, 0.0)).gap(6.0).radius(r_control).align_items(view::Along::Middle)
+                .ground(fn() {
+                  if slot.pressed() { pal().pressed } else if slot.pointed() || k.page_menu_open.get() { pal().hover } else { 0L }
+                })
+                .says(fn() { Some(view::said(view::Role::Button, label="剪贴板历史菜单", expanded=k.page_menu_open.get(), haspopup=view::SaidPopup::Menu)) })
+                .on_press(fn() { k.toggle_page_menu() })
+              symbol_tile(slot, "copy", 18.0, 13.0)
+              slot.show(fn() { k.notice.get() == "" && k.key_error.get() == "" }, fn(lbl : view::View) {
+                lbl.row(true).gap(4.0).align_items(view::Along::Middle)
+                lbl.box(fn(w : view::View) {
+                  w.words(fn() { if !k.watching.get() { "剪贴板历史（已暂停）" } else { "剪贴板历史" } }, look=look(12.0, weight=500))
+                    .ink(fn() { pal().muted })
+                })
+                glyph_node(lbl, "chevron-up", size=11.0, ink=fn() { pal().faint }) |> ignore
+              }, at_once=true)
+            } else {
+              slot.row(true).padding((4.0, 0.0, 0.0, 0.0))
+              symbol_tile(slot, "copy", 18.0, 13.0)
+            }
           }, at_once=true)
         } else {
           b.row(true).padding((4.0, 0.0, 0.0, 0.0))
@@ -1040,7 +1041,10 @@ fn clip_page_menu(layer : view::View, k : Kite) -> Unit {
         group.box(fn(a : view::View) {
           let act = fn() { e.get().1 }
           menu_row(a, fn() { act().title }, fn() { k.page_menu_sel.get() == e.get().0 }, fn() { k.run_page_act(act().id) }, fn(body : view::View) {
-            glyph_node(body, act().icon, size=15.0, ink=fn() { if act().danger { pal().danger } else { pal().muted } }) |> ignore
+            body.pick(fn() { act().icon }, fn(slot : view::View, icon : String) {
+              slot.fixed(15.0, 15.0)
+              glyph_node(slot, icon, size=15.0, ink=fn() { if act().danger { pal().danger } else { pal().muted } }) |> ignore
+            }, at_once=true)
             body.box(fn(w : view::View) {
               w.words(fn() { act().title }, look=look(13.0, weight=500)).ink(fn() { if act().danger { pal().danger } else { pal().ink } })
             })
