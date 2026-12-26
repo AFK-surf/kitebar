@@ -705,6 +705,26 @@ int main(void) {
     assert(kb_format_unix_local(-1LL) == NULL);
     assert(kb_system_action("unknown-action", 14) == 0);
     assert(kb_system_action("", 0) == 0);
+    assert(can_admin_ext(L"C:\\Windows\\System32\\cmd.exe"));
+    assert(can_admin_ext(L"C:\\tool\\run.BAT"));
+    assert(can_admin_ext(L"C:\\tool\\run.cmd"));
+    assert(can_admin_ext(L"C:\\Windows\\System32\\compmgmt.msc"));
+    assert(can_admin_ext(L"C:\\Windows\\System32\\ncpa.cpl"));
+    assert(!can_admin_ext(L"C:\\doc\\Localization reference.pdf"));
+    assert(!can_admin_ext(L"C:\\doc\\help.chm"));
+    assert(!can_admin_ext(L"C:\\doc\\site.url"));
+    assert(!can_admin_ext(L"C:\\doc\\setup.msi"));
+    assert(!can_admin_ext(L""));
+    assert(kb_launch_admin("unknown", 7) == 0);
+    {
+      Rows *probe = new_rows();
+      const char *calc = "shell:AppsFolder\\FakeCalc!App";
+      assert(add_row(probe, "Calculator", calc, 0, 0));
+      publish(probe);
+      assert(kb_launch_admin(calc, (int)strlen(calc)) == 3);
+      publish(NULL);
+      kb_release(probe);
+    }
     wchar_t *dl = kb_known_folder_path(0);
     wchar_t *dk = kb_known_folder_path(1);
     assert(dl && *dl);

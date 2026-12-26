@@ -158,13 +158,21 @@ pub fn demo_clips(mac~ : Bool = true) -> Array[desktop::Clip] {
   ]
 }
 
+fn demo_apps_text(mac~ : Bool = true) -> String {
+  let out : Array[(String, String, Bool)] = []
+  for a in demo_apps(mac=mac) {
+    out.push((a.0, a.1, !mac))
+  }
+  apps_entries_text(out)
+}
+
 /// A Kite on the fixture system with the demo apps, as the pictures and tests start it.
 pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev]) {
   let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) {
     match cmd {
       Cmd::LoadSettings => emit(Ev::Settings(""))
       Cmd::SaveSettings(_) | Cmd::RecordUse(_, _, _, _) => emit(Ev::Saved(true))
-      Cmd::LoadApps => emit(Ev::Apps(apps_text(demo_apps(mac=mac))))
+      Cmd::LoadApps => emit(Ev::Apps(demo_apps_text(mac=mac)))
       Cmd::Icon(path) => {
         let png = if mac { demo_icon(path) } else { "".to_bytes() }
         if png.length() > 0 {
@@ -176,6 +184,10 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
         emit(Ev::SystemAction(message, ["lock", "sleep", "empty-trash", "open-downloads", "open-desktop"].contains(action)))
       }
       Cmd::Launch(path) => emit(Ev::Launched(path, true))
+      Cmd::LaunchAdmin(path) => {
+        calls.log.push("launch_admin " + path)
+        emit(Ev::LaunchedAdmin(path, 1))
+      }
       Cmd::OpenClipImage(id) => {
         calls.log.push("open_clip_image \{id}")
         emit(Ev::ClipImageOpened(true))
@@ -202,7 +214,7 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
   worker.bind(fn(ev : Ev) { k.event(ev) })
   // (what the app's worker says first, said here at once: the settings as on a first run, the made-up apps)
   k.event(Ev::Settings(""))
-  k.event(Ev::Apps(apps_text(demo_apps(mac=mac))))
+  k.event(Ev::Apps(demo_apps_text(mac=mac)))
   (k, worker)
 }
 

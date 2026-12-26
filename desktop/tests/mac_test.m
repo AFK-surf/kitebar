@@ -248,6 +248,7 @@ int main(int argc, const char *argv[]) {
     puts("visible app link preserved, directory and hidden links skipped, changed target rejected");
     test_pasteboard();
     assert(!kb_launch("file:///tmp", 11));
+    assert(!kb_launch_admin("file:///tmp", 11));
     assert(!kb_icon("unknown", 7));
     assert(kb_take_legacy_run_entry() == 0);
     Blob *ts = kb_format_unix_local(1700000000LL);

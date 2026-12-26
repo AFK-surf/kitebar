@@ -115,6 +115,7 @@ pub struct Kite {
   page : signals::Signal[Page]
   direct_clips : signals::Ref[Bool]
   apps : signals::Signal[Array[(String, String)]]
+  admin_apps : signals::Signal[Map[String, Bool]]
   settings : signals::Signal[Settings]
   loaded : signals::Signal[Bool]
   clips : signals::Signal[Array[desktop::Clip]]
@@ -239,6 +240,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let query = signals::signal("")
   let page = signals::signal(Page::Search)
   let apps : signals::Signal[Array[(String, String)]] = signals::signal_by([], same=fn(_a, _b) { false })
+  let admin_apps : signals::Signal[Map[String, Bool]] = signals::signal_by(Map::new(), same=fn(_a, _b) { false })
   let settings = signals::signal_by(default_settings(), same=fn(a, b) { a == b })
   let clips : signals::Signal[Array[desktop::Clip]] = signals::signal_by([], same=fn(_a, _b) { false })
   let clip_records : signals::Signal[Array[ClipRecord]] = signals::signal_by([], same=fn(_a, _b) { false })
@@ -327,8 +329,13 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
       } else {
         false
       }
+      let can_admin = match cur {
+        Some(r) if r.kind == "app" && r.id.starts_with("app:") =>
+          admin_apps.get().get(r.id.slice(4, r.id.length())).unwrap_or(false)
+        _ => false
+      }
       acts_matching(
-        row_actions_of(mac, cur, page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips, has_ocr=has_ocr),
+        row_actions_of(mac, cur, page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips, has_ocr=has_ocr, can_admin=can_admin),
         action_query.get(),
       )
     },
@@ -353,6 +360,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     page,
     direct_clips: signals::ref_new(false),
     apps,
+    admin_apps,
     settings,
     loaded: signals::signal(false),
     clips,
@@ -1721,6 +1729,14 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
     match act {
       "reveal" => self.reveal(path)
       "copy" => self.copy_text(path, "已复制路径")
+      "admin" => {
+        if self.sys.mac || !self.admin_apps.get().get(path).unwrap_or(false) {
+          self.notice.set("此应用不支持以管理员模式运行")
+        } else {
+          (self.send)(Cmd::LaunchAdmin(path))
+          self.dismiss()
+        }
+      }
       _ => {
         self.used(r.id)
         (self.send)(Cmd::Launch(path))
@@ -2600,8 +2616,13 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
   } else {
     false
   }
+  let can_admin = match cur {
+    Some(r) if r.kind == "app" && r.id.starts_with("app:") =>
+      self.admin_apps.get().get(r.id.slice(4, r.id.length())).unwrap_or(false)
+    _ => false
+  }
   row_actions_of(self.sys.mac, cur, self.page.get(), s.clip_on, s.favorites, self.watching.get(),
-    fn() { self.clip_delete_enabled() }, persistent_clips=self.sys.persistent_clips, has_ocr=has_ocr)
+    fn() { self.clip_delete_enabled() }, persistent_clips=self.sys.persistent_clips, has_ocr=has_ocr, can_admin=can_admin)
 }
 
 /// The actions of row `current` (none selected: the clips page's own), `can_delete` asked only of a clip.
@@ -2615,6 +2636,7 @@ fn row_actions_of(
   can_delete : () -> Bool,
   persistent_clips~ : Bool = false,
   has_ocr~ : Bool = false,
+  can_admin~ : Bool = false,
 ) -> Array[Act] {
   let cmd = if mac { "⌘" } else { "Ctrl+" }
   let enter = if mac { "↵" } else { "Enter" }
@@ -2632,10 +2654,13 @@ fn row_actions_of(
       match r.kind {
         "app" => {
           let out = [Act::{ id: "default", title: "打开", keys: enter, icon: "arrow-up-right", danger: false }]
+          if !mac && can_admin {
+            out.push(Act::{ id: "admin", title: "以管理员模式运行", keys: "Ctrl+Shift+Enter", icon: "shield", danger: false })
+          }
           if !r.id.starts_with("app:shell:") {
             out.push(Act::{ id: "reveal", title: reveal, keys: "", icon: "folder", danger: false })
+            out.push(Act::{ id: "copy", title: "复制路径", keys: "", icon: "copy", danger: false })
           }
-          out.push(Act::{ id: "copy", title: "复制路径", keys: "", icon: "copy", danger: false })
           add_favorite_action(out, r, favorites)
           out
         }
@@ -3108,6 +3133,25 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
   if page == Page::Clips && mods != 0 && !self.types_open.get() && self.clip_shortcut(code, mods, primary) {
     return true
   }
+  if !self.sys.mac && page == Page::Search && !self.types_open.get() &&
+     code == ui::key_code_enter && mods == (ui::mod_ctrl | ui::mod_shift_key) {
+    match self.current() {
+      Some(r) if r.kind == "app" => {
+        if self.actions_open.get() {
+          for a in self.acts() {
+            if a.id == "admin" {
+              self.run_act("admin")
+              return true
+            }
+          }
+          return true
+        }
+        self.run(r, "admin")
+        return true
+      }
+      _ => return true
+    }
+  }
   if self.actions_open.get() || self.types_open.get() {
     return self.menu_key(code, mods)
   }
@@ -3134,7 +3178,9 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
     return code == ui::key_code_enter && self.field.focused()
   }
   if code == ui::key_code_enter {
-    self.choose("default")
+    if mods == 0 {
+      self.choose("default")
+    }
     return true
   }
   if code == ui::key_tab && page == Page::Search {
@@ -3262,7 +3308,11 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
     }
     Ev::Apps(text) => {
       let apps = apps_of_text(text)
-      self.apps.set(apps)
+      let admins = apps_admin_of_text(text)
+      signals::batch(fn() {
+        self.apps.set(apps)
+        self.admin_apps.set(admins)
+      })
       self.apps_loaded_at_ms.v = Some(hostapi::now())
       self.apps_seen_gen.v = self.apps_loading_gen.v
       self.apps_loading.v = false
@@ -3283,6 +3333,13 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
     Ev::Launched(_, ok) =>
       if !ok {
         (self.sys.notify)("无法打开此项目")
+      }
+    Ev::LaunchedAdmin(path, status) =>
+      match status {
+        1 => self.used("app:" + path)
+        2 => ()
+        3 => (self.sys.notify)("此应用不支持以管理员模式运行")
+        _ => (self.sys.notify)("无法以管理员模式运行")
       }
     Ev::ClipImageOpened(ok) =>
       if ok {

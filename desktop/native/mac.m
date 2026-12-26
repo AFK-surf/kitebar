@@ -174,6 +174,12 @@ int kb_launch(const char *s, int n) {
   }
 }
 
+int kb_launch_admin(const char *s, int n) {
+  (void)s;
+  (void)n;
+  return 0;
+}
+
 static Blob *png(CGImageRef image) {
   if (!image) return NULL;
   NSMutableData *data = [NSMutableData data];
