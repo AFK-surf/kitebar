@@ -720,6 +720,7 @@ test "panel model supports clip link open, calc paste, resolved shortcut target,
   k.key(ui::key_code_enter, 0) |> ignore
   debug_assert(calls.log.contains("open_path C:\\Users\\demo\\Documents") && !k.shown.get(), "Enter opens file path")
   k.shown.set(true)
+  k.set_query("C:\\Users\\demo\\Documents")
   k.run_act("reveal")
   debug_assert(calls.log.contains("reveal C:\\Users\\demo\\Documents"), "reveal still works")
 
