@@ -137,26 +137,74 @@ test "panel model filters actions independently and returns to the main query" {
   w.close()
 }
 
-test "panel model offers run as administrator for Windows apps only" {
+test "panel model offers run as administrator only for admin-capable Windows apps" {
   let win_calls = Calls::new([])
   let (wk, ww) = demo_kite(win_calls, mac=false)
-  wk.set_query("计算器")
-  let id = cur(wk)
-  debug_assert(id.starts_with("app:"), "app found")
-  let path = id.slice(4, id.length())
+  let term_path = "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+  let calc_path = "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+  let pdf_path = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Guide.lnk"
+  let exe_path = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\App.lnk"
+  wk.event(Ev::Apps(apps_entries_text([
+    ("Terminal", term_path, true),
+    ("Calculator", calc_path, false),
+    ("Guide", pdf_path, false),
+    ("App", exe_path, true),
+  ])))
+
+  // Admin-capable .lnk shows admin (with Ctrl+Shift+Enter), reveal, copy, favorite.
+  wk.set_query("App")
   wk.toggle_actions()
   let ids : Array[String] = []
-  let mut admin_title = ""
+  let mut admin_keys = ""
   for a in wk.acts() {
     ids.push(a.id)
-    if a.id == "admin" { admin_title = a.title }
+    if a.id == "admin" { admin_keys = a.keys }
   }
-  debug_assert(ids == ["default", "admin", "reveal", "copy", "favorite"], "admin right after open on Windows")
-  debug_assert(admin_title == "以管理员模式运行", "admin label")
+  debug_assert(ids == ["default", "admin", "reveal", "copy", "favorite"], "admin right after open on admin .lnk")
+  debug_assert(admin_keys == "Ctrl+Shift+Enter", "admin shortcut cap")
   wk.set_action_query("管理员")
   debug_assert(wk.acts().length() == 1 && wk.acts()[0].id == "admin", "action filter matches admin")
-  wk.run_act("admin")
-  debug_assert(win_calls.log.contains("launch_admin " + path) && !wk.shown.get(), "dispatches LaunchAdmin and dismisses")
+  wk.key(ui::key_escape, 0) |> ignore
+
+  // Admin-capable Store app (Terminal) hides both reveal and copy path, supports Ctrl+Shift+Enter directly.
+  wk.set_query("Terminal")
+  wk.toggle_actions()
+  let term_ids : Array[String] = []
+  for a in wk.acts() { term_ids.push(a.id) }
+  debug_assert(term_ids == ["default", "admin", "favorite"], "Store app hides reveal and copy path")
+  wk.key(ui::key_escape, 0) |> ignore
+  wk.key(ui::key_code_enter, ui::mod_ctrl | ui::mod_shift_key) |> ignore
+  debug_assert(win_calls.log.contains("launch_admin " + term_path) && !wk.shown.get(), "Ctrl+Shift+Enter launches admin and dismisses")
+  debug_assert(wk.settings.get().uses.length() == 1, "successful admin launch records usage")
+
+  // UAC cancel does not bump usage or notify error.
+  wk.event(Ev::LaunchedAdmin(exe_path, 2))
+  let mut notified = false
+  for entry in win_calls.log {
+    if entry.starts_with("notify ") { notified = true }
+  }
+  debug_assert(wk.settings.get().uses.length() == 1 && !notified, "UAC cancel is silent without bumping usage")
+
+  // Unsupported Store app (Calculator) and PDF .lnk hide admin and warn on Ctrl+Shift+Enter without falling back.
+  wk.summon(Page::Search)
+  wk.set_query("Calculator")
+  wk.toggle_actions()
+  let calc_ids : Array[String] = []
+  for a in wk.acts() { calc_ids.push(a.id) }
+  debug_assert(calc_ids == ["default", "favorite"], "non-admin Store app omits admin and copy")
+  wk.key(ui::key_escape, 0) |> ignore
+  wk.key(ui::key_code_enter, ui::mod_ctrl | ui::mod_shift_key) |> ignore
+  debug_assert(wk.shown.get() && wk.notice.get() == "此应用不支持以管理员模式运行", "unsupported app warns instead of normal launch")
+
+  wk.set_query("Guide")
+  wk.toggle_actions()
+  let pdf_ids : Array[String] = []
+  for a in wk.acts() { pdf_ids.push(a.id) }
+  debug_assert(pdf_ids == ["default", "reveal", "copy", "favorite"], "non-admin .lnk omits admin")
+  wk.key(ui::key_escape, 0) |> ignore
+  // Modifier+Enter never falls back to default launch on Search page.
+  wk.key(ui::key_code_enter, ui::mod_shift_key) |> ignore
+  debug_assert(wk.shown.get(), "Shift+Enter does not trigger default open")
   ww.close()
 
   let mac_calls = Calls::new([])

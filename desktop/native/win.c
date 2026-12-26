@@ -77,7 +77,15 @@ static wchar_t *trim_wide(wchar_t *s) {
   return s;
 }
 
-static char *shortcut_identity(const wchar_t *title, const wchar_t *path) {
+static int can_admin_ext(const wchar_t *target) {
+  if (!target || !*target) return 0;
+  const wchar_t *ext = PathFindExtensionW(target);
+  return !_wcsicmp(ext, L".exe") || !_wcsicmp(ext, L".bat") || !_wcsicmp(ext, L".cmd") ||
+         !_wcsicmp(ext, L".msc") || !_wcsicmp(ext, L".cpl");
+}
+
+static char *shortcut_identity(const wchar_t *title, const wchar_t *path, int *can_admin) {
+  if (can_admin) *can_admin = 0;
   if (!title || !*title || !path || _wcsicmp(PathFindExtensionW(path), L".lnk")) return NULL;
   IShellLinkW *link = NULL;
   IPersistFile *file = NULL;
@@ -89,6 +97,7 @@ static char *shortcut_identity(const wchar_t *title, const wchar_t *path) {
       SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file)) && file &&
       SUCCEEDED(IPersistFile_Load(file, path, STGM_READ)) &&
       SUCCEEDED(IShellLinkW_GetPath(link, target, MAX_PATH, NULL, 0)) && target[0]) {
+    if (can_admin) *can_admin = can_admin_ext(target);
     if (FAILED(IShellLinkW_GetArguments(link, args, 1024))) args[0] = 0;
     wchar_t *clean_args = trim_wide(args);
     wchar_t *low_title = _wcsdup(title);
@@ -116,7 +125,7 @@ static char *shortcut_identity(const wchar_t *title, const wchar_t *path) {
   return key;
 }
 
-static void add_app(AppScan *scan, const wchar_t *title, const wchar_t *path) {
+static void add_app(AppScan *scan, const wchar_t *title, const wchar_t *path, int can_admin) {
   if (!title || !*title || !path || !*path || skip_title(title)) return;
   char *name = utf8(title), *target = utf8(path), *ident = NULL;
   if (name && target) {
@@ -125,7 +134,9 @@ static void add_app(AppScan *scan, const wchar_t *title, const wchar_t *path) {
       if (!strcmp(kb_second(scan->rows, scan->slots[slot] - 1), target)) goto done;
       slot = (slot + 1) % (2 * KB_MAX_APPS);
     }
-    ident = shortcut_identity(title, path);
+    int lnk_admin = 0;
+    ident = shortcut_identity(title, path, &lnk_admin);
+    if (!_wcsicmp(PathFindExtensionW(path), L".lnk")) can_admin = lnk_admin;
     unsigned ident_slot = 0;
     if (ident) {
       ident_slot = fnv1a(ident) % (2 * KB_MAX_APPS);
@@ -134,7 +145,7 @@ static void add_app(AppScan *scan, const wchar_t *title, const wchar_t *path) {
         ident_slot = (ident_slot + 1) % (2 * KB_MAX_APPS);
       }
     }
-    if (add_row(scan->rows, name, target, 0, 0)) {
+    if (add_row(scan->rows, name, target, can_admin ? 1 : 0, 0)) {
       scan->slots[slot] = (uint16_t)kb_count(scan->rows);
       if (ident) {
         scan->ident_keys[ident_slot] = ident;
@@ -182,11 +193,26 @@ static void shortcuts(AppScan *r, const wchar_t *dir, int depth) {
                       info.szDisplayName : fd.cFileName;
       wchar_t *ext = PathFindExtensionW(name);
       if (!_wcsicmp(ext, L".lnk")) *ext = 0;
-      add_app(r, name, path);
+      add_app(r, name, path, 0);
     }
     free(path);
   } while (kb_count(r->rows) < KB_MAX_APPS && FindNextFileW(search, &fd));
   FindClose(search);
+}
+
+static int store_item_can_admin(IShellItem *item) {
+  static const PROPERTYKEY pkey_host_env = {
+      {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+      14,
+  };
+  IShellItem2 *item2 = NULL;
+  ULONG host_env = 0;
+  int ok = 0;
+  if (SUCCEEDED(IShellItem_QueryInterface(item, &IID_IShellItem2, (void **)&item2)) && item2) {
+    if (SUCCEEDED(IShellItem2_GetUInt32(item2, &pkey_host_env, &host_env)) && host_env == 2) ok = 1;
+    IShellItem2_Release(item2);
+  }
+  return ok;
 }
 
 // The AppsFolder namespace also contains classic Start menu items. Only
@@ -206,7 +232,7 @@ static void store_apps(AppScan *r) {
           wcschr(id, L'!') && !wcspbrk(id, L"\\/:") &&
           SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_NORMALDISPLAY, &name))) {
         wchar_t *path = join(L"shell:AppsFolder", id);
-        add_app(r, name, path);
+        add_app(r, name, path, store_item_can_admin(item));
         free(path);
       }
       CoTaskMemFree(id);
@@ -347,28 +373,29 @@ int kb_apps_generation(void) {
 
 static int launch_path(const char *s, int n, int admin) {
   if (!known(s, n)) return 0;
+  if (admin && !known_admin(s, n)) return 3;
   wchar_t *path = wide(s, n);
   if (!path) return 0;
   HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
   PIDLIST_ABSOLUTE pidl = NULL;
-  int ok = 0;
+  int result = 0;
   if (SUCCEEDED(SHParseDisplayName(path, NULL, &pidl, 0, NULL))) {
     SHELLEXECUTEINFOW op = {0};
     op.cbSize = sizeof(op);
-    op.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    op.fMask = (admin ? SEE_MASK_INVOKEIDLIST : SEE_MASK_IDLIST) | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
     op.lpVerb = admin ? L"runas" : NULL;
     op.lpIDList = (void *)pidl;
     op.nShow = SW_SHOWNORMAL;
-    ok = ShellExecuteExW(&op);
-    if (!ok && admin && GetLastError() == ERROR_CANCELLED) ok = 1;
+    if (ShellExecuteExW(&op)) result = 1;
+    else if (admin && GetLastError() == ERROR_CANCELLED) result = 2;
     ILFree(pidl);
   }
   if (SUCCEEDED(hr)) CoUninitialize();
   free(path);
-  return ok;
+  return result;
 }
 
-int kb_launch(const char *s, int n) { return launch_path(s, n, 0); }
+int kb_launch(const char *s, int n) { return launch_path(s, n, 0) == 1; }
 
 int kb_launch_admin(const char *s, int n) { return launch_path(s, n, 1); }
 

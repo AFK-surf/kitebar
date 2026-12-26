@@ -125,6 +125,20 @@ static int known(const char *s, int n) {
   kb_release(r);
   return found;
 }
+static int known_admin(const char *s, int n) {
+  if (!s || n <= 0 || n > 131072 || memchr(s, 0, n)) return 0;
+  lock_state();
+  Rows *r = catalogue;
+  if (r) ++r->refs;
+  unlock_state();
+  int found = 0;
+  for (int i = 0; i < kb_count(r); ++i) {
+    const char *target = kb_second(r, i);
+    if (strlen(target) == (size_t)n && !memcmp(s, target, n)) { found = kb_id(r, i) != 0; break; }
+  }
+  kb_release(r);
+  return found;
+}
 
 // One platform representation per slot. The text representation stays in
 // native encoding, independent of the bounded UTF-8 string used for search.

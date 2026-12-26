@@ -81,6 +81,8 @@ pub enum Ev {
   /// An app's icon, its PNG in base64 (bytes are not handed between threads).
   Icon(String, String)
   Launched(String, Bool)
+  /// Result of launching an app as administrator: `(path, status)` (0=failed, 1=ok, 2=cancelled, 3=unsupported).
+  LaunchedAdmin(String, Int)
   ClipImageOpened(Bool)
   SystemAction(String, Bool)
   Saved(Bool)
@@ -91,7 +93,7 @@ pub enum Ev {
   UpdateTick(String)
 }
 
-/// Apps as one text (immutable across threads): `title \t path` a line, neither holding a tab or a line break.
+/// Apps as one text (immutable across threads): `title \t path [\t 0|1]` a line, none holding a tab or line break.
 pub fn apps_text(apps : Array[(String, String)]) -> String {
   let sb = StringBuilder::new()
   for a in apps {
@@ -107,12 +109,38 @@ pub fn apps_text(apps : Array[(String, String)]) -> String {
   sb.to_string()
 }
 
+pub fn apps_entries_text(apps : Array[(String, String, Bool)]) -> String {
+  let sb = StringBuilder::new()
+  for a in apps {
+    let (title, path, can_admin) = a
+    if title.contains("\t") || title.contains("\n") || path.contains("\t") || path.contains("\n") {
+      continue
+    }
+    sb.write_string(title)
+    sb.write_string("\t")
+    sb.write_string(path)
+    sb.write_string(if can_admin { "\t1\n" } else { "\t0\n" })
+  }
+  sb.to_string()
+}
+
 pub fn apps_of_text(text : String) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
   for line in text.split("\n") {
     let parts = line.split("\t")
-    if parts.length() == 2 && parts[0] != "" && parts[1] != "" {
+    if (parts.length() == 2 || parts.length() == 3) && parts[0] != "" && parts[1] != "" {
       out.push((parts[0], parts[1]))
+    }
+  }
+  out
+}
+
+pub fn apps_admin_of_text(text : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  for line in text.split("\n") {
+    let parts = line.split("\t")
+    if parts.length() == 3 && parts[0] != "" && parts[1] != "" && parts[2] == "1" {
+      out.set(parts[1], true)
     }
   }
   out
@@ -340,11 +368,11 @@ pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -
     Cmd::SaveSettings(text) => emit(Ev::Saved(save_settings_db(world, data_root, text)))
     Cmd::RecordUse(id, count, last_seq, seq) => emit(Ev::Saved(record_use_db(world, data_root, id, count, last_seq, seq)))
     Cmd::LoadApps => {
-      let apps : Array[(String, String)] = []
+      let apps : Array[(String, String, Bool)] = []
       for a in desktop::applications() {
-        apps.push((a.title, a.path))
+        apps.push((a.title, a.path, a.can_admin))
       }
-      emit(Ev::Apps(apps_text(apps)))
+      emit(Ev::Apps(apps_entries_text(apps)))
     }
     Cmd::Icon(path) => {
       let png = desktop::icon(path)
@@ -354,7 +382,7 @@ pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -
     }
     Cmd::SystemAction(action, message) => emit(Ev::SystemAction(message, desktop::system_action(action)))
     Cmd::Launch(path) => emit(Ev::Launched(path, desktop::launch(path)))
-    Cmd::LaunchAdmin(path) => emit(Ev::Launched(path, desktop::launch_admin(path)))
+    Cmd::LaunchAdmin(path) => emit(Ev::LaunchedAdmin(path, desktop::launch_admin(path)))
     Cmd::OpenClipImage(id) => emit(Ev::ClipImageOpened(desktop::open_clip_image(id)))
     Cmd::Wait(ms, tag) => {
       sleep_ms(world, ms)

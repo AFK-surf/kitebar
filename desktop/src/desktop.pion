@@ -1,6 +1,7 @@
 pub struct App {
   pub title : String
   pub path : String
+  pub can_admin : Bool
 }
 
 pub struct Clip {
@@ -71,7 +72,11 @@ pub fn applications() -> Array[App] {
     let rows = native_apps()
     let result : Array[App] = []
     for i in 0..<count(rows) {
-      result.push(App::{ title: cstr_to_str(first(rows, i)), path: cstr_to_str(second(rows, i)) })
+      result.push(App::{
+        title: cstr_to_str(first(rows, i)),
+        path: cstr_to_str(second(rows, i)),
+        can_admin: clip_id(rows, i) != 0,
+      })
     }
     release(rows)
     result
@@ -83,9 +88,10 @@ pub fn launch(path : String) -> Bool {
   unsafe { native_launch(bytes_data_ptr(b), b.length()) != 0 }
 }
 
-pub fn launch_admin(path : String) -> Bool {
+/// Returns 0 = failed, 1 = launched, 2 = user cancelled UAC, 3 = unsupported.
+pub fn launch_admin(path : String) -> Int {
   let b = path.to_bytes()
-  unsafe { native_launch_admin(bytes_data_ptr(b), b.length()) != 0 }
+  unsafe { native_launch_admin(bytes_data_ptr(b), b.length()) }
 }
 
 pub fn icon(path : String) -> Bytes {
