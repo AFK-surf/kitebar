@@ -1721,6 +1721,11 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
     match act {
       "reveal" => self.reveal(path)
       "copy" => self.copy_text(path, "已复制路径")
+      "admin" => {
+        self.used(r.id)
+        (self.send)(Cmd::LaunchAdmin(path))
+        self.dismiss()
+      }
       _ => {
         self.used(r.id)
         (self.send)(Cmd::Launch(path))
@@ -2632,6 +2637,9 @@ fn row_actions_of(
       match r.kind {
         "app" => {
           let out = [Act::{ id: "default", title: "打开", keys: enter, icon: "arrow-up-right", danger: false }]
+          if !mac {
+            out.push(Act::{ id: "admin", title: "以管理员模式运行", keys: "", icon: "shield", danger: false })
+          }
           if !r.id.starts_with("app:shell:") {
             out.push(Act::{ id: "reveal", title: reveal, keys: "", icon: "folder", danger: false })
           }

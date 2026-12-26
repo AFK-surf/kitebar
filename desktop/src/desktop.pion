@@ -22,6 +22,7 @@ extern "C" fn clip_id(rows : Ptr, i : Int) -> Int = "kb_id"
 extern "C" fn has_image(rows : Ptr, i : Int) -> Int = "kb_image"
 extern "C" fn release(rows : Ptr) -> Unit = "kb_release"
 extern "C" fn native_launch(data : Ptr, n : Int) -> Int = "kb_launch"
+extern "C" fn native_launch_admin(data : Ptr, n : Int) -> Int = "kb_launch_admin"
 extern "C" fn native_icon(data : Ptr, n : Int) -> Ptr = "kb_icon"
 extern "C" fn native_preview(id : Int) -> Ptr = "kb_preview"
 extern "C" fn size(p : Ptr) -> Int = "kb_size"
@@ -80,6 +81,11 @@ pub fn applications() -> Array[App] {
 pub fn launch(path : String) -> Bool {
   let b = path.to_bytes()
   unsafe { native_launch(bytes_data_ptr(b), b.length()) != 0 }
+}
+
+pub fn launch_admin(path : String) -> Bool {
+  let b = path.to_bytes()
+  unsafe { native_launch_admin(bytes_data_ptr(b), b.length()) != 0 }
 }
 
 pub fn icon(path : String) -> Bytes {

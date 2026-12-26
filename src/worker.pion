@@ -42,6 +42,7 @@ pub enum Cmd {
   LoadApps
   Icon(String)
   Launch(String)
+  LaunchAdmin(String)
   OpenClipImage(Int)
   SystemAction(String, String)
   /// Paste retries and smoke steps wake the host even when all windows are hidden.
@@ -353,6 +354,7 @@ pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -
     }
     Cmd::SystemAction(action, message) => emit(Ev::SystemAction(message, desktop::system_action(action)))
     Cmd::Launch(path) => emit(Ev::Launched(path, desktop::launch(path)))
+    Cmd::LaunchAdmin(path) => emit(Ev::Launched(path, desktop::launch_admin(path)))
     Cmd::OpenClipImage(id) => emit(Ev::ClipImageOpened(desktop::open_clip_image(id)))
     Cmd::Wait(ms, tag) => {
       sleep_ms(world, ms)
