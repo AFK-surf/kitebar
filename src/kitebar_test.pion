@@ -889,36 +889,61 @@ test "paste toast restarts on repeat and hides once after fading" {
   t.dispose()
 }
 
-fn assert_panel_surface(t : ui::Tester, color : Int64, gradient : Bool) -> Unit {
+fn assert_panel_surface(t : ui::Tester, color : Int64, gradient : Bool, shadow~ : Bool = false) -> Unit {
   let mut surface = false
   for rect in t.drawn_rect_corners() {
     if rect.2 == panel_w && rect.3 == panel_h && rect.4 == color {
       let r = panel_radius.to_double()
       debug_assert(rect.5 == (r, r, r, r), "panel keeps its corners")
+      if shadow {
+        debug_assert(rect.0 == panel_shadow_pad_l && rect.1 == panel_shadow_pad_t, "shadowed panel sits inside halo padding")
+      }
       surface = true
     }
   }
   debug_assert(surface, "panel ground \{color}")
   let mut shaded = false
+  let mut outside_shadows = 0
   for inst in t.drawn_instances() {
     if inst[5] == 16.0 && inst[2] == panel_w - 2.0 && inst[3] == panel_h - 2.0 { shaded = true }
+    if inst[5] == 2.0 && inst[2] == panel_w && inst[3] == panel_h && inst[12] == 1.0 { outside_shadows += 1 }
   }
   debug_assert(shaded == gradient, "only the dark Windows fallback is shaded")
+  debug_assert(outside_shadows == (if shadow { 2 } else { 0 }), "panel outer shadow layers: got \{outside_shadows}")
+}
+
+fn hit_rects_contain(rects : Array[(Double, Double, Double, Double)], x : Double, y : Double) -> Bool {
+  for rect in rects {
+    if x >= rect.0 && x < rect.0 + rect.2 && y >= rect.1 && y < rect.1 + rect.3 {
+      return true
+    }
+  }
+  false
 }
 
 test "panel backdrop keeps opaque defaults and selects a tint only for Acrylic" {
   let spec = panel_spec()
-  for key in ["\"panel\":true", "\"borderless\":true", "\"clear\":true", "\"cornerRadius\":12", "\"keepWarm\":true", "\"visible\":false"] {
+  for key in ["\"panel\":true", "\"borderless\":true", "\"clear\":true", "\"keepWarm\":true", "\"visible\":false"] {
     debug_assert(spec.contains(key), "the panel window asks Invar for " + key)
   }
-  debug_assert(panel_radius == 12 && !spec.contains("acrylic") && !spec.contains("\"clear\":false"), "one spec for every material")
+  debug_assert(panel_radius == 12 && !spec.contains("cornerRadius") && !spec.contains("acrylic") && !spec.contains("\"clear\":false"), "one clean clear spec without outer corner clip")
   match codec::parse_json(spec) {
     Ok(codec::Json::Object(o)) => {
-      debug_assert(o.get("cornerRadius") is Some(codec::Json::Number(r, _)) && r == 12.0, "the radius is a number in points")
+      debug_assert(o.get("cornerRadius") is Option::None, "shadow-padded outer window omits cornerRadius")
+      debug_assert(o.get("w") is Some(codec::Json::Number(w, _)) && w == panel_win_w, "the window width includes shadow halo")
+      debug_assert(o.get("h") is Some(codec::Json::Number(h, _)) && h == panel_win_h, "the window height includes shadow halo")
       debug_assert(o.get("keepWarm") is Some(codec::Json::True), "hidden panels keep their surfaces")
     }
     _ => panic("the panel spec is a JSON object")
   }
+  let hits = panel_hit_rects()
+  debug_assert(!hit_rects_contain(hits, panel_shadow_pad_l - 1.0, panel_shadow_pad_t + 40.0), "left shadow halo clicks through")
+  debug_assert(!hit_rects_contain(hits, panel_shadow_pad_l + 40.0, panel_shadow_pad_t - 1.0), "top shadow halo clicks through")
+  debug_assert(!hit_rects_contain(hits, panel_shadow_pad_l + panel_w + 1.0, panel_shadow_pad_t + 40.0), "right shadow halo clicks through")
+  debug_assert(!hit_rects_contain(hits, panel_shadow_pad_l + 40.0, panel_shadow_pad_t + panel_h + 1.0), "bottom shadow halo clicks through")
+  debug_assert(!hit_rects_contain(hits, panel_shadow_pad_l + 0.5, panel_shadow_pad_t + 0.5), "outer rounded corner tip clicks through")
+  debug_assert(hit_rects_contain(hits, panel_shadow_pad_l + 14.0, panel_shadow_pad_t + 14.0), "inside rounded corner hits panel")
+  debug_assert(hit_rects_contain(hits, panel_shadow_pad_l + panel_w / 2.0, panel_shadow_pad_t + panel_h / 2.0), "card center hits panel")
   debug_assert(panel_ground(false, false, false) == 0xFAFAFAFFL && panel_ground(false, true, false) == 0x191919FFL, "opaque fallback")
   debug_assert(panel_ground(false, true, true) == 0x171717B8L && panel_ground(false, false, true) == 0xFAFAFAD9L, "live tint")
   for mac in [true, false] {
@@ -927,7 +952,7 @@ test "panel backdrop keeps opaque defaults and selects a tint only for Acrylic" 
     t.set_window_backdrop_supported(true)
     t.frame(ms=16.0)
     debug_assert(panel_acrylic_supported() == !mac, "only Windows opts in")
-    debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "offscreen tree never sets a backdrop")
+    debug_assert(t.window_backdrop_rect() is Option::None, "offscreen tree never sets a backdrop rect")
     assert_panel_surface(t, if mac { 0x202020FFL } else { 0x191919FFL }, !mac)
     w.close()
     t.dispose()
@@ -944,35 +969,48 @@ test "panel backdrop keeps opaque defaults and selects a tint only for Acrylic" 
   })
   let wid = ui::window_open_here(panel_spec())
   t.in_window(wid, fn() { debug_assert(wid > 0 && hostapi::window_current() == wid, "panel is current") })
-  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "construction never sets the material")
+  debug_assert(t.window_backdrop_rect() is Option::None, "construction never sets the material")
   t.dispose()
 }
 
-// Count the panel's requests and refuse them when asked to.
-fn watch_backdrop(wid : Int, refuse : Bool, calls : Array[Int]) -> () -> Unit {
+// Count the panel's clipped backdrop rect requests and refuse them when asked to.
+fn watch_backdrop(
+  wid : Int,
+  refuse : Bool,
+  calls : Array[Int],
+  rects : Array[(Double, Double, Double, Double, Double)],
+) -> () -> Unit {
   let host = hostapi::host()
-  let set = host.set_window_backdrop
-  host.set_window_backdrop = Some(fn(kind : Int) {
+  let set_rect = host.set_window_backdrop_rect
+  host.set_window_backdrop_rect = Some(fn(x : Double, y : Double, w : Double, h : Double, r : Double) {
     calls.push(hostapi::window_current())
-    debug_assert(ui::current_window_id() == wid && kind == hostapi::WindowBackdrop::Acrylic.to_code(), "only the panel requests Acrylic")
-    match set {
-      Some(f) => !refuse && f(kind)
+    debug_assert(ui::current_window_id() == wid && hostapi::window_current() == wid, "only the panel clips its backdrop rect")
+    rects.push((x, y, w, h, r))
+    match set_rect {
+      Some(f) => !refuse && f(x, y, w, h, r)
       None => false
     }
   })
-  fn() { host.set_window_backdrop = set }
+  fn() { host.set_window_backdrop_rect = set_rect }
 }
 
-fn assert_panel_preferences(t : ui::Tester, wid : Int, calls : Array[Int], dark : Bool) -> Unit {
+fn assert_panel_preferences(
+  t : ui::Tester,
+  wid : Int,
+  calls : Array[Int],
+  expected_rect : (Double, Double, Double, Double, Double),
+  dark : Bool,
+) -> Unit {
   let solid = if dark { 0x191919FFL } else { 0xFAFAFAFFL }
   let tint = if dark { 0x171717B8L } else { 0xFAFAFAD9L }
   let toggle = fn(change : (Bool) -> Unit) {
     for on in [true, false] {
       change(on)
       t.frame(ms=16.0)
-      t.in_window(wid, fn() { assert_panel_surface(t, if on { solid } else { tint }, on && dark) })
+      t.in_window(wid, fn() { assert_panel_surface(t, if on { solid } else { tint }, on && dark, shadow=true) })
       debug_assert(calls == [wid], "preference changes never request the material again")
-      debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::Acrylic, "the panel keeps its material")
+      debug_assert(t.window_backdrop_rect(wid=wid) == Some(expected_rect), "the panel keeps its clipped backdrop rect")
+      debug_assert(t.window_backdrop_rect() is Option::None, "window 0 keeps no backdrop rect")
     }
   }
   toggle(fn(on : Bool) { t.set_reduce_transparency(on) })
@@ -983,6 +1021,7 @@ fn assert_panel_preferences(t : ui::Tester, wid : Int, calls : Array[Int], dark 
 }
 
 test "panel backdrop applies on the panel's first frame alone and rechecks support" {
+  let card_rect = (panel_shadow_pad_l, panel_shadow_pad_t, panel_w, panel_h, panel_radius.to_double())
   for mode in ["lost support", "rejected", "enabled", "clear", "gained support"] {
     let supported = mode != "lost support" && mode != "clear"
     let enabled = mode == "enabled" || mode == "gained support"
@@ -994,40 +1033,50 @@ test "panel backdrop applies on the panel's first frame alone and rechecks suppo
     t.set_window_backdrop_supported(mode != "clear" && mode != "gained support")
     let wid = ui::window_open_here(panel_spec())
     let calls : Array[Int] = []
-    let restore = watch_backdrop(wid, mode == "rejected", calls)
+    let rects : Array[(Double, Double, Double, Double, Double)] = []
+    let restore = watch_backdrop(wid, mode == "rejected", calls, rects)
     // Build the panel tree while the native window is still the first.
     ui::as_window(wid, fn() { debug_assert(wid > 0 && hostapi::window_current() == 0, "different windows") })
-    debug_assert(calls.is_empty() && t.window_backdrop() == hostapi::WindowBackdrop::None, "never set the first window")
-    t.set_window_beside_size(wid, panel_w, panel_h)
+    debug_assert(calls.is_empty() && rects.is_empty() && t.window_backdrop_rect() is Option::None, "never set the first window")
+    t.set_window_beside_size(wid, panel_win_w, panel_win_h)
     t.set_window_backdrop_supported(supported)
     t.frame(ms=16.0)
-    let expected = if enabled { hostapi::WindowBackdrop::Acrylic } else { hostapi::WindowBackdrop::None }
+    let expected = if enabled { Some(card_rect) } else { Option::None }
     let requested : Array[Int] = if supported { [wid] } else { [] }
-    debug_assert(t.window_backdrop() == expected, "check support on the first panel frame: " + mode)
+    let expected_rects : Array[(Double, Double, Double, Double, Double)] = if supported { [card_rect] } else { [] }
+    debug_assert(t.window_backdrop_rect(wid=wid) == expected, "check support on the first panel frame: " + mode)
+    debug_assert(t.window_backdrop_rect() is Option::None, "window 0 stays untouched: " + mode)
+    debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "window-wide backdrop stays unset")
     debug_assert(calls == requested, "request once, only in an eligible window: " + mode)
+    debug_assert(rects == expected_rects, "clip backdrop to rounded card: " + mode)
+    debug_assert(t.window_hit_rects(wid) == panel_hit_rects(), "panel window declares rounded card hit rects")
     t.in_window(wid, fn() {
-      assert_panel_surface(t, if enabled { 0x171717B8L } else { 0x191919FFL }, !enabled)
+      assert_panel_surface(t, if enabled { 0x171717B8L } else { 0x191919FFL }, !enabled, shadow=true)
+      t.assert_shadow_clip(sigma=3.0, include_viewport=true, label="panel-shadow-dark-" + mode)
       k.field.focus()
     })
-    if enabled { assert_panel_preferences(t, wid, calls, true) }
+    if enabled { assert_panel_preferences(t, wid, calls, card_rect, true) }
     t.in_window(wid, fn() { t.type_text("计算") })
     t.set_dark(false)
     t.frame(ms=16.0)
     t.in_window(wid, fn() {
-      assert_panel_surface(t, if enabled { 0xFAFAFAD9L } else { 0xFAFAFAFFL }, false)
+      assert_panel_surface(t, if enabled { 0xFAFAFAD9L } else { 0xFAFAFAFFL }, false, shadow=true)
+      t.assert_shadow_clip(sigma=3.0, include_viewport=true, label="panel-shadow-light-" + mode)
     })
-    if enabled { assert_panel_preferences(t, wid, calls, false) }
+    if enabled { assert_panel_preferences(t, wid, calls, card_rect, false) }
     // Support arriving later never makes a refused or skipped panel ask again.
     t.set_window_backdrop_supported(true)
     t.frame(ms=16.0)
     t.in_window(wid, fn() {
-      assert_panel_surface(t, if enabled { 0xFAFAFAD9L } else { 0xFAFAFAFFL }, false)
+      assert_panel_surface(t, if enabled { 0xFAFAFAD9L } else { 0xFAFAFAFFL }, false, shadow=true)
       debug_assert(k.field.focused() && k.query.get() == "计算" && cur(k, title=true) == "计算器", "theme preserves focus and results")
       t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
       debug_assert(k.actions_open.get(), "shortcut still works")
     })
-    debug_assert(t.window_backdrop() == expected, "theme changes do not reapply the backdrop")
+    debug_assert(t.window_backdrop_rect(wid=wid) == expected, "theme changes do not reapply the backdrop")
+    debug_assert(t.window_backdrop_rect() is Option::None, "window 0 stays untouched across theme changes")
     debug_assert(calls == requested, "request once, only in an eligible window")
+    debug_assert(rects == expected_rects, "theme changes do not reapply the backdrop rect")
     restore()
     w.close()
     t.dispose()
@@ -1041,14 +1090,15 @@ test "panel backdrop never touches a toast or a panel closed before its first fr
   t.set_window_backdrop_supported(true)
   let wid = ui::window_open_here(panel_spec())
   let calls : Array[Int] = []
-  let restore = watch_backdrop(wid, false, calls)
+  let rects : Array[(Double, Double, Double, Double, Double)] = []
+  let restore = watch_backdrop(wid, false, calls, rects)
   t.in_window(wid, fn() { debug_assert(hostapi::window_current() == wid, "panel is current during construction") })
-  debug_assert(calls.is_empty() && t.window_backdrop() == hostapi::WindowBackdrop::None, "construction never sets the material")
+  debug_assert(calls.is_empty() && rects.is_empty() && t.window_backdrop_rect() is Option::None, "construction never sets the material")
   ui::window_close_here(wid)
   let toast = ui::window_open_here(toast_spec)
   t.frame(ms=16.0)
   t.frame(ms=16.0)
-  debug_assert(toast > 0 && calls.is_empty() && t.window_backdrop() == hostapi::WindowBackdrop::None, "no stale request")
+  debug_assert(toast > 0 && calls.is_empty() && rects.is_empty() && t.window_backdrop_rect() is Option::None, "no stale request")
   restore()
   w.close()
   t.dispose()
