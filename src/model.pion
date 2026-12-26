@@ -221,6 +221,8 @@ pub struct Kite {
   type_choices : signals::Computed[Array[String]]
   /// The selected row's actions that match the action menu's query.
   acts_list : signals::Computed[Array[Act]]
+  /// The page menu's actions (clipboard pause/clear + clear confirmation).
+  page_menu_list : signals::Computed[Array[Act]]
   /// What Enter does now, said at the foot ("" nothing).
   primary_label : signals::Computed[String]
   /// Whether the foot shows the actions hint.
@@ -376,6 +378,22 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     },
     same=fn(a, b) { a == b },
   )
+  let page_menu_list = signals::computed_by(
+    fn(_old) {
+      let s = settings.get()
+      let has_unpinned = if persistent_clips {
+        let mut any = false
+        for rec in clip_records.get() {
+          if !rec.pinned { any = true; break }
+        }
+        any
+      } else {
+        clips.get().length() > 0
+      }
+      page_menu_acts_of(page.get(), s.clip_on, watching.get(), clip_clear_confirm.get(), has_unpinned)
+    },
+    same=fn(a, b) { a == b },
+  )
   let action_sel = signals::computed_by(
     fn(_old) {
       let acts = acts_list.get()
@@ -478,6 +496,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     fav_count,
     type_choices,
     acts_list,
+    page_menu_list,
     primary_label,
     actions_shown,
   }
@@ -2698,22 +2717,31 @@ pub fn Kite::has_unpinned_clips(self : Kite) -> Bool {
   }
 }
 
-pub fn Kite::page_menu_acts(self : Kite) -> Array[Act] {
-  if self.page.get() != Page::Clips || !self.settings.get().clip_on { return [] }
-  if self.clip_clear_confirm.get() {
+fn page_menu_acts_of(
+  page : Page,
+  clip_on : Bool,
+  watching : Bool,
+  clear_confirm : Bool,
+  has_unpinned : Bool,
+) -> Array[Act] {
+  if page != Page::Clips || !clip_on { return [] }
+  if clear_confirm {
     return [
       make_act("cancel-clear", "取消", "close"),
       make_act("confirm-clear", "确认清空", "eraser", danger=true),
     ]
   }
-  let watching = self.watching.get()
   let out = [
     make_act("pause", if watching { "暂停记录" } else { "继续记录" }, if watching { "pause" } else { "play" }, keywords=["pause", "resume"]),
   ]
-  if self.has_unpinned_clips() {
+  if has_unpinned {
     out.push(make_act("clear", "清空未置顶历史…", "eraser", danger=true, keywords=["clear"]))
   }
   out
+}
+
+pub fn Kite::page_menu_acts(self : Kite) -> Array[Act] {
+  self.page_menu_list.get()
 }
 
 pub fn Kite::toggle_page_menu(self : Kite) -> Unit {

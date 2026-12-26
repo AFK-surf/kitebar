@@ -1014,13 +1014,13 @@ fn clip_page_menu(layer : view::View, k : Kite) -> Unit {
       prompt.padding((8.0, 6.0, 8.0, 6.0))
       prompt.box(fn(w : view::View) {
         w.words("将删除所有未置顶记录，保留置顶条目", look=look(12.0, weight=500))
-          .wraps(true).ink(fn() { pal().muted })
+          .wraps(Some(232.0)).ink(fn() { pal().muted })
       })
     }, at_once=true)
     m.each(
       fn() {
         let out : Array[(Int, Act)] = []
-        let acts = k.page_menu_acts()
+        let acts = k.page_menu_list.get()
         for i in 0..<acts.length() {
           out.push((i, acts[i]))
         }
@@ -1031,7 +1031,7 @@ fn clip_page_menu(layer : view::View, k : Kite) -> Unit {
         group.rigid()
         group.show(fn() {
           let i = e.get().0
-          let acts = k.page_menu_acts()
+          let acts = k.page_menu_list.get()
           !k.clip_clear_confirm.get() && i > 0 && i < acts.length() && acts[i].danger && !acts[i-1].danger
         }, fn(sep : view::View) {
           sep.height(13.0).lies_along(view::Lies::Middle)
