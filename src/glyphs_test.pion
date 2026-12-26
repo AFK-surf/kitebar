@@ -3,22 +3,19 @@ import "svg"
 import "ui"
 import "view"
 
-test "brand mark keeps the command cutout visible at small sizes" {
-  for side in [15, 45, 54, 66] {
+test "brand mark keeps both diagonal gaps visible at small sizes" {
+  for side in [15, 18, 22, 30, 36, 44, 45, 54, 66] {
     guard svg::rasterize_premul(brand_svg.to_bytes(), side) is Some((w, h, rgba)) else {
       debug_assert(false, "unable to rasterize the K")
       return
     }
     debug_assert(w == side && h == side, "square mark")
-    // Sample the stem, the cutout's tip and the solid bridge to its right.
+    // Sample all three panels and the two gaps in the 100-unit SVG viewBox.
     let alpha = fn(x : Int, y : Int) {
-      rgba[((y * h / 564) * w + x * w / 564) * 4 + 3].to_int()
+      rgba[((y * h / 100) * w + x * w / 100) * 4 + 3].to_int()
     }
-    debug_assert(alpha(100, 282) > 220 && alpha(330, 282) > 220, "K stem and bridge at \{side}px")
-    debug_assert(alpha(250, 282) < 100 && alpha(450, 282) < 100, "command tip and K notch at \{side}px")
-    if side >= 45 {
-      debug_assert(alpha(190, 220) < 64 && alpha(190, 344) < 64, "both arms of the chevron")
-    }
+    debug_assert(alpha(20, 25) > 220 && alpha(47, 47) > 220 && alpha(65, 79) > 220, "solid panels at \{side}px")
+    debug_assert(alpha(37, 37) < 64 && alpha(57, 57) < 64, "clear gaps at \{side}px")
   }
 }
 

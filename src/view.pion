@@ -208,9 +208,8 @@ fn symbol_tile(parent : view::View, icon : String, size : Double, glyph : Double
   }) |> ignore
 }
 
-// The K from packaging/Kitebar.svg with its command chevron cut out.
-// Keep the rounded tips inside the right edge at small sizes.
-let brand_svg : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"244 230 564 564\"><path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M258 324C258 290 278 270 312 270H396Q436 270 436 310V360Q436 378 448 366L520 292Q542 270 571 270H779C801 270 809 288 794 303L627 484C611 500 611 524 627 540L794 721C809 736 801 754 779 754H571Q542 754 520 732L448 658Q436 646 436 664V714Q436 754 396 754H312C278 754 258 734 258 700Z M458 512L407 468C379 444 415 399 445 424L523 488C539 501 539 523 523 536L445 600C415 625 379 580 407 556Z\"/></svg>"
+// Same three panels as packaging/Kitebar.svg, in a single theme-tinted path.
+let brand_svg : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path fill=\"currentColor\" d=\"M9 22Q9 9 22 9H30Q34 9 34 13V34L9 59Z M9 80Q9 72 15 66L66 15Q72 9 81 9H91Q99 9 93 15L18 90Q9 98 9 88Z M43 77L61 59L88 86Q94 92 86 92H65Q58 92 53 87Z\"/></svg>"
 
 fn brand_mark(parent : view::View, size : Double, mono~ : Bool = false) -> Unit {
   ui_svg::SvgIcon(parent, xml=brand_svg, size=size, color_by=fn() {
