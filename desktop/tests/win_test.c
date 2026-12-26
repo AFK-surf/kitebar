@@ -798,7 +798,7 @@ int main(void) {
       } else {
         fprintf(stderr, "Windows WinRT OCR returned empty (step=%d status=%d hr=0x%08lx)\n",
                 ocr_diag_step, (int)ocr_diag_status, (unsigned long)ocr_diag_hr);
-        assert(ocr_diag_step == 4 || (ocr_diag_step == 12 && ocr_diag_status == 3));
+        assert(ocr_diag_step == 4);
       }
     }
     puts("timestamp formatter, known folder paths, put_text guard, handoff ticket, OCR and unknown system action passed");

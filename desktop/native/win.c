@@ -1720,12 +1720,12 @@ static Blob *ocr_clip(Clip *c) {
 
   int32_t status = 0;
   ocr_diag_step = 12;
-  for (int tries = 0; tries < 1000; ++tries) {
+  for (int tries = 0; tries < 2500; ++tries) {
     if (FAILED(ocr_diag_hr = (*(KbAsyncInfoVtbl **)async_info)->get_Status(async_info, &status)) || status != 0) break;
-    Sleep(5);
+    SleepEx(2, FALSE);
   }
   ocr_diag_status = status;
-  if (status != 1) {
+  if (SUCCEEDED(ocr_diag_hr) && status != 1) {
     HRESULT err_hr = S_OK;
     if (SUCCEEDED((*(KbAsyncInfoVtbl **)async_info)->get_ErrorCode(async_info, &err_hr))) ocr_diag_hr = err_hr;
   }
