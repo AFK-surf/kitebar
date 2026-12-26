@@ -1500,6 +1500,9 @@ static IWICBitmapFrameDecode *decode_clip_for_ocr(IWICImagingFactory *wic, Clip 
   return NULL;
 }
 
+static int ocr_diag_step;
+static HRESULT ocr_diag_hr;
+
 static Blob *ocr_clip(Clip *c) {
   static const IID iid_buf_factory = {0x71AF914D, 0xC10F, 0x484B, {0xBC,0x50,0x14,0xBC,0x62,0x3B,0x3A,0x27}};
   static const IID iid_buf_bytes   = {0x905A0FEF, 0xBC53, 0x11DF, {0x8C,0x49,0x00,0x1E,0x4F,0xC6,0x86,0xDA}};
@@ -1507,9 +1510,11 @@ static Blob *ocr_clip(Clip *c) {
   static const IID iid_ocr_statics = {0x5BFFA85A, 0x3384, 0x3540, {0x99,0x40,0x69,0x91,0x20,0xD4,0x28,0xA8}};
   static const IID iid_async_info  = {0x00000036, 0x0000, 0x0000, {0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
 
+  ocr_diag_step = 0;
+  ocr_diag_hr = S_OK;
   if (!c) return NULL;
   HMODULE combase = LoadLibraryW(L"combase.dll");
-  if (!combase) return NULL;
+  if (!combase) { ocr_diag_step = 1; return NULL; }
   KbRoInitFn ro_init = (KbRoInitFn)(void *)GetProcAddress(combase, "RoInitialize");
   KbRoUninitFn ro_uninit = (KbRoUninitFn)(void *)GetProcAddress(combase, "RoUninitialize");
   KbRoGetFactoryFn ro_factory = (KbRoGetFactoryFn)(void *)GetProcAddress(combase, "RoGetActivationFactory");
@@ -1517,6 +1522,7 @@ static Blob *ocr_clip(Clip *c) {
   KbWinStrRawFn str_raw = (KbWinStrRawFn)(void *)GetProcAddress(combase, "WindowsGetStringRawBuffer");
   KbWinStrDelFn str_del = (KbWinStrDelFn)(void *)GetProcAddress(combase, "WindowsDeleteString");
   if (!ro_init || !ro_uninit || !ro_factory || !str_ref || !str_raw || !str_del) {
+    ocr_diag_step = 2;
     FreeLibrary(combase);
     return NULL;
   }
@@ -1535,17 +1541,19 @@ static Blob *ocr_clip(Clip *c) {
 
   KbHStringHeader hdr;
   KbHString hname = NULL;
-  if (FAILED(str_ref(L"Windows.Media.Ocr.OcrEngine", 27, &hdr, &hname)) ||
-      FAILED(ro_factory(hname, &iid_ocr_statics, &ocr_statics)) || !ocr_statics) goto cleanup;
+  ocr_diag_step = 3;
+  if (FAILED(ocr_diag_hr = str_ref(L"Windows.Media.Ocr.OcrEngine", 27, &hdr, &hname)) ||
+      FAILED(ocr_diag_hr = ro_factory(hname, &iid_ocr_statics, &ocr_statics)) || !ocr_statics) goto cleanup;
 
   UINT32 max_dim = 2048;
   (*(KbOcrStaticsVtbl **)ocr_statics)->get_MaxImageDimension(ocr_statics, &max_dim);
   if (max_dim == 0 || max_dim > 2048) max_dim = 2048;
 
-  (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromUserProfileLanguages(ocr_statics, &engine);
+  ocr_diag_step = 4;
+  ocr_diag_hr = (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromUserProfileLanguages(ocr_statics, &engine);
   if (!engine) {
     void *langs = NULL;
-    if (SUCCEEDED((*(KbOcrStaticsVtbl **)ocr_statics)->get_AvailableRecognizerLanguages(ocr_statics, &langs)) && langs) {
+    if (SUCCEEDED(ocr_diag_hr = (*(KbOcrStaticsVtbl **)ocr_statics)->get_AvailableRecognizerLanguages(ocr_statics, &langs)) && langs) {
       UINT32 nlangs = 0;
       if (SUCCEEDED((*(KbVecViewVtbl **)langs)->get_Size(langs, &nlangs))) {
         for (UINT32 i = 0; i < nlangs && !engine; ++i) {
@@ -1561,12 +1569,15 @@ static Blob *ocr_clip(Clip *c) {
   }
   if (!engine) goto cleanup;
 
+  ocr_diag_step = 5;
   wic = factory();
+  int from_png = c->parts[KB_FMT_PNG] != NULL || (!c->parts[KB_FMT_BITMAP] && c->thumb != NULL);
   frame = decode_clip_for_ocr(wic, c);
   if (!frame) goto cleanup;
 
   UINT w = 0, h = 0;
-  if (FAILED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) || !w || !h) goto cleanup;
+  ocr_diag_step = 6;
+  if (FAILED(ocr_diag_hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h)) || !w || !h) goto cleanup;
   IWICBitmapSource *src = (IWICBitmapSource *)frame;
   UINT tw = w, th = h;
   if (w > max_dim || h > max_dim) {
@@ -1574,42 +1585,65 @@ static Blob *ocr_clip(Clip *c) {
     else { th = max_dim; tw = (UINT)(((uint64_t)w * max_dim + h / 2) / h); }
     if (!tw) tw = 1;
     if (!th) th = 1;
-    if (FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &scaler)) ||
-        FAILED(IWICBitmapScaler_Initialize(scaler, src, tw, th, WICBitmapInterpolationModeFant))) goto cleanup;
+    if (FAILED(ocr_diag_hr = IWICImagingFactory_CreateBitmapScaler(wic, &scaler)) ||
+        FAILED(ocr_diag_hr = IWICBitmapScaler_Initialize(scaler, src, tw, th, WICBitmapInterpolationModeFant))) goto cleanup;
     src = (IWICBitmapSource *)scaler;
   }
-  if (FAILED(IWICImagingFactory_CreateFormatConverter(wic, &conv)) ||
-      FAILED(IWICFormatConverter_Initialize(conv, src, &GUID_WICPixelFormat32bppBGRA,
-                                            WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto cleanup;
+  ocr_diag_step = 7;
+  const WICPixelFormatGUID *pix_fmt = from_png ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGR;
+  if (FAILED(ocr_diag_hr = IWICImagingFactory_CreateFormatConverter(wic, &conv)) ||
+      FAILED(ocr_diag_hr = IWICFormatConverter_Initialize(conv, src, pix_fmt,
+                                                          WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto cleanup;
 
   uint64_t byte_len64 = (uint64_t)tw * (uint64_t)th * 4ULL;
   if (byte_len64 == 0 || byte_len64 > (32ULL << 20)) goto cleanup;
   UINT32 byte_len = (UINT32)byte_len64;
 
-  if (FAILED(str_ref(L"Windows.Storage.Streams.Buffer", 30, &hdr, &hname)) ||
-      FAILED(ro_factory(hname, &iid_buf_factory, &buf_factory)) || !buf_factory) goto cleanup;
-  if (FAILED((*(KbBufFactoryVtbl **)buf_factory)->Create(buf_factory, byte_len, &ibuf)) || !ibuf) goto cleanup;
-  if (FAILED((*(KbInspVtbl **)ibuf)->QueryInterface(ibuf, &iid_buf_bytes, &byte_access)) || !byte_access) goto cleanup;
+  ocr_diag_step = 8;
+  if (FAILED(ocr_diag_hr = str_ref(L"Windows.Storage.Streams.Buffer", 30, &hdr, &hname)) ||
+      FAILED(ocr_diag_hr = ro_factory(hname, &iid_buf_factory, &buf_factory)) || !buf_factory) goto cleanup;
+  if (FAILED(ocr_diag_hr = (*(KbBufFactoryVtbl **)buf_factory)->Create(buf_factory, byte_len, &ibuf)) || !ibuf) goto cleanup;
+  if (FAILED(ocr_diag_hr = (*(KbInspVtbl **)ibuf)->QueryInterface(ibuf, &iid_buf_bytes, &byte_access)) || !byte_access) goto cleanup;
 
   BYTE *dst_pixels = NULL;
-  if (FAILED((*(KbBufByteAccessVtbl **)byte_access)->Buffer(byte_access, &dst_pixels)) || !dst_pixels) goto cleanup;
-  if (FAILED(IWICBitmapSource_CopyPixels((IWICBitmapSource *)conv, NULL, tw * 4, byte_len, dst_pixels))) goto cleanup;
-  if (FAILED((*(KbBufVtbl **)ibuf)->put_Length(ibuf, byte_len))) goto cleanup;
+  ocr_diag_step = 9;
+  if (FAILED(ocr_diag_hr = (*(KbBufByteAccessVtbl **)byte_access)->Buffer(byte_access, &dst_pixels)) || !dst_pixels) goto cleanup;
+  if (FAILED(ocr_diag_hr = IWICBitmapSource_CopyPixels((IWICBitmapSource *)conv, NULL, tw * 4, byte_len, dst_pixels))) goto cleanup;
+  // Composite premultiplied PNG over white or force opaque alpha on GDI DIBs so OcrEngine never sees alpha=0 pixels.
+  if (from_png) {
+    for (UINT32 i = 0; i + 3 < byte_len; i += 4) {
+      unsigned inv = 255u - (unsigned)dst_pixels[i + 3];
+      unsigned b = (unsigned)dst_pixels[i] + inv;
+      unsigned g = (unsigned)dst_pixels[i + 1] + inv;
+      unsigned r = (unsigned)dst_pixels[i + 2] + inv;
+      dst_pixels[i] = (BYTE)(b > 255u ? 255u : b);
+      dst_pixels[i + 1] = (BYTE)(g > 255u ? 255u : g);
+      dst_pixels[i + 2] = (BYTE)(r > 255u ? 255u : r);
+      dst_pixels[i + 3] = 255u;
+    }
+  } else {
+    for (UINT32 i = 3; i < byte_len; i += 4) dst_pixels[i] = 255u;
+  }
+  if (FAILED(ocr_diag_hr = (*(KbBufVtbl **)ibuf)->put_Length(ibuf, byte_len))) goto cleanup;
 
-  if (FAILED(str_ref(L"Windows.Graphics.Imaging.SoftwareBitmap", 39, &hdr, &hname)) ||
-      FAILED(ro_factory(hname, &iid_sw_statics, &sw_statics)) || !sw_statics) goto cleanup;
-  if (FAILED((*(KbSwBmpStaticsVtbl **)sw_statics)->CreateCopyWithAlphaFromBuffer(
-          sw_statics, ibuf, 87 /* Bgra8 */, (int32_t)tw, (int32_t)th, 0 /* Premultiplied */, &sw_bmp)) || !sw_bmp) goto cleanup;
+  ocr_diag_step = 10;
+  if (FAILED(ocr_diag_hr = str_ref(L"Windows.Graphics.Imaging.SoftwareBitmap", 39, &hdr, &hname)) ||
+      FAILED(ocr_diag_hr = ro_factory(hname, &iid_sw_statics, &sw_statics)) || !sw_statics) goto cleanup;
+  if (FAILED(ocr_diag_hr = (*(KbSwBmpStaticsVtbl **)sw_statics)->CreateCopyWithAlphaFromBuffer(
+          sw_statics, ibuf, 87 /* Bgra8 */, (int32_t)tw, (int32_t)th, 2 /* Ignore */, &sw_bmp)) || !sw_bmp) goto cleanup;
 
-  if (FAILED((*(KbOcrEngineVtbl **)engine)->RecognizeAsync(engine, sw_bmp, &async_op)) || !async_op) goto cleanup;
-  if (FAILED((*(KbInspVtbl **)async_op)->QueryInterface(async_op, &iid_async_info, &async_info)) || !async_info) goto cleanup;
+  ocr_diag_step = 11;
+  if (FAILED(ocr_diag_hr = (*(KbOcrEngineVtbl **)engine)->RecognizeAsync(engine, sw_bmp, &async_op)) || !async_op) goto cleanup;
+  if (FAILED(ocr_diag_hr = (*(KbInspVtbl **)async_op)->QueryInterface(async_op, &iid_async_info, &async_info)) || !async_info) goto cleanup;
 
   int32_t status = 0;
+  ocr_diag_step = 12;
   for (int tries = 0; tries < 1000; ++tries) {
-    if (FAILED((*(KbAsyncInfoVtbl **)async_info)->get_Status(async_info, &status)) || status != 0) break;
+    if (FAILED(ocr_diag_hr = (*(KbAsyncInfoVtbl **)async_info)->get_Status(async_info, &status)) || status != 0) break;
     Sleep(5);
   }
-  if (status == 1 && SUCCEEDED((*(KbAsyncOpVtbl **)async_op)->GetResults(async_op, &ocr_res)) && ocr_res) {
+  if (status == 1 && SUCCEEDED(ocr_diag_hr = (*(KbAsyncOpVtbl **)async_op)->GetResults(async_op, &ocr_res)) && ocr_res) {
+    ocr_diag_step = 13;
     wchar_t acc[KB_MAX_TEXT + 2];
     size_t acc_len = 0;
     acc[0] = 0;

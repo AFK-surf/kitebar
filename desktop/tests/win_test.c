@@ -789,9 +789,11 @@ int main(void) {
       assert(kb_ocr_token(tok) == NULL); // consumed once
       if (ocr) {
         printf("Windows WinRT OCR recognized: %.*s\n", ocr->size, (const char *)ocr->bytes);
+        assert(strstr((const char *)ocr->bytes, "2026") != NULL);
         kb_free(ocr);
       } else {
-        puts("Windows WinRT OCR returned empty (no OCR language pack installed on runner)");
+        printf("Windows WinRT OCR returned empty (step=%d hr=0x%08lx)\n", ocr_diag_step, (unsigned long)ocr_diag_hr);
+        assert(ocr_diag_step == 4); // Only acceptable empty path on headless Server runner is no OCR language pack.
       }
     }
     puts("timestamp formatter, known folder paths, put_text guard, handoff ticket, OCR and unknown system action passed");
