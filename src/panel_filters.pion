@@ -52,12 +52,12 @@ pub fn Kite::set_action_query(self : Kite, q : String) -> Unit {
   if !self.actions_open.get() { return }
   signals::batch(fn() {
     self.action_query.set(q)
-    self.action_sel.set(0)
+    self.action_sel_id.set("")
   })
 }
 
 fn Kite::close_menus(self : Kite, refocus~ : Bool = true) -> Unit {
-  if !self.actions_open.get() && !self.types_open.get() { return }
+  if !self.actions_open.get() && !self.types_open.get() && !self.page_menu_open.get() { return }
   if self.actions_open.get() {
     self.action_field.let_go()
     self.action_field.set("")
@@ -68,11 +68,14 @@ fn Kite::close_menus(self : Kite, refocus~ : Bool = true) -> Unit {
   }
   signals::batch(fn() {
     self.action_query.set("")
-    self.action_sel.set(0)
+    self.action_sel_id.set("")
     self.actions_open.set(false)
     self.type_query.set("")
     self.types_open.set(false)
     self.type_sel.set(0)
+    self.page_menu_open.set(false)
+    self.page_menu_sel.set(0)
+    self.clip_clear_confirm.set(false)
   })
   if refocus { self.field.focus() }
 }
@@ -84,7 +87,7 @@ pub fn Kite::toggle_types(self : Kite) -> Unit {
     self.close_menus()
     return
   }
-  self.pending.v = None
+  self.cancel_pending_paste()
   self.hovered.set(None)
   self.close_menus(refocus=false)
   self.field.let_go()
@@ -107,7 +110,7 @@ pub fn Kite::set_link_type(self : Kite, kind : String) -> Unit {
 }
 
 fn Kite::apply_type(self : Kite, target : signals::Signal[String], kind : String) -> Unit {
-  self.pending.v = None
+  self.cancel_pending_paste()
   self.close_menus()
   signals::batch(fn() {
     target.set(kind)
@@ -120,22 +123,30 @@ fn Kite::apply_type(self : Kite, target : signals::Signal[String], kind : String
 fn add_favorite_action(acts : Array[Act], r : Row, favorites : Array[String]) -> Unit {
   if !stable_id(r.id) { return }
   let saved = favorites.contains(r.id)
-  acts.push(Act::{ id: "favorite", title: if saved { "取消收藏" } else { "添加到收藏" }, keys: "", icon: "star", danger: false })
+  acts.push(make_act("favorite", if saved { "取消收藏" } else { "添加到收藏" }, "star", keywords=["favorite", "fav", "star"]))
 }
 
 pub fn Kite::acts(self : Kite) -> Array[Act] {
   self.acts_list.get()
 }
 
-/// The actions whose words hold `query` (all of them when it is empty).
+/// The actions matching `query` via `engine::search` (supporting pinyin, initials, and English keywords), keeping danger actions last.
 fn acts_matching(acts : Array[Act], query : String) -> Array[Act] {
-  let q = utf16::to_lower(query.trim())
+  let q = query.trim()
   if q == "" { return acts }
-  let matches : Array[Act] = []
+  let items : Array[engine::Item] = []
   for a in acts {
-    if utf16::to_lower(a.title).contains(q) { matches.push(a) }
+    items.push(engine::item(a.id, a.title, "", "action", a.keywords, 0, 0))
   }
-  matches
+  let safe : Array[Act] = []
+  let danger : Array[Act] = []
+  for i in engine::search(items, q, acts.length()) {
+    if i >= 0 && i < acts.length() {
+      if acts[i].danger { danger.push(acts[i]) } else { safe.push(acts[i]) }
+    }
+  }
+  for a in danger { safe.push(a) }
+  safe
 }
 
 fn link_row(l : Link, host : String) -> Row {
@@ -228,41 +239,60 @@ fn Kite::clip_delete_enabled(self : Kite) -> Bool {
     !self.field.composing() && !self.action_field.composing()
 }
 
-// Both the list and its action menu use the available actions for this clip.
-// A hidden shortcut must never activate the highlighted action instead.
-fn Kite::clip_shortcut(self : Kite, code : Int, mods : Int, primary : Int) -> Bool {
-  if !self.actions_open.get() && !self.types_open.get() && self.settings.get().clip_on &&
-     mods == primary && code >= ui::key_of_char('1') && code <= ui::key_of_char('9') {
-    let idx = code - ui::key_of_char('1')
-    let rows = self.rows.get()
-    if idx >= 0 && idx < rows.length() {
-      self.select(idx)
-      self.run(rows[idx], "default")
-    }
-    return true
-  }
-  if code == ui::key_of_char('p') && mods == (primary | ui::mod_shift_key) {
-    for a in self.row_actions() {
-      if a.id == "pin" || a.id == "unpin" {
-        self.run_act(a.id)
-        return true
-      }
-    }
-    return true
-  }
-  let remove = if self.sys.mac { ui::key_code_backspace } else { ui::key_code_delete }
-  let id = if code == ui::key_code_enter {
-    if mods == primary { "copy" } else if mods == ui::mod_shift_key { "plain" } else { return true }
-  } else if code == remove && mods == primary && self.clip_delete_enabled() {
-    "delete"
-  } else {
-    return false
-  }
-  for a in self.acts() {
-    if a.id == id {
-      self.run_act(id)
+// Single source of truth for action shortcuts across every row kind (whether the action menu is open or closed).
+// While the action menu is open, only currently visible actions match; hidden shortcuts never fall through.
+fn Kite::action_shortcut(self : Kite, code : Int, mods : Int) -> Bool {
+  let primary = if self.sys.mac { ui::mod_cmd } else { ui::mod_ctrl }
+  let actions = if self.actions_open.get() { self.acts() } else { self.row_actions() }
+  for a in actions {
+    if a.code != 0 && a.code == code && a.mods == mods {
+      self.run_act(a.id)
       return true
     }
+  }
+  if !self.actions_open.get() && !self.sys.mac && self.page.get() == Page::Search &&
+     code == ui::key_code_enter && mods == (primary | ui::mod_shift_key) {
+    match self.current() {
+      Some(r) if r.kind == "app" => {
+        self.notice.set("此应用不支持以管理员模式运行")
+        return true
+      }
+      _ => return true
+    }
+  }
+  if code == ui::key_code_enter {
+    return true
+  }
+  false
+}
+
+fn Kite::page_menu_key(self : Kite, code : Int, mods : Int) -> Bool {
+  if code == ui::key_escape {
+    if self.clip_clear_confirm.get() {
+      signals::batch(fn() {
+        self.clip_clear_confirm.set(false)
+        self.page_menu_sel.set(0)
+      })
+    } else {
+      self.close_menus()
+    }
+    return true
+  }
+  if code == ui::key_tab { return true }
+  if mods != 0 { return true }
+  let acts = self.page_menu_acts()
+  let n = acts.length()
+  if n == 0 {
+    self.close_menus()
+    return true
+  }
+  let i = self.page_menu_sel.get()
+  if code == ui::key_code_down {
+    self.page_menu_sel.set((i + 1) % n)
+  } else if code == ui::key_code_up {
+    self.page_menu_sel.set((i + n - 1) % n)
+  } else if code == ui::key_code_enter && i >= 0 && i < n {
+    self.run_page_act(acts[i].id)
   }
   true
 }
@@ -278,18 +308,30 @@ fn Kite::menu_key(self : Kite, code : Int, mods : Int) -> Bool {
     return false
   }
   let types = self.types_open.get()
-  let sel = if types { self.type_sel } else { self.action_sel }
   let options = if types { self.filtered_types() } else { [] }
   let actions = if types { [] } else { self.acts() }
   let n = if types { options.length() } else { actions.length() }
   if n == 0 { return true }
-  let i = sel.get()
+  let i = if types { self.type_sel.get() } else { self.action_sel.get() }
   if code != ui::key_code_enter {
     let step = if code == ui::key_code_down { 1 } else { n - 1 }
-    sel.set((i + step) % n)
+    let next = (i + step) % n
+    if types {
+      self.type_sel.set(next)
+    } else {
+      self.action_sel_id.set(actions[next].id)
+    }
   } else if i >= 0 && i < n {
     if !types {
-      self.run_act(actions[i].id)
+      let cur_id = match self.current() {
+        Some(r) => r.id
+        None => ""
+      }
+      if cur_id != self.action_row_id.v {
+        self.close_menus()
+      } else {
+        self.run_act(actions[i].id)
+      }
     } else if self.page.get() == Page::Links {
       self.set_link_type(options[i])
     } else {

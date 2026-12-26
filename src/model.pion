@@ -35,14 +35,30 @@ pub struct Row {
   hint : String
 }
 
-/// One action of the action menu: its id, its words, its key's hint.
+/// One action of the action menu: its id, label, optional shortcut (display + real key/mods), icon, danger flag, and search keywords.
 #derive(Eq)
 pub struct Act {
   id : String
   title : String
   keys : String
+  code : Int
+  mods : Int
   icon : String
   danger : Bool
+  keywords : Array[String]
+}
+
+fn make_act(
+  id : String,
+  title : String,
+  icon : String,
+  keys~ : String = "",
+  code~ : Int = 0,
+  mods~ : Int = 0,
+  danger~ : Bool = false,
+  keywords~ : Array[String] = [],
+) -> Act {
+  Act::{ id, title, keys, code, mods, icon, danger, keywords }
 }
 
 /// What the app asks of the system on the render thread (the desktop package's main-thread calls and the host's).
@@ -139,7 +155,12 @@ pub struct Kite {
   types_open : signals::Signal[Bool]
   type_sel : signals::Signal[Int]
   actions_open : signals::Signal[Bool]
-  action_sel : signals::Signal[Int]
+  action_sel_id : signals::Signal[String]
+  action_row_id : signals::Ref[String]
+  action_sel : signals::Computed[Int]
+  page_menu_open : signals::Signal[Bool]
+  page_menu_sel : signals::Signal[Int]
+  clip_clear_confirm : signals::Signal[Bool]
   notice : signals::Signal[String]
   recording : signals::Signal[String]
   clip_registered : signals::Signal[Bool]
@@ -200,6 +221,8 @@ pub struct Kite {
   type_choices : signals::Computed[Array[String]]
   /// The selected row's actions that match the action menu's query.
   acts_list : signals::Computed[Array[Act]]
+  /// The page menu's actions (clipboard pause/clear + clear confirmation).
+  page_menu_list : signals::Computed[Array[Act]]
   /// What Enter does now, said at the foot ("" nothing).
   primary_label : signals::Computed[String]
   /// Whether the foot shows the actions hint.
@@ -275,6 +298,11 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let watching = signals::signal(false)
   let types_open = signals::signal(false)
   let actions_open = signals::signal(false)
+  let action_sel_id = signals::signal("")
+  let action_row_id : signals::Ref[String] = signals::ref_new("")
+  let page_menu_open = signals::signal(false)
+  let page_menu_sel = signals::signal(0)
+  let clip_clear_confirm = signals::signal(false)
   let mac = sys.mac
   let current_row = signals::computed_by(fn(_old) { row_at(rows.get(), selected.get()) }, same=fn(a, b) { a == b })
   let preview = signals::computed_by(
@@ -334,10 +362,47 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
           admin_apps.get().get(r.id.slice(4, r.id.length())).unwrap_or(false)
         _ => false
       }
+      let has_unpinned = if persistent_clips {
+        let mut any = false
+        for rec in clip_records.get() {
+          if !rec.pinned { any = true; break }
+        }
+        any
+      } else {
+        clips.get().length() > 0
+      }
       acts_matching(
-        row_actions_of(mac, cur, page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips, has_ocr=has_ocr, can_admin=can_admin),
+        row_actions_of(mac, cur, page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips, has_ocr=has_ocr, can_admin=can_admin, has_unpinned=has_unpinned),
         action_query.get(),
       )
+    },
+    same=fn(a, b) { a == b },
+  )
+  let page_menu_list = signals::computed_by(
+    fn(_old) {
+      let s = settings.get()
+      let has_unpinned = if persistent_clips {
+        let mut any = false
+        for rec in clip_records.get() {
+          if !rec.pinned { any = true; break }
+        }
+        any
+      } else {
+        clips.get().length() > 0
+      }
+      page_menu_acts_of(page.get(), s.clip_on, watching.get(), clip_clear_confirm.get(), has_unpinned)
+    },
+    same=fn(a, b) { a == b },
+  )
+  let action_sel = signals::computed_by(
+    fn(_old) {
+      let acts = acts_list.get()
+      let wanted = action_sel_id.get()
+      if wanted == "" { return 0 }
+      for i, a in acts {
+        if a.id == wanted { return i }
+      }
+      0
     },
     same=fn(a, b) { a == b },
   )
@@ -381,7 +446,12 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     types_open,
     type_sel: signals::signal(0),
     actions_open,
-    action_sel: signals::signal(0),
+    action_sel_id,
+    action_row_id,
+    action_sel,
+    page_menu_open,
+    page_menu_sel,
+    clip_clear_confirm,
     notice: signals::signal(""),
     recording: signals::signal(""),
     clip_registered: signals::signal(false),
@@ -426,6 +496,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     fav_count,
     type_choices,
     acts_list,
+    page_menu_list,
     primary_label,
     actions_shown,
   }
@@ -1393,7 +1464,7 @@ pub fn Kite::click_row(self : Kite, index : Int, now_ms~ : Double = hostapi::now
 
 /// The query changed: the first row selected again, the list from its top, the action menu closed.
 pub fn Kite::set_query(self : Kite, q : String) -> Unit {
-  self.pending.v = None
+  self.cancel_pending_paste()
   self.ignore_blur_until_ms.v = 0.0
   self.last_clip_click.v = None
   self.close_menus()
@@ -1751,7 +1822,11 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
   } else if r.id.starts_with("link:") || r.id.starts_with("go:") {
     let lid = if r.id.starts_with("go:") { r.id.slice(3, r.id.length()) } else { r.id.slice(5, r.id.length()) }
     match self.link_of(lid) {
-      Some(l) =>
+      Some(l) => {
+        let words = match link_typed(self.settings.get(), self.query.get()) {
+          Some((tl, w)) if r.id.starts_with("go:") && tl.id == l.id => w
+          _ => ""
+        }
         match act {
           "edit" => self.edit_link(l)
           "delete" => {
@@ -1761,12 +1836,16 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
             self.scroll_by(0)
             self.notice.set("已删除“\{l.name}”")
           }
-          "copy" => self.copy_text(l.url, "已复制网址")
-          _ => {
-            let words = match link_typed(self.settings.get(), self.query.get()) {
-              Some((tl, w)) if r.id.starts_with("go:") && tl.id == l.id => w
-              _ => ""
+          "copy" =>
+            if r.id.starts_with("go:") && words != "" {
+              match engine::quicklink(l.url, words) {
+                Ok(url) => self.copy_text(url, "已复制网址")
+                Err(e) => self.notice.set(e)
+              }
+            } else {
+              self.copy_text(l.url, "已复制网址")
             }
+          _ => {
             if words == "" && l.url.contains("{query}") && l.trigger != "" {
               // (no words yet: the trigger typed for them, the person types the rest)
               if self.page.get() == Page::Links { self.open_page(Page::Search) }
@@ -1777,6 +1856,7 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
             }
           }
         }
+      }
       None => ()
     }
   } else if r.id.starts_with("calc:") {
@@ -2622,7 +2702,94 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
     _ => false
   }
   row_actions_of(self.sys.mac, cur, self.page.get(), s.clip_on, s.favorites, self.watching.get(),
-    fn() { self.clip_delete_enabled() }, persistent_clips=self.sys.persistent_clips, has_ocr=has_ocr, can_admin=can_admin)
+    fn() { self.clip_delete_enabled() }, persistent_clips=self.sys.persistent_clips, has_ocr=has_ocr,
+    can_admin=can_admin, has_unpinned=self.has_unpinned_clips())
+}
+
+pub fn Kite::has_unpinned_clips(self : Kite) -> Bool {
+  if self.sys.persistent_clips {
+    for r in self.clip_records.get() {
+      if !r.pinned { return true }
+    }
+    false
+  } else {
+    self.clips.get().length() > 0
+  }
+}
+
+fn page_menu_acts_of(
+  page : Page,
+  clip_on : Bool,
+  watching : Bool,
+  clear_confirm : Bool,
+  has_unpinned : Bool,
+) -> Array[Act] {
+  if page != Page::Clips || !clip_on { return [] }
+  if clear_confirm {
+    return [
+      make_act("cancel-clear", "取消", "close"),
+      make_act("confirm-clear", "确认清空", "eraser", danger=true),
+    ]
+  }
+  let out = [
+    make_act("pause", if watching { "暂停记录" } else { "继续记录" }, if watching { "pause" } else { "play" }, keywords=["pause", "resume"]),
+  ]
+  if has_unpinned {
+    out.push(make_act("clear", "清空未置顶历史…", "eraser", danger=true, keywords=["clear"]))
+  }
+  out
+}
+
+pub fn Kite::page_menu_acts(self : Kite) -> Array[Act] {
+  self.page_menu_list.get()
+}
+
+pub fn Kite::toggle_page_menu(self : Kite) -> Unit {
+  if self.page.get() != Page::Clips || !self.settings.get().clip_on { return }
+  if self.page_menu_open.get() {
+    self.close_menus()
+  } else {
+    self.cancel_pending_paste()
+    self.hovered.set(None)
+    self.close_menus(refocus=false)
+    self.field.let_go()
+    signals::batch(fn() {
+      self.clip_clear_confirm.set(false)
+      self.page_menu_sel.set(0)
+      self.page_menu_open.set(true)
+    })
+  }
+}
+
+pub fn Kite::request_clear_clips(self : Kite) -> Unit {
+  if self.page.get() != Page::Clips || !self.settings.get().clip_on || !self.has_unpinned_clips() { return }
+  self.cancel_pending_paste()
+  self.hovered.set(None)
+  self.close_menus(refocus=false)
+  self.field.let_go()
+  signals::batch(fn() {
+    self.clip_clear_confirm.set(true)
+    self.page_menu_sel.set(0)
+    self.page_menu_open.set(true)
+  })
+}
+
+pub fn Kite::confirm_clear_clips(self : Kite) -> Unit {
+  self.close_menus()
+  self.clear_history_keep_pinned()
+}
+
+pub fn Kite::run_page_act(self : Kite, id : String) -> Unit {
+  match id {
+    "pause" => {
+      self.close_menus()
+      self.toggle_pause()
+    }
+    "clear" => self.request_clear_clips()
+    "cancel-clear" => self.close_menus()
+    "confirm-clear" => self.confirm_clear_clips()
+    _ => self.close_menus()
+  }
 }
 
 /// The actions of row `current` (none selected: the clips page's own), `can_delete` asked only of a clip.
@@ -2637,89 +2804,106 @@ fn row_actions_of(
   persistent_clips~ : Bool = false,
   has_ocr~ : Bool = false,
   can_admin~ : Bool = false,
+  has_unpinned~ : Bool = false,
 ) -> Array[Act] {
+  let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+  let shift = ui::mod_shift_key
   let cmd = if mac { "⌘" } else { "Ctrl+" }
   let enter = if mac { "↵" } else { "Enter" }
+  let copy_path_keys = if mac { "⇧⌘C" } else { "Ctrl+Shift+C" }
+  let pin_keys = if mac { "⇧⌘P" } else { "Ctrl+Shift+P" }
   let reveal = if mac { "在访达中显示" } else { "在资源管理器中显示" }
   match current {
     None =>
       if page == Page::Clips && clip_on {
-        [
-          Act::{ id: "pause", title: if watching { "暂停记录" } else { "继续记录" }, keys: "", icon: if watching { "pause" } else { "play" }, danger: false },
+        let out = [
+          make_act("pause", if watching { "暂停记录" } else { "继续记录" }, if watching { "pause" } else { "play" }, keywords=["pause", "resume"]),
         ]
+        if has_unpinned {
+          out.push(make_act("clear", "清空未置顶历史…", "eraser", danger=true, keywords=["clear"]))
+        }
+        out
       } else {
         []
       }
     Some(r) =>
       match r.kind {
         "app" => {
-          let out = [Act::{ id: "default", title: "打开", keys: enter, icon: "arrow-up-right", danger: false }]
+          let out = [make_act("default", "打开", "arrow-up-right", keys=enter, keywords=["open", "launch"])]
           if !mac && can_admin {
-            out.push(Act::{ id: "admin", title: "以管理员模式运行", keys: "Ctrl+Shift+Enter", icon: "shield", danger: false })
+            out.push(make_act("admin", "以管理员模式运行", "shield", keys="Ctrl+Shift+Enter", code=ui::key_code_enter, mods=primary | shift, keywords=["admin", "runas", "administrator"]))
           }
           if !r.id.starts_with("app:shell:") {
-            out.push(Act::{ id: "reveal", title: reveal, keys: "", icon: "folder", danger: false })
-            out.push(Act::{ id: "copy", title: "复制路径", keys: "", icon: "copy", danger: false })
+            out.push(make_act("reveal", reveal, "folder", keywords=["reveal", "finder", "explorer", "folder"]))
+            out.push(make_act("copy", "复制路径", "copy", keys=copy_path_keys, code=ui::key_of_char('c'), mods=primary | shift, keywords=["copy", "path"]))
           }
           add_favorite_action(out, r, favorites)
           out
         }
         "command" => {
-          let out = [Act::{ id: "default", title: "运行", keys: enter, icon: "zap", danger: false }]
+          let out = [make_act("default", "运行", "zap", keys=enter, keywords=["run"])]
           add_favorite_action(out, r, favorites)
           out
         }
         "link" => {
           let out = [
-            Act::{ id: "default", title: "打开", keys: enter, icon: "external-link", danger: false },
-            Act::{ id: "edit", title: "编辑链接", keys: "", icon: "edit", danger: false },
-            Act::{ id: "copy", title: "复制网址", keys: "", icon: "copy", danger: false },
+            make_act("default", if r.id.starts_with("go:") { "搜索" } else { "打开" }, "external-link", keys=enter, keywords=["open", "search"]),
+            make_act("copy", "复制网址", "copy", keys=copy_path_keys, code=ui::key_of_char('c'), mods=primary | shift, keywords=["copy", "url", "link"]),
+            make_act("edit", "编辑链接", "edit", keywords=["edit"]),
           ]
           add_favorite_action(out, r, favorites)
-          out.push(Act::{ id: "delete", title: "删除链接", keys: "", icon: "trash", danger: true })
+          out.push(make_act("delete", "删除链接", "trash", danger=true, keywords=["delete", "remove"]))
           out
         }
         "calc" =>
           [
-            Act::{ id: "default", title: "复制结果", keys: enter, icon: "copy", danger: false },
-            Act::{ id: "equation", title: "复制完整等式", keys: "", icon: "file-text", danger: false },
+            make_act("default", "复制结果", "copy", keys=enter, keywords=["copy", "result"]),
+            make_act("equation", "复制完整等式", "file-text", keywords=["equation", "copy"]),
           ]
         "url" =>
           [
-            Act::{ id: "default", title: "打开网址", keys: enter, icon: "external-link", danger: false },
-            Act::{ id: "copy", title: "复制网址", keys: "", icon: "copy", danger: false },
+            make_act("default", "打开网址", "external-link", keys=enter, keywords=["open", "url"]),
+            make_act("copy", "复制网址", "copy", keys=copy_path_keys, code=ui::key_of_char('c'), mods=primary | shift, keywords=["copy", "url"]),
           ]
         "file" =>
           [
-            Act::{ id: "default", title: reveal, keys: enter, icon: "folder", danger: false },
-            Act::{ id: "copy", title: "复制路径", keys: "", icon: "copy", danger: false },
+            make_act("default", reveal, "folder", keys=enter, keywords=["reveal", "finder", "explorer"]),
+            make_act("copy", "复制路径", "copy", keys=copy_path_keys, code=ui::key_of_char('c'), mods=primary | shift, keywords=["copy", "path"]),
           ]
         "clip" => {
           let pinned = r.id.starts_with("pin:") || r.tag == "置顶"
           let is_image = r.hint == "image" || r.tag == "图片"
-          let pin_keys = if mac { "⇧⌘P" } else { "Ctrl+Shift+P" }
+          let del_ok = can_delete()
+          let remove = if mac { ui::key_code_backspace } else { ui::key_code_delete }
           let out = [
-            Act::{ id: "default", title: "粘贴", keys: enter, icon: "arrow-up-right", danger: false },
-            Act::{ id: "copy", title: "仅复制", keys: cmd + enter, icon: "copy", danger: false },
+            make_act("default", "粘贴", "arrow-up-right", keys=enter, keywords=["paste"]),
+            make_act("copy", "仅复制", "copy", keys=cmd + enter, code=ui::key_code_enter, mods=primary, keywords=["copy"]),
           ]
           if is_image {
-            out.push(Act::{ id: "open", title: "用默认应用打开", keys: "", icon: "external-link", danger: false })
+            out.push(make_act("open", "用默认应用打开", "external-link", keywords=["open", "image", "preview"]))
             if has_ocr {
-              out.push(Act::{ id: "copy-ocr", title: "复制图片文字", keys: "", icon: "file-text", danger: false })
+              out.push(make_act("copy-ocr", "复制图片文字", "file-text", keywords=["ocr", "text", "copy"]))
             }
           } else {
-            out.push(Act::{ id: "plain", title: "粘贴为纯文本", keys: if mac { "⇧↵" } else { "Shift+Enter" }, icon: "file-text", danger: false })
+            out.push(make_act("plain", "粘贴为纯文本", "file-text", keys=if mac { "⇧↵" } else { "Shift+Enter" }, code=ui::key_code_enter, mods=shift, keywords=["plain", "text"]))
           }
           if pinned {
-            out.push(Act::{ id: "unpin", title: "取消置顶", keys: pin_keys, icon: "pin", danger: false })
+            out.push(make_act("unpin", "取消置顶", "pin", keys=pin_keys, code=ui::key_of_char('p'), mods=primary | shift, keywords=["unpin", "pin"]))
           } else if persistent_clips || !is_image {
-            out.push(Act::{ id: "pin", title: "置顶条目", keys: pin_keys, icon: "pin", danger: false })
+            out.push(make_act("pin", "置顶条目", "pin", keys=pin_keys, code=ui::key_of_char('p'), mods=primary | shift, keywords=["pin"]))
           }
-          out.push(Act::{ id: "pause", title: if watching { "暂停记录" } else { "继续记录" }, keys: "", icon: if watching { "pause" } else { "play" }, danger: false })
           if !pinned {
-            out.push(Act::{ id: "delete", title: "删除条目", keys: if !can_delete() { "" } else if mac { "⌘⌫" } else { "Ctrl+Del" }, icon: "trash", danger: true })
+            out.push(make_act(
+              "delete",
+              "删除条目",
+              "trash",
+              keys=if !del_ok { "" } else if mac { "⌘⌫" } else { "Ctrl+Del" },
+              code=if del_ok { remove } else { 0 },
+              mods=if del_ok { primary } else { 0 },
+              danger=true,
+              keywords=["delete", "remove"],
+            ))
           }
-          out.push(Act::{ id: "clear", title: "清空全部", keys: "", icon: "eraser", danger: true })
           out
         }
         _ => []
@@ -2745,11 +2929,15 @@ pub fn Kite::open_actions_for(self : Kite, index : Int) -> Unit {
 
 fn Kite::open_actions(self : Kite) -> Unit {
   if self.acts().length() == 0 { return }
-  self.pending.v = None
+  self.cancel_pending_paste()
   self.hovered.set(None)
   self.close_menus(refocus=false)
   self.field.let_go()
-  self.action_sel.set(0)
+  self.action_row_id.v = match self.current() {
+    Some(r) => r.id
+    None => ""
+  }
+  self.action_sel_id.set("")
   self.actions_open.set(true)
   self.action_field.focus()
 }
@@ -2778,6 +2966,10 @@ fn Kite::select_id(self : Kite, id : String) -> Bool {
 }
 
 pub fn Kite::run_act(self : Kite, id : String) -> Unit {
+  if id == "clear" {
+    self.request_clear_clips()
+    return
+  }
   self.close_menus()
   match self.current() {
     Some(r) => self.run(r, id)
@@ -3118,6 +3310,9 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
     }
     return false
   }
+  if self.page_menu_open.get() {
+    return self.page_menu_key(code, mods)
+  }
   if code == ui::key_of_char('k') && mods == primary {
     self.toggle_actions()
     return true
@@ -3130,27 +3325,18 @@ pub fn Kite::key(self : Kite, code : Int, mods : Int) -> Bool {
     self.toggle_types()
     return true
   }
-  if page == Page::Clips && mods != 0 && !self.types_open.get() && self.clip_shortcut(code, mods, primary) {
+  if page == Page::Clips && !self.actions_open.get() && !self.types_open.get() && self.settings.get().clip_on &&
+     mods == primary && code >= ui::key_of_char('1') && code <= ui::key_of_char('9') {
+    let idx = code - ui::key_of_char('1')
+    let rows = self.rows.get()
+    if idx >= 0 && idx < rows.length() {
+      self.select(idx)
+      self.run(rows[idx], "default")
+    }
     return true
   }
-  if !self.sys.mac && page == Page::Search && !self.types_open.get() &&
-     code == ui::key_code_enter && mods == (ui::mod_ctrl | ui::mod_shift_key) {
-    match self.current() {
-      Some(r) if r.kind == "app" => {
-        if self.actions_open.get() {
-          for a in self.acts() {
-            if a.id == "admin" {
-              self.run_act("admin")
-              return true
-            }
-          }
-          return true
-        }
-        self.run(r, "admin")
-        return true
-      }
-      _ => return true
-    }
+  if mods != 0 && !self.types_open.get() && self.action_shortcut(code, mods) {
+    return true
   }
   if self.actions_open.get() || self.types_open.get() {
     return self.menu_key(code, mods)

@@ -335,6 +335,7 @@ fn clip_type_overlay(layer : view::View, k : Kite) -> Unit {
   layer.box(fn(outside : view::View) {
     outside.over(true).says(Some(view::said(view::Role::Button, label="关闭类型菜单")))
       .on_press(fn() { k.toggle_types() })
+      .on_menu(fn(_m : view::Menu) { k.toggle_types() })
   })
   layer.box(fn(menu : view::View) {
     menu.over(true, edges=(None, Some(56.0), Some(16.0), None)).width(196.0)

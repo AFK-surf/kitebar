@@ -88,10 +88,13 @@ test "pinned clips persist, deduplicate live clips, survive clear-all and suppor
     t.frame(ms=16.0)
     t.key(ui::key_of_char('2'), mods=primary)
     debug_assert(calls.log.contains("put 9 plain=false paste=true"), "primary+2 pastes live clip")
-    // Clear all preserves pinned entries and reports it in notice.
+    // Clear all requires confirmation, preserves pinned entries, and reports it in notice.
     k.summon(Page::Clips)
     t.frame(ms=16.0)
     k.run_act("clear")
+    t.frame(ms=16.0)
+    debug_assert(k.clip_clear_confirm.get() && k.rows.get().length() > 1, "clear waits for confirmation")
+    k.confirm_clear_clips()
     t.frame(ms=16.0)
     debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id.starts_with("pin:"), "clear keeps pinned")
     debug_assert(k.notice.get() == "已清空剪贴板历史（保留置顶条目）", "clear notice mentions pinned")
