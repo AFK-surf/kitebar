@@ -2301,11 +2301,6 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
     }
     "clear" => self.clear_history_keep_pinned()
     "pause" => self.toggle_pause()
-    "open-url" =>
-      match self.pinned_of(pid) {
-        Some(p) => self.open_clip_url_text(p.text)
-        None => ()
-      }
     "plain" if self.clip_is_image(id) => ()
     _ => {
       let plain = act == "plain"
