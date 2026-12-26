@@ -338,6 +338,11 @@ int main(int argc, const char *argv[]) {
       assert(kb_take_captured_clip() == NULL);
       Blob *encoded = kb_encode_text_payload("migrated-pin", 12);
       assert(encoded && encoded->size > 16 && memcmp(encoded->bytes, "KBPF", 4) == 0);
+      Blob *decoded = kb_decode_text_payload(encoded->bytes, encoded->size);
+      assert(decoded && decoded->size == 12 && !memcmp(decoded->bytes, "migrated-pin", 12));
+      kb_free(decoded);
+      assert(kb_resolve_target("/Applications/Missing.app", 25) == NULL);
+      assert(kb_open_path("/nonexistent-kitebar-path-99999", 31) == 0);
       int tid = kb_prepare_clip(encoded->bytes, encoded->size, NULL, 0);
       assert(tid > 0);
       kb_discard_ticket(tid);

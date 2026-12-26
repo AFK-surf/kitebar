@@ -77,7 +77,9 @@ pub struct Sys {
   show_panel : () -> Bool
   hide_panel : () -> Unit
   open_url : (String) -> Bool
+  open_path : (String) -> Bool
   reveal : (String) -> Bool
+  resolve_target : (String) -> String
   copy_text : (String) -> Bool
   put_text : (String, Bool) -> Int
   format_unix : (Int64) -> String
@@ -1798,8 +1800,8 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
   if r.id.starts_with("app:") {
     let path = r.id.slice(4, r.id.length())
     match act {
-      "reveal" => self.reveal(path)
-      "copy" => self.copy_text(path, "已复制路径")
+      "reveal" => self.reveal((self.sys.resolve_target)(path))
+      "copy" => self.copy_text((self.sys.resolve_target)(path), "已复制路径")
       "admin" => {
         if self.sys.mac || !self.admin_apps.get().get(path).unwrap_or(false) {
           self.notice.set("此应用不支持以管理员模式运行")
@@ -1864,7 +1866,14 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
       Some(cr) => if act == "equation" { cr.equation } else { cr.copy_value }
       None => r.id.slice(5, r.id.length())
     }
-    if (self.sys.copy_text)(text) {
+    if act == "paste" {
+      if ui::mods_held() != 0 {
+        self.pending.v = Some((-1, text, true, hostapi::now() + paste_wait_ms))
+        ui::wake_after(16.0)
+      } else {
+        self.put_pinned(text, true)
+      }
+    } else if (self.sys.copy_text)(text) {
       self.dismiss()
       (self.sys.notify)("已复制：\{text}")
     } else {
@@ -1874,6 +1883,7 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
     let url = r.id.slice(4, r.id.length())
     match act {
       "copy" => self.copy_text(url, "已复制网址")
+      "save-link" => self.edit_link(Link::{ id: "", name: host_of(url), trigger: "", url })
       _ => {
         self.dismiss()
         if !(self.sys.open_url)(url) {
@@ -1885,7 +1895,13 @@ fn Kite::run(self : Kite, r : Row, act : String) -> Unit {
     let path = r.id.slice(5, r.id.length())
     match act {
       "copy" => self.copy_text(path, "已复制路径")
-      _ => self.reveal(path)
+      "reveal" => self.reveal(path)
+      _ =>
+        if (self.sys.open_path)(path) {
+          self.dismiss()
+        } else {
+          self.notice.set("找不到此项目")
+        }
     }
   } else if r.id.starts_with("pin:") {
     self.pinned_act(r.id.slice(4, r.id.length()), act)
@@ -2112,6 +2128,11 @@ fn Kite::pinned_act(self : Kite, pid : String, act : String) -> Unit {
     }
     "clear" => self.clear_history_keep_pinned()
     "pause" => self.toggle_pause()
+    "open-url" =>
+      match self.pinned_of(pid) {
+        Some(p) => self.open_clip_url_text(p.text)
+        None => ()
+      }
     _ => {
       match self.pinned_of(pid) {
         None => ()
@@ -2183,12 +2204,40 @@ fn Kite::pump_ocr(self : Kite) -> Unit {
   }
 }
 
+fn Kite::open_clip_url_text(self : Kite, text : String) -> Unit {
+  let t = text.trim()
+  if t == "" || t.contains(" ") || t.contains("\n") || t.contains("\r") {
+    self.notice.set("无法打开网址")
+    return
+  }
+  match engine::quicklink(t, "") {
+    Ok(url) => {
+      self.dismiss()
+      if !(self.sys.open_url)(url) {
+        (self.sys.notify)("无法打开网址")
+      }
+    }
+    Err(_) => self.notice.set("无法打开网址")
+  }
+}
+
 fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
   if id < 0 {
     return
   }
   match act {
     "open" if self.clip_is_image(id) => self.open_clip_image(id)
+    "open-url" =>
+      if self.sys.persistent_clips {
+        (self.send)(Cmd::ResolveClipUrl(id))
+      } else {
+        for c in self.clips.get() {
+          if c.id == id {
+            self.open_clip_url_text(c.text)
+            break
+          }
+        }
+      }
     "copy-ocr" if self.sys.persistent_clips => {
       let ocr = self.clip_ocr_text(id)
       if ocr != "" {
@@ -2858,21 +2907,25 @@ fn row_actions_of(
         "calc" =>
           [
             make_act("default", "复制结果", "copy", keys=enter, keywords=["copy", "result"]),
+            make_act("paste", "粘贴结果", "arrow-up-right", keys=cmd + enter, code=ui::key_code_enter, mods=primary, keywords=["paste", "result"]),
             make_act("equation", "复制完整等式", "file-text", keywords=["equation", "copy"]),
           ]
         "url" =>
           [
             make_act("default", "打开网址", "external-link", keys=enter, keywords=["open", "url"]),
             make_act("copy", "复制网址", "copy", keys=copy_path_keys, code=ui::key_of_char('c'), mods=primary | shift, keywords=["copy", "url"]),
+            make_act("save-link", "保存为快捷链接", "bookmark", keywords=["save", "quicklink", "link"]),
           ]
         "file" =>
           [
-            make_act("default", reveal, "folder", keys=enter, keywords=["reveal", "finder", "explorer"]),
+            make_act("default", "打开", "arrow-up-right", keys=enter, keywords=["open"]),
+            make_act("reveal", reveal, "folder", keywords=["reveal", "finder", "explorer"]),
             make_act("copy", "复制路径", "copy", keys=copy_path_keys, code=ui::key_of_char('c'), mods=primary | shift, keywords=["copy", "path"]),
           ]
         "clip" => {
           let pinned = r.id.starts_with("pin:") || r.tag == "置顶"
           let is_image = r.hint == "image" || r.tag == "图片"
+          let is_link = !is_image && (r.hint == "link" || r.tag == clip_type_label("link"))
           let del_ok = can_delete()
           let remove = if mac { ui::key_code_backspace } else { ui::key_code_delete }
           let out = [
@@ -2886,6 +2939,9 @@ fn row_actions_of(
             }
           } else {
             out.push(make_act("plain", "粘贴为纯文本", "file-text", keys=if mac { "⇧↵" } else { "Shift+Enter" }, code=ui::key_code_enter, mods=shift, keywords=["plain", "text"]))
+            if is_link {
+              out.push(make_act("open-url", "在浏览器中打开", "external-link", keywords=["open", "browser", "url", "link"]))
+            }
           }
           if pinned {
             out.push(make_act("unpin", "取消置顶", "pin", keys=pin_keys, code=ui::key_of_char('p'), mods=primary | shift, keywords=["unpin", "pin"]))
@@ -3537,6 +3593,7 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
         self.ignore_blur_until_ms.v = 0.0
         (self.sys.notify)("无法打开图片")
       }
+    Ev::ClipUrlReady(text) => self.open_clip_url_text(text)
     Ev::Saved(ok) =>
       if !ok {
         self.notice.set("设置未能保存")

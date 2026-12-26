@@ -74,10 +74,15 @@ pub fn fixture_sys(calls : Calls, mac~ : Bool = true) -> Sys {
       calls.log.push("open " + url)
       true
     },
+    open_path: fn(path) {
+      calls.log.push("open_path " + path)
+      true
+    },
     reveal: fn(path) {
       calls.log.push("reveal " + path)
       true
     },
+    resolve_target: fn(path) { path },
     copy_text: fn(text) {
       calls.copied.v = text
       calls.log.push("copy")
@@ -191,6 +196,13 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
       Cmd::OpenClipImage(id) => {
         calls.log.push("open_clip_image \{id}")
         emit(Ev::ClipImageOpened(true))
+      }
+      Cmd::ResolveClipUrl(id) => {
+        let mut found = ""
+        for c in calls.clips.v {
+          if c.id == id { found = c.text; break }
+        }
+        emit(Ev::ClipUrlReady(found))
       }
       Cmd::Wait(_, tag) => emit(Ev::Waited(tag))
       Cmd::FetchUpdateFeed(url, manual) => {

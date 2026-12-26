@@ -155,7 +155,9 @@ fn native_sys(home : String) -> Sys {
       }
     },
     open_url: fn(url) { hostapi::open_url(url) },
+    open_path: fn(path) { desktop::open_path(path) },
     reveal: fn(path) { hostapi::reveal_file(path) },
+    resolve_target: fn(path) { desktop::resolve_target(path) },
     copy_text: fn(text) { desktop::copy_text(text) },
     put_text: fn(text, paste) { desktop::put_text(text, paste) },
     format_unix: fn(secs) { desktop::format_unix_local(secs) },

@@ -180,6 +180,21 @@ int kb_launch_admin(const char *s, int n) {
   return 0;
 }
 
+Blob *kb_resolve_target(const char *s, int n) {
+  (void)s;
+  (void)n;
+  return NULL;
+}
+
+int kb_open_path(const char *s, int n) {
+  @autoreleasepool {
+    if (!s || n <= 0 || n > 32767 || memchr(s, 0, n)) return 0;
+    NSString *path = utf8(s, n);
+    if (!path || ![NSFileManager.defaultManager fileExistsAtPath:path]) return 0;
+    return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path]] ? 1 : 0;
+  }
+}
+
 static Blob *png(CGImageRef image) {
   if (!image) return NULL;
   NSMutableData *data = [NSMutableData data];
@@ -678,6 +693,16 @@ Blob *kb_encode_text_payload(const char *s, int n) {
     drop(c);
     return out;
   }
+}
+
+Blob *kb_decode_text_payload(const unsigned char *payload, int n) {
+  if (!payload || n <= 0) return NULL;
+  Clip *c = deserialize_payload(payload, (size_t)n, NULL, 0);
+  Blob *out = (c && c->parts[KB_FMT_TEXT] && c->parts[KB_FMT_TEXT]->size > 0)
+              ? blob(c->parts[KB_FMT_TEXT]->bytes, (size_t)c->parts[KB_FMT_TEXT]->size)
+              : NULL;
+  drop(c);
+  return out;
 }
 
 static int copy_text(NSPasteboard *pb, const char *s, int n) {

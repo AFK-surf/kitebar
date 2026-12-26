@@ -24,6 +24,8 @@ extern "C" fn has_image(rows : Ptr, i : Int) -> Int = "kb_image"
 extern "C" fn release(rows : Ptr) -> Unit = "kb_release"
 extern "C" fn native_launch(data : Ptr, n : Int) -> Int = "kb_launch"
 extern "C" fn native_launch_admin(data : Ptr, n : Int) -> Int = "kb_launch_admin"
+extern "C" fn native_resolve_target(data : Ptr, n : Int) -> Ptr = "kb_resolve_target"
+extern "C" fn native_open_path(data : Ptr, n : Int) -> Int = "kb_open_path"
 extern "C" fn native_icon(data : Ptr, n : Int) -> Ptr = "kb_icon"
 extern "C" fn native_preview(id : Int) -> Ptr = "kb_preview"
 extern "C" fn size(p : Ptr) -> Int = "kb_size"
@@ -49,6 +51,7 @@ extern "C" fn native_prepare_clip(payload : Ptr, n : Int, thumb : Ptr, tn : Int)
 extern "C" fn native_discard_ticket(ticket_id : Int) -> Unit = "kb_discard_ticket"
 extern "C" fn native_put_ticket(ticket_id : Int, plain : Int, paste : Int) -> Int = "kb_put_ticket"
 extern "C" fn native_encode_text_payload(data : Ptr, n : Int) -> Ptr = "kb_encode_text_payload"
+extern "C" fn native_decode_text_payload(payload : Ptr, n : Int) -> Ptr = "kb_decode_text_payload"
 extern "C" fn native_stage_ocr_payload(payload : Ptr, n : Int, thumb : Ptr, tn : Int) -> Int = "kb_stage_ocr_payload"
 extern "C" fn native_discard_ocr_token(token : Int) -> Unit = "kb_discard_ocr_token"
 extern "C" fn native_ocr_token(token : Int) -> Ptr = "kb_ocr_token"
@@ -92,6 +95,19 @@ pub fn launch(path : String) -> Bool {
 pub fn launch_admin(path : String) -> Int {
   let b = path.to_bytes()
   unsafe { native_launch_admin(bytes_data_ptr(b), b.length()) }
+}
+
+/// Resolve a known shortcut's real target path when it exists on disk, falling back to `path`.
+pub fn resolve_target(path : String) -> String {
+  let b = path.to_bytes()
+  let resolved = unsafe { take(native_resolve_target(bytes_data_ptr(b), b.length())).to_string() }
+  if resolved != "" { resolved } else { path }
+}
+
+/// Open an existing local file or folder with the OS default handler.
+pub fn open_path(path : String) -> Bool {
+  let b = path.to_bytes()
+  unsafe { native_open_path(bytes_data_ptr(b), b.length()) != 0 }
 }
 
 pub fn icon(path : String) -> Bytes {
@@ -224,6 +240,11 @@ pub fn open_clip_payload(clip_id : Int, payload : Bytes, thumb : Bytes) -> Bool 
 pub fn encode_text_payload(text : String) -> Bytes {
   let b = text.to_bytes()
   unsafe { take(native_encode_text_payload(bytes_data_ptr(b), b.length())) }
+}
+
+/// Decode full untruncated UTF-8 text from a persisted `KBPF` payload (empty if unavailable).
+pub fn decode_text_payload(payload : Bytes) -> String {
+  unsafe { take(native_decode_text_payload(bytes_data_ptr(payload), payload.length())).to_string() }
 }
 
 /// Worker-safe: stage a persisted `KBPF` image payload (+ optional thumb) for off-thread OCR, returning a token (> 0).

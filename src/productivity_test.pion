@@ -15,7 +15,7 @@ test "inline calc row copies result on Enter and equation via action menu" {
   t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
   t.frame(ms=16.0)
   let acts = k.acts()
-  debug_assert(acts.length() == 2 && acts[0].id == "default" && acts[1].id == "equation", "calc actions")
+  debug_assert(acts.length() == 3 && acts[0].id == "default" && acts[1].id == "paste" && acts[2].id == "equation", "calc actions")
   k.run_act("equation")
   debug_assert(calls.copied.v == "(128 + 32) * 1.5 = 240", "copied full equation")
   debug_assert(calls.log.contains("notify 已复制：(128 + 32) * 1.5 = 240"), "equation toast")
