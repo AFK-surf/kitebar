@@ -1408,6 +1408,25 @@ typedef struct {
 
 typedef struct {
   KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *GetAt)(void *, UINT32, KbHString *);
+  HRESULT (STDMETHODCALLTYPE *get_Size)(void *, UINT32 *);
+} KbVecViewHStrVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  HRESULT (STDMETHODCALLTYPE *get_LanguageTag)(void *, KbHString *);
+} KbLangVtbl;
+
+typedef struct {
+  KbInspVtbl base;
+  void *get_Calendars;
+  void *get_Clocks;
+  void *get_Currencies;
+  HRESULT (STDMETHODCALLTYPE *get_Languages)(void *, void **);
+} KbGlobPrefStaticsVtbl;
+
+typedef struct {
+  KbInspVtbl base;
   HRESULT (STDMETHODCALLTYPE *RecognizeAsync)(void *, void *, void **);
   void *get_RecognizerLanguage;
 } KbOcrEngineVtbl;
@@ -1503,6 +1522,61 @@ static IWICBitmapFrameDecode *decode_clip_for_ocr(IWICImagingFactory *wic, Clip 
 static int ocr_diag_step;
 static HRESULT ocr_diag_hr;
 
+static int cjk_lang_group(const wchar_t *tag) {
+  if (!tag || !tag[0]) return 0;
+  if (!_wcsnicmp(tag, L"zh-Hans", 7) || !_wcsnicmp(tag, L"zh-CN", 5) || !_wcsnicmp(tag, L"zh-SG", 5) ||
+      !_wcsicmp(tag, L"zh")) return 1;
+  if (!_wcsnicmp(tag, L"zh-Hant", 7) || !_wcsnicmp(tag, L"zh-TW", 5) || !_wcsnicmp(tag, L"zh-HK", 5) ||
+      !_wcsnicmp(tag, L"zh-MO", 5)) return 2;
+  if (!_wcsnicmp(tag, L"ja", 2) && (tag[2] == 0 || tag[2] == L'-')) return 3;
+  if (!_wcsnicmp(tag, L"ko", 2) && (tag[2] == 0 || tag[2] == L'-')) return 4;
+  return 0;
+}
+
+static void *pick_cjk_ocr_engine(void *ocr_statics, void *avail, KbRoGetFactoryFn ro_factory,
+                                 KbWinStrRefFn str_ref, KbWinStrRawFn str_raw, KbWinStrDelFn str_del) {
+  static const IID iid_glob = {0x01BF4326, 0xED37, 0x4E96, {0xB0,0xE9,0xC1,0x34,0x0D,0x1E,0xA1,0x58}};
+  if (!ocr_statics || !avail) return NULL;
+  UINT32 navail = 0;
+  if (FAILED((*(KbVecViewVtbl **)avail)->get_Size(avail, &navail)) || !navail) return NULL;
+
+  KbHStringHeader hdr;
+  KbHString hname = NULL;
+  const wchar_t cls[] = L"Windows.System.UserProfile.GlobalizationPreferences";
+  void *glob = NULL, *ulangs = NULL, *engine = NULL;
+  if (FAILED(str_ref(cls, (UINT32)(sizeof(cls) / sizeof(wchar_t) - 1), &hdr, &hname)) ||
+      FAILED(ro_factory(hname, &iid_glob, &glob)) || !glob) return NULL;
+  if (SUCCEEDED((*(KbGlobPrefStaticsVtbl **)glob)->get_Languages(glob, &ulangs)) && ulangs) {
+    UINT32 nu = 0;
+    if (SUCCEEDED((*(KbVecViewHStrVtbl **)ulangs)->get_Size(ulangs, &nu))) {
+      for (UINT32 u = 0; u < nu && !engine; ++u) {
+        KbHString hu = NULL;
+        if (FAILED((*(KbVecViewHStrVtbl **)ulangs)->GetAt(ulangs, u, &hu)) || !hu) continue;
+        UINT32 ulen = 0;
+        int want = cjk_lang_group(str_raw(hu, &ulen));
+        str_del(hu);
+        if (!want) continue;
+        for (UINT32 a = 0; a < navail && !engine; ++a) {
+          void *lang = NULL;
+          if (FAILED((*(KbVecViewVtbl **)avail)->GetAt(avail, a, &lang)) || !lang) continue;
+          KbHString ha = NULL;
+          if (SUCCEEDED((*(KbLangVtbl **)lang)->get_LanguageTag(lang, &ha)) && ha) {
+            UINT32 alen = 0;
+            if (cjk_lang_group(str_raw(ha, &alen)) == want) {
+              (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromLanguage(ocr_statics, lang, &engine);
+            }
+            str_del(ha);
+          }
+          kb_com_release(lang);
+        }
+      }
+    }
+    kb_com_release(ulangs);
+  }
+  kb_com_release(glob);
+  return engine;
+}
+
 static Blob *ocr_clip(Clip *c) {
   static const IID iid_buf_factory = {0x71AF914D, 0xC10F, 0x484B, {0xBC,0x50,0x14,0xBC,0x62,0x3B,0x3A,0x27}};
   static const IID iid_buf_bytes   = {0x905A0FEF, 0xBC53, 0x11DF, {0x8C,0x49,0x00,0x1E,0x4F,0xC6,0x86,0xDA}};
@@ -1528,6 +1602,7 @@ static Blob *ocr_clip(Clip *c) {
   }
 
   HRESULT ro_hr = ro_init(1 /* RO_INIT_MULTITHREADED */);
+  if (ro_hr == RPC_E_CHANGED_MODE) ro_hr = ro_init(0 /* RO_INIT_SINGLETHREADED */);
   int need_uninit = SUCCEEDED(ro_hr);
   Blob *out_blob = NULL;
 
@@ -1550,23 +1625,28 @@ static Blob *ocr_clip(Clip *c) {
   if (max_dim == 0 || max_dim > 2048) max_dim = 2048;
 
   ocr_diag_step = 4;
-  ocr_diag_hr = (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromUserProfileLanguages(ocr_statics, &engine);
+  void *langs = NULL;
+  if (SUCCEEDED((*(KbOcrStaticsVtbl **)ocr_statics)->get_AvailableRecognizerLanguages(ocr_statics, &langs)) && langs) {
+    // Prefer a CJK engine in the user's preferred languages since Windows CJK OCR recognizes both CJK and Latin,
+    // whereas en-US on English-UI Windows with Chinese installed drops all Chinese text.
+    engine = pick_cjk_ocr_engine(ocr_statics, langs, ro_factory, str_ref, str_raw, str_del);
+  }
   if (!engine) {
-    void *langs = NULL;
-    if (SUCCEEDED(ocr_diag_hr = (*(KbOcrStaticsVtbl **)ocr_statics)->get_AvailableRecognizerLanguages(ocr_statics, &langs)) && langs) {
-      UINT32 nlangs = 0;
-      if (SUCCEEDED((*(KbVecViewVtbl **)langs)->get_Size(langs, &nlangs))) {
-        for (UINT32 i = 0; i < nlangs && !engine; ++i) {
-          void *lang = NULL;
-          if (SUCCEEDED((*(KbVecViewVtbl **)langs)->GetAt(langs, i, &lang)) && lang) {
-            (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromLanguage(ocr_statics, lang, &engine);
-            kb_com_release(lang);
-          }
+    ocr_diag_hr = (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromUserProfileLanguages(ocr_statics, &engine);
+  }
+  if (!engine && langs) {
+    UINT32 nlangs = 0;
+    if (SUCCEEDED((*(KbVecViewVtbl **)langs)->get_Size(langs, &nlangs))) {
+      for (UINT32 i = 0; i < nlangs && !engine; ++i) {
+        void *lang = NULL;
+        if (SUCCEEDED((*(KbVecViewVtbl **)langs)->GetAt(langs, i, &lang)) && lang) {
+          (*(KbOcrStaticsVtbl **)ocr_statics)->TryCreateFromLanguage(ocr_statics, lang, &engine);
+          kb_com_release(lang);
         }
       }
-      kb_com_release(langs);
     }
   }
+  kb_com_release(langs);
   if (!engine) goto cleanup;
 
   ocr_diag_step = 5;

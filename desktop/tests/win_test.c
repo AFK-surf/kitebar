@@ -743,6 +743,10 @@ int main(void) {
       const wchar_t mixed_in[] = L"hello world \x526a \x8d34 \x677f 123";
       compact_cjk_spaces(mixed_in, wcslen(mixed_in), compacted, 128);
       assert(!wcscmp(compacted, L"hello world \x526a\x8d34\x677f 123"));
+      assert(cjk_lang_group(L"zh-Hans-CN") == 1 && cjk_lang_group(L"zh-CN") == 1);
+      assert(cjk_lang_group(L"zh-Hant-TW") == 2 && cjk_lang_group(L"zh-HK") == 2);
+      assert(cjk_lang_group(L"ja") == 3 && cjk_lang_group(L"ja-JP") == 3);
+      assert(cjk_lang_group(L"ko-KR") == 4 && cjk_lang_group(L"en-US") == 0);
 
       // Render a crisp 480x120 GDI DIB with "KITEBAR 2026" and exercise WinRT OcrEngine path safely.
       BITMAPINFO bmi = {0};
@@ -788,11 +792,11 @@ int main(void) {
       kb_free(pay);
       assert(kb_ocr_token(tok) == NULL); // consumed once
       if (ocr) {
-        printf("Windows WinRT OCR recognized: %.*s\n", ocr->size, (const char *)ocr->bytes);
+        fprintf(stderr, "Windows WinRT OCR recognized: %.*s\n", ocr->size, (const char *)ocr->bytes);
         assert(strstr((const char *)ocr->bytes, "2026") != NULL);
         kb_free(ocr);
       } else {
-        printf("Windows WinRT OCR returned empty (step=%d hr=0x%08lx)\n", ocr_diag_step, (unsigned long)ocr_diag_hr);
+        fprintf(stderr, "Windows WinRT OCR returned empty (step=%d hr=0x%08lx)\n", ocr_diag_step, (unsigned long)ocr_diag_hr);
         assert(ocr_diag_step == 4); // Only acceptable empty path on headless Server runner is no OCR language pack.
       }
     }
