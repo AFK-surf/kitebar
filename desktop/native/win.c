@@ -1520,6 +1520,7 @@ static IWICBitmapFrameDecode *decode_clip_for_ocr(IWICImagingFactory *wic, Clip 
 }
 
 static int ocr_diag_step;
+static int32_t ocr_diag_status;
 static HRESULT ocr_diag_hr;
 
 static int cjk_lang_group(const wchar_t *tag) {
@@ -1585,6 +1586,7 @@ static Blob *ocr_clip(Clip *c) {
   static const IID iid_async_info  = {0x00000036, 0x0000, 0x0000, {0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
 
   ocr_diag_step = 0;
+  ocr_diag_status = 0;
   ocr_diag_hr = S_OK;
   if (!c) return NULL;
   HMODULE combase = LoadLibraryW(L"combase.dll");
@@ -1721,6 +1723,11 @@ static Blob *ocr_clip(Clip *c) {
   for (int tries = 0; tries < 1000; ++tries) {
     if (FAILED(ocr_diag_hr = (*(KbAsyncInfoVtbl **)async_info)->get_Status(async_info, &status)) || status != 0) break;
     Sleep(5);
+  }
+  ocr_diag_status = status;
+  if (status != 1) {
+    HRESULT err_hr = S_OK;
+    if (SUCCEEDED((*(KbAsyncInfoVtbl **)async_info)->get_ErrorCode(async_info, &err_hr))) ocr_diag_hr = err_hr;
   }
   if (status == 1 && SUCCEEDED(ocr_diag_hr = (*(KbAsyncOpVtbl **)async_op)->GetResults(async_op, &ocr_res)) && ocr_res) {
     ocr_diag_step = 13;

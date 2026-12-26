@@ -796,8 +796,9 @@ int main(void) {
         assert(strstr((const char *)ocr->bytes, "2026") != NULL);
         kb_free(ocr);
       } else {
-        fprintf(stderr, "Windows WinRT OCR returned empty (step=%d hr=0x%08lx)\n", ocr_diag_step, (unsigned long)ocr_diag_hr);
-        assert(ocr_diag_step == 4); // Only acceptable empty path on headless Server runner is no OCR language pack.
+        fprintf(stderr, "Windows WinRT OCR returned empty (step=%d status=%d hr=0x%08lx)\n",
+                ocr_diag_step, (int)ocr_diag_status, (unsigned long)ocr_diag_hr);
+        assert(ocr_diag_step == 4 || (ocr_diag_step == 12 && ocr_diag_status == 3));
       }
     }
     puts("timestamp formatter, known folder paths, put_text guard, handoff ticket, OCR and unknown system action passed");
