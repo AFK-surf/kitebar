@@ -55,6 +55,7 @@ extern "C" fn native_decode_text_payload(payload : Ptr, n : Int) -> Ptr = "kb_de
 extern "C" fn native_stage_ocr_payload(payload : Ptr, n : Int, thumb : Ptr, tn : Int) -> Int = "kb_stage_ocr_payload"
 extern "C" fn native_discard_ocr_token(token : Int) -> Unit = "kb_discard_ocr_token"
 extern "C" fn native_ocr_token(token : Int) -> Ptr = "kb_ocr_token"
+extern "C" fn native_payload_image_dims(payload : Ptr, n : Int) -> Int64 = "kb_payload_image_dims"
 extern "C" fn native_take_legacy_run_entry() -> Int = "kb_take_legacy_run_entry"
 
 unsafe fn take(p : Ptr) -> Bytes {
@@ -260,6 +261,20 @@ pub fn discard_ocr_token(token : Int) -> Unit {
 /// OCR worker only: consume a staged token and run native on-device OCR (Apple Vision / WinRT OcrEngine).
 pub fn ocr_token(token : Int) -> String {
   unsafe { take(native_ocr_token(token)).to_string() }
+}
+
+/// Worker-safe: inspect pixel dimensions `(width, height)` of a persisted `KBPF` image payload (`(0, 0)` if unavailable).
+pub fn payload_image_dims(payload : Bytes) -> (Int, Int) {
+  if payload.length() <= 0 {
+    return (0, 0)
+  }
+  let packed = unsafe { native_payload_image_dims(bytes_data_ptr(payload), payload.length()) }
+  if packed <= 0L {
+    return (0, 0)
+  }
+  let w = (packed >> 32).to_int()
+  let h = (packed & 0xFFFFFFFFL).to_int()
+  if w > 0 && h > 0 { (w, h) } else { (0, 0) }
 }
 
 /// Main thread, once at start. Whether a Windows build before 0.1.4 had its own launch-at-login entry, which this

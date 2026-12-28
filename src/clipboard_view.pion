@@ -139,8 +139,131 @@ fn clip_filter_bar(parent : view::View, k : Kite) -> Unit {
   })
 }
 
+pub fn format_clip_bytes(bytes : Int) -> String {
+  if bytes <= 0 {
+    return ""
+  }
+  if bytes < 1024 {
+    return "\{bytes} B"
+  }
+  if bytes < 10240 {
+    let kb10 = (bytes * 10 + 512) / 1024
+    return "\{kb10 / 10}.\{kb10 % 10} KB"
+  }
+  if bytes < 1048576 {
+    let kb = (bytes + 512) / 1024
+    return "\{kb} KB"
+  }
+  let mb10 = (bytes.to_int64() * 10L + 524288L) / 1048576L
+  "\{mb10 / 10L}.\{mb10 % 10L} MB"
+}
+
+pub fn format_clip_datetime(secs : Int64, format_unix : (Int64) -> String) -> String {
+  if secs <= 0L {
+    return ""
+  }
+  let raw = format_unix(secs)
+  if raw.length() >= 19 { raw.slice(0, 19) } else { raw }
+}
+
+fn clip_datetime_year(secs : Int64, format_unix : (Int64) -> String) -> String {
+  let dt = format_clip_datetime(secs, format_unix)
+  if dt.length() >= 4 { dt.slice(0, 4) } else { "" }
+}
+
+pub fn format_clip_image_title(
+  text : String,
+  copied_at : Int64,
+  img_w : Int,
+  img_h : Int,
+  format_unix : (Int64) -> String,
+  current_year : String,
+) -> String {
+  if text.trim() != "" {
+    return clip_title(text)
+  }
+  if copied_at > 0L {
+    let dt = format_clip_datetime(copied_at, format_unix)
+    if dt.length() == 19 {
+      let year = dt.slice(0, 4)
+      let mm = dt.slice(5, 7)
+      let dd = dt.slice(8, 10)
+      let hms = dt.slice(11, 19)
+      if current_year != "" && year != current_year {
+        return "图片 (\{year}/\{mm}/\{dd} \{hms})"
+      }
+      return "图片 (\{mm}/\{dd} \{hms})"
+    }
+  }
+  if img_w > 0 && img_h > 0 {
+    return "图片 (\{img_w}×\{img_h})"
+  }
+  "图片"
+}
+
+#derive(Eq)
+struct ClipPreviewKey {
+  row : Option[Row]
+  pinned : Bool
+  copied_at : Int64
+  ocr : String
+  img_w : Int
+  img_h : Int
+  img_bytes : Int
+  img_fmt : String
+}
+
+fn clip_preview_key_plain(sel : Option[Row]) -> ClipPreviewKey {
+  ClipPreviewKey::{ row: sel, pinned: false, copied_at: 0L, ocr: "", img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "" }
+}
+
+fn clip_preview_key(sel : Option[Row], records : Array[ClipRecord]) -> ClipPreviewKey {
+  match sel {
+    Some(row) if row.id.starts_with("clip:") => {
+      let id = digits(row.id.slice(5, row.id.length()))
+      for r in records {
+        if r.id == id {
+          return ClipPreviewKey::{
+            row: sel,
+            pinned: r.pinned,
+            copied_at: r.copied_at,
+            ocr: r.ocr,
+            img_w: r.img_w,
+            img_h: r.img_h,
+            img_bytes: r.img_bytes,
+            img_fmt: r.img_fmt,
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  clip_preview_key_plain(sel)
+}
+
+fn clip_preview_missing_meta_id(sel : Option[Row], records : Array[ClipRecord]) -> Int {
+  match sel {
+    Some(row) if row.id.starts_with("clip:") => {
+      let id = digits(row.id.slice(5, row.id.length()))
+      for r in records {
+        if r.id == id && r.image && r.img_w == 0 && r.img_bytes == 0 {
+          return id
+        }
+      }
+      0
+    }
+    _ => 0
+  }
+}
+
 fn clip_split(v : view::View, k : Kite) -> Unit {
+  let persistent = k.sys.persistent_clips
   v.row(true)
+  if persistent {
+    v.reacts(fn() { clip_preview_missing_meta_id(k.preview.get(), k.clip_records.get()) }, fn(id : Int) {
+      if id > 0 { k.want_clip_image_meta(id) }
+    })
+  }
   v.box(fn(left : view::View) {
     left.width(284.0).rigid().clips(true)
     clip_filter_bar(left, k)
@@ -152,9 +275,15 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
   v.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
   // Native deduplication preserves the id but replaces the source. The
   // previewed row includes that source even though the list hides it.
-  v.pick(fn() { k.preview.get() }, fn(right : view::View, selection : Option[Row]) {
+  v.pick(fn() {
+    if persistent {
+      clip_preview_key(k.preview.get(), k.clip_records.get())
+    } else {
+      clip_preview_key_plain(k.preview.get())
+    }
+  }, fn(right : view::View, sel : ClipPreviewKey) {
     right.fill().clips(true)
-    let key = match selection { Some(row) => row.id, None => "" }
+    let key = match sel.row { Some(row) => row.id, None => "" }
     if key.starts_with("pin:") {
       let pid = key.slice(4, key.length())
       for p in signals::untracked(fn() { k.settings.get().pinned_clips }) {
@@ -172,7 +301,16 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
       for r in signals::untracked(fn() { k.clip_records.get() }) {
         if r.id == id {
           let c = desktop::Clip::{ id: r.id, text: r.text, source: r.source, image: r.image }
-          clip_detail(right, k, key, c, pinned=r.pinned, ocr=r.ocr)
+          clip_detail(
+            right, k, key, c,
+            pinned=r.pinned,
+            ocr=r.ocr,
+            copied_at=r.copied_at,
+            img_w=r.img_w,
+            img_h=r.img_h,
+            img_bytes=r.img_bytes,
+            img_fmt=r.img_fmt,
+          )
           break
         }
       }
@@ -187,15 +325,43 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
   }, at_once=true)
 }
 
-fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pinned~ : Bool = false, ocr~ : String = "") -> Unit {
+fn clip_detail(
+  right : view::View,
+  k : Kite,
+  key : String,
+  c : desktop::Clip,
+  pinned~ : Bool = false,
+  ocr~ : String = "",
+  copied_at~ : Int64 = 0L,
+  img_w~ : Int = 0,
+  img_h~ : Int = 0,
+  img_bytes~ : Int = 0,
+  img_fmt~ : String = "",
+) -> Unit {
   let kind = clip_kind(c)
-  let type_val = if pinned { "置顶（\{clip_type_label(kind)}）" } else { clip_type_label(kind) }
+  let type_val = if c.image && img_fmt != "" {
+    if pinned { "置顶（图片 · \{img_fmt}）" } else { "图片 (\{img_fmt})" }
+  } else if pinned {
+    "置顶（\{clip_type_label(kind)}）"
+  } else {
+    clip_type_label(kind)
+  }
   let info : Array[(String, String)] = [
     ("来源", if c.source == "" { "未知" } else { c.source }),
     ("类型", type_val),
   ]
-  if c.image && ocr != "" {
-    info.push(("识别文字", clip_title(ocr)))
+  if c.image {
+    let size_text = format_clip_bytes(img_bytes)
+    if img_w > 0 && img_h > 0 && size_text != "" {
+      info.push(("尺寸", "\{img_w} × \{img_h} · \{size_text}"))
+    } else if img_w > 0 && img_h > 0 {
+      info.push(("尺寸", "\{img_w} × \{img_h}"))
+    } else if size_text != "" {
+      info.push(("大小", size_text))
+    }
+    if ocr != "" {
+      info.push(("识别文字", clip_title(ocr)))
+    }
   }
   right.box(fn(preview : view::View) {
     preview.fill().clips(true)
@@ -246,6 +412,10 @@ fn clip_detail(right : view::View, k : Kite, key : String, c : desktop::Clip, pi
       }
     }
   })
+  let copied_text = format_clip_datetime(copied_at, k.sys.format_unix)
+  if copied_text != "" {
+    info.push(("复制时间", copied_text))
+  }
   let header_extra : Option[(view::View) -> Unit] = if c.image && !k.sys.persistent_clips { None } else {
     Some(fn(slot : view::View) { pin_button(slot, k, key, pinned) })
   }
@@ -271,6 +441,26 @@ fn pin_button(slot : view::View, k : Kite, key : String, pinned : Bool) -> Unit 
   })
 }
 
+fn render_info_rows(container : view::View, info : Array[(String, String)], fixed_four : Bool) -> Unit {
+  for i, pair in info {
+    if i > 0 {
+      container.box(fn(sep : view::View) { sep.height(1.0).rigid().ground(fn() { pal().line }) })
+    }
+    container.box(fn(row : view::View) {
+      // Keep the 29-point pitch; the fourth row ends at the footer rule when fixed.
+      row.row(true).height(if fixed_four && i == 3 { 26.0 } else { 28.0 }).rigid().gap(16.0).align_items(view::Along::Middle)
+      row.box(fn(label : view::View) {
+        label.rigid().words(pair.0, look=look(12.0)).ink(fn() { pal().faint })
+      })
+      row.box(fn(space : view::View) { space.fill() })
+      row.box(fn(value : view::View) {
+        value.shrink(1.0).min_width(0.0).words(pair.1, look=look(12.0, weight=500, tabular=true))
+          .ellipsis_past(true).ink(fn() { pal().ink })
+      })
+    })
+  }
+}
+
 /// Reserve four rows even for shorter lists so the preview and first
 /// metadata row stay aligned across clips and quick links.
 fn detail_info(right : view::View, info : Array[(String, String)], header_extra~ : Option[(view::View) -> Unit] = None) -> Unit {
@@ -288,20 +478,14 @@ fn detail_info(right : view::View, info : Array[(String, String)], header_extra~
         None => ()
       }
     })
-    for i, pair in info {
-      if i > 0 {
-        details.box(fn(sep : view::View) { sep.height(1.0).rigid().ground(fn() { pal().line }) })
-      }
-      details.box(fn(row : view::View) {
-        // Keep the 29-point pitch; the fourth row ends at the footer rule.
-        row.row(true).height(if i == 3 { 26.0 } else { 28.0 }).rigid().gap(16.0).align_items(view::Along::Middle)
-        row.box(fn(label : view::View) {
-          label.rigid().words(pair.0, look=look(12.0)).ink(fn() { pal().faint })
-        })
-        row.box(fn(space : view::View) { space.fill() })
-        row.box(fn(value : view::View) {
-          value.shrink(1.0).min_width(0.0).words(pair.1, look=look(12.0, weight=500, tabular=true))
-            .ellipsis_past(true).ink(fn() { pal().ink })
+    if info.length() <= 4 {
+      render_info_rows(details, info, true)
+    } else {
+      details.box(fn(wrap : view::View) {
+        wrap.fill().clips(true)
+        wrap.scroll_column(fn(rows : view::View) {
+          rows.padding((0.0, 0.0, 0.0, 4.0))
+          render_info_rows(rows, info, false)
         })
       })
     }

@@ -804,6 +804,9 @@ static void prepare_image(Clip *c) {
     IWICBitmapFrameDecode *frame = wic ? decode(wic, part, i == KB_FMT_BITMAP) : NULL;
     if (frame) {
       IWICBitmapSource *source = (IWICBitmapSource *)frame;
+      UINT iw = 0, ih = 0;
+      int has_dims = SUCCEEDED(IWICBitmapSource_GetSize(source, &iw, &ih)) && iw > 0 && ih > 0 &&
+                     iw <= KB_MAX_PIXELS / ih;
       Blob *thumb = encode(wic, source, 256);
       if (thumb) {
         size_t extra = sizeof(Blob) + thumb->size;
@@ -812,12 +815,20 @@ static void prepare_image(Clip *c) {
         if (i == KB_FMT_PNG && c->parts[KB_FMT_BITMAP] && c->cost + extra > KB_MAX_BITMAP_ENTRY)
           discard_part(c, KB_FMT_BITMAP);
         size_t limit = c->parts[KB_FMT_BITMAP] ? KB_MAX_BITMAP_ENTRY : KB_MAX_ENTRY;
-        if (c->cost + extra <= limit) c->thumb = thumb;
-        else free(thumb);
+        if (c->cost + extra <= limit) {
+          c->thumb = thumb;
+          if (has_dims) {
+            c->img_w = (uint32_t)iw;
+            c->img_h = (uint32_t)ih;
+          }
+        } else {
+          free(thumb);
+        }
       }
       IWICBitmapFrameDecode_Release(frame);
     }
     if (c->thumb) break;
+    c->img_w = c->img_h = 0;
     discard_part(c, i);
   }
   if (wic) IWICImagingFactory_Release(wic);
@@ -1904,6 +1915,28 @@ Blob *kb_ocr_token(int token) {
   Blob *out = ocr_clip(c);
   drop(c);
   return out;
+}
+
+int64_t kb_payload_image_dims(const unsigned char *payload, int n) {
+  if (!payload || n <= 0) return 0;
+  Clip *c = deserialize_payload(payload, (size_t)n, NULL, 0);
+  if (!c) return 0;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  IWICImagingFactory *wic = factory();
+  IWICBitmapFrameDecode *frame = wic ? decode_clip_for_ocr(wic, c) : NULL;
+  int64_t packed = 0;
+  if (frame) {
+    UINT w = 0, h = 0;
+    if (SUCCEEDED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) && w > 0 && h > 0 &&
+        w <= KB_MAX_PIXELS / h) {
+      packed = ((int64_t)w << 32) | (int64_t)h;
+    }
+    IWICBitmapFrameDecode_Release(frame);
+  }
+  if (wic) IWICImagingFactory_Release(wic);
+  if (SUCCEEDED(hr)) CoUninitialize();
+  drop(c);
+  return packed;
 }
 
 // Kitebar 0.1.1-0.1.3 kept its own "Kitebar" Run value; the host now owns Run\<app id>.

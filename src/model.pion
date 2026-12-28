@@ -83,6 +83,7 @@ pub struct Sys {
   copy_text : (String) -> Bool
   put_text : (String, Bool) -> Int
   format_unix : (Int64) -> String
+  now_unix : () -> Int64
   retry_paste : () -> Int
   hotkey_set : (String, String) -> Bool
   hotkey_clear : (String) -> Unit
@@ -119,6 +120,11 @@ struct CachedClipEntry {
   text : String
   source : String
   ocr : String
+  copied_at : Int64
+  img_w : Int
+  img_h : Int
+  img_bytes : Int
+  img_fmt : String
   image : Bool
   pinned : Bool
   item : engine::Item
@@ -190,6 +196,8 @@ pub struct Kite {
   /// Sequential background OCR queue for image clips (newest first; never spikes CPU).
   ocr_queue : signals::Ref[Array[Int]]
   ocr_busy : signals::Ref[Bool]
+  /// Pre-v3 image clip IDs already queried for lazy metadata backfill this session.
+  meta_asked : signals::Ref[Array[Int]]
   /// Only the current wake may retry a paste. No clip data crosses the worker boundary.
   paste_wake : signals::Ref[Option[(String, Double)]]
   paste_seq : signals::Ref[Int]
@@ -241,6 +249,8 @@ fn secondary_catalogs(
   settings : signals::Signal[Settings],
   clips : signals::Signal[Array[desktop::Clip]],
   link_type : signals::Signal[String],
+  format_unix~ : (Int64) -> String = format_unix_utc,
+  now_unix~ : () -> Int64 = fn() { 0L },
   clip_records~ : Option[signals::Signal[Array[ClipRecord]]] = None,
 ) -> (signals::Computed[Catalog], signals::Computed[Catalog]) {
   let settings_links = signals::computed_by(fn(_old) { settings.get().links }, same=fn(a, b) { a == b })
@@ -252,7 +262,11 @@ fn secondary_catalogs(
   let clip_index = signals::computed_by(
     fn(old) {
       match clip_records {
-        Some(recs) => clip_catalog_persistent(recs.get(), old)
+        Some(recs) => {
+          let now = now_unix()
+          let cur_year = if now > 0L { clip_datetime_year(now, format_unix) } else { "" }
+          clip_catalog_persistent(recs.get(), old, format_unix=format_unix, current_year=cur_year)
+        }
         None => clip_catalog(clips.get(), settings_pinned.get())
       }
     },
@@ -275,6 +289,8 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     settings,
     clips,
     link_type,
+    format_unix=sys.format_unix,
+    now_unix=sys.now_unix,
     clip_records=if sys.persistent_clips { Some(clip_records) } else { None },
   )
   let catalog = signals::computed_by(
@@ -474,6 +490,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     last_clip_click: signals::ref_new(None),
     ocr_queue: signals::ref_new([]),
     ocr_busy: signals::ref_new(false),
+    meta_asked: signals::ref_new([]),
     paste_wake: signals::ref_new(None),
     paste_seq: signals::ref_new(0),
     update: signals::signal_by(UpdateUiState::Idle, same=fn(a, b) { a == b }),
@@ -1249,7 +1266,12 @@ fn clip_catalog(clips : Array[desktop::Clip], pinned : Array[PinnedClip]) -> Cat
   Catalog::{ items, rows, initial: [], favorite_count: 0, clip_cache: Map::new() }
 }
 
-fn clip_catalog_persistent(records : Array[ClipRecord], old : Option[Catalog]) -> Catalog {
+fn clip_catalog_persistent(
+  records : Array[ClipRecord],
+  old : Option[Catalog],
+  format_unix~ : (Int64) -> String = format_unix_utc,
+  current_year~ : String = "",
+) -> Catalog {
   let prev = match old {
     Some(c) => c.clip_cache
     None => Map::new()
@@ -1259,17 +1281,28 @@ fn clip_catalog_persistent(records : Array[ClipRecord], old : Option[Catalog]) -
   let rows : Array[Row] = []
   for r in records {
     match prev.get(r.id) {
-      Some(hit) if hit.text == r.text && hit.source == r.source && hit.ocr == r.ocr && hit.image == r.image && hit.pinned == r.pinned => {
+      Some(hit) if hit.text == r.text && hit.source == r.source && hit.ocr == r.ocr &&
+                   hit.copied_at == r.copied_at && hit.img_w == r.img_w && hit.img_h == r.img_h &&
+                   hit.img_bytes == r.img_bytes && hit.img_fmt == r.img_fmt &&
+                   hit.image == r.image && hit.pinned == r.pinned => {
         next.set(r.id, hit)
         items.push(hit.item)
         rows.push(hit.row)
       }
       _ => {
         let kind = clip_kind_raw(r.text, r.image)
-        let title = if r.image { if r.text != "" { r.text } else { "图片" } } else { clip_title(r.text) }
+        let title = if r.image {
+          format_clip_image_title(r.text, r.copied_at, r.img_w, r.img_h, format_unix, current_year)
+        } else {
+          clip_title(r.text)
+        }
         let id = "clip:\{r.id}"
-        let keywords = if r.image {
-          if r.ocr != "" { [r.ocr] } else { [] }
+        let keywords : Array[String] = if r.image {
+          let kw : Array[String] = []
+          if r.ocr != "" { kw.push(r.ocr) }
+          if r.img_w > 0 && r.img_h > 0 { kw.push("\{r.img_w}x\{r.img_h}") }
+          if r.img_fmt != "" { kw.push(r.img_fmt) }
+          kw
         } else {
           [r.text]
         }
@@ -1288,6 +1321,11 @@ fn clip_catalog_persistent(records : Array[ClipRecord], old : Option[Catalog]) -
           text: r.text,
           source: r.source,
           ocr: r.ocr,
+          copied_at: r.copied_at,
+          img_w: r.img_w,
+          img_h: r.img_h,
+          img_bytes: r.img_bytes,
+          img_fmt: r.img_fmt,
           image: r.image,
           pinned: r.pinned,
           item: it,
@@ -2021,6 +2059,7 @@ pub fn Kite::disable_clips(self : Kite) -> Unit {
   self.watching.set(false)
   (self.sys.clear_clips)()
   self.forget_clip_images()
+  self.meta_asked.v = []
   if self.sys.persistent_clips {
     (self.send)(Cmd::ClearStoredClips)
     let pinned_only : Array[ClipRecord] = []
@@ -2079,6 +2118,7 @@ fn Kite::clear_history_keep_pinned(self : Kite) -> Unit {
   self.cancel_pending_paste()
   (self.sys.clear_clips)()
   self.forget_clip_images()
+  self.meta_asked.v = []
   if self.sys.persistent_clips {
     (self.send)(Cmd::ClearStoredClips)
     let pinned_only : Array[ClipRecord] = []
@@ -2148,6 +2188,14 @@ fn Kite::pinned_act(self : Kite, pid : String, act : String) -> Unit {
       }
     }
   }
+}
+
+pub fn Kite::want_clip_image_meta(self : Kite, id : Int) -> Unit {
+  if !self.sys.persistent_clips || id <= 0 || self.meta_asked.v.contains(id) {
+    return
+  }
+  self.meta_asked.v.push(id)
+  (self.send)(Cmd::LoadClipImageMeta(id))
 }
 
 pub fn Kite::open_clip_image(self : Kite, id : Int) -> Unit {
@@ -2293,6 +2341,11 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
         ui::forget_image("clip:\{id}")
         self.pictures.v = remove_word(self.pictures.v, "clip:\{id}")
         self.asked.v = remove_word(self.asked.v, "clip:\{id}")
+        let kept_meta : Array[Int] = []
+        for mid in self.meta_asked.v {
+          if mid != id { kept_meta.push(mid) }
+        }
+        self.meta_asked.v = kept_meta
         self.refresh_clips()
       } else {
         (self.sys.delete_clip)(id)
@@ -3470,7 +3523,7 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
         }
       }
     }
-    Ev::ClipUpserted(id, copied_at, pinned_at, text, source, image, ocr, ocr_done) => {
+    Ev::ClipUpserted(id, copied_at, pinned_at, text, source, image, ocr, ocr_done, img_w, img_h, img_bytes, img_fmt) => {
       let prev_id = match self.current() { Some(r) => r.id, None => "" }
       let rec = ClipRecord::{
         id,
@@ -3482,6 +3535,10 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
         pinned_at,
         ocr,
         ocr_done,
+        img_w,
+        img_h,
+        img_bytes,
+        img_fmt,
       }
       self.clip_records.set(insert_clip_record(self.clip_records.get(), rec))
       if self.page.get() == Page::Clips && prev_id != "" {
@@ -3489,6 +3546,22 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
       }
       if image && !ocr_done {
         self.enqueue_ocr(id, front=true)
+      }
+    }
+    Ev::ClipImageMeta(id, img_w, img_h, img_bytes, img_fmt) => {
+      let cur = self.clip_records.get()
+      let next : Array[ClipRecord] = []
+      let mut changed = false
+      for r in cur {
+        if r.id == id && (r.img_w != img_w || r.img_h != img_h || r.img_bytes != img_bytes || r.img_fmt != img_fmt) {
+          next.push(ClipRecord::{ ..r, img_w, img_h, img_bytes, img_fmt })
+          changed = true
+        } else {
+          next.push(r)
+        }
+      }
+      if changed {
+        self.clip_records.set(next)
       }
     }
     Ev::ClipOcrStaged(id, token) => {
