@@ -5,6 +5,34 @@ import "fs"
 import "hostapi"
 import "utf16"
 
+fn write_u32_be(out : Bytes, off : Int, v : Int) -> Unit {
+  out[off] = ((v >> 24) & 255).to_byte()
+  out[off + 1] = ((v >> 16) & 255).to_byte()
+  out[off + 2] = ((v >> 8) & 255).to_byte()
+  out[off + 3] = (v & 255).to_byte()
+}
+
+fn synthetic_png_bytes(w : Int, h : Int, total_len : Int) -> Bytes {
+  let n = if total_len < 24 { 24 } else { total_len }
+  let png = Bytes::new(n)
+  png[0] = 0x89.to_byte(); png[1] = 0x50.to_byte(); png[2] = 0x4E.to_byte(); png[3] = 0x47.to_byte()
+  png[4] = 0x0D.to_byte(); png[5] = 0x0A.to_byte(); png[6] = 0x1A.to_byte(); png[7] = 0x0A.to_byte()
+  write_u32_be(png, 8, 13)
+  png[12] = 73.to_byte(); png[13] = 72.to_byte(); png[14] = 68.to_byte(); png[15] = 82.to_byte()
+  write_u32_be(png, 16, w)
+  write_u32_be(png, 20, h)
+  for i in 24..<n { png[i] = ((i * 13 + 7) & 255).to_byte() }
+  png
+}
+
+fn empty_clip_record() -> ClipRecord {
+  ClipRecord::{
+    id: 0, text: "", source: "", image: false, pinned: false,
+    copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true,
+    img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+  }
+}
+
 fn synthetic_image_kbpf(png : Bytes) -> Bytes {
   // KBPF v1: magic(4) + ver(4) + platform(4) + dib_bytes(4) + 6*(len(4) + bytes)
   let total = 16 + 6 * 4 + png.length()
@@ -63,28 +91,24 @@ test "clip_store: encrypts at rest, splits small vs large/image blobs, survives 
   let large_payload = desktop::encode_text_payload(large_secret)
   debug_assert(small_payload.length() > 40 && large_payload.length() > CLIP_SMALL_THRESHOLD, "native KBPF payloads encoded")
 
-  let png_bytes = Bytes::new(2048)
-  png_bytes[0] = 0x89.to_byte()
-  png_bytes[1] = 0x50.to_byte()
-  png_bytes[2] = 0x4E.to_byte()
-  png_bytes[3] = 0x47.to_byte()
-  for i in 4..<png_bytes.length() { png_bytes[i] = ((i * 13 + 7) & 255).to_byte() }
+  let png_bytes = synthetic_png_bytes(1920, 1080, 2048)
   let thumb_bytes = "\x89PNG\r\n\x1a\nthumb-preview-payload".to_bytes()
   let img_payload = synthetic_image_kbpf(png_bytes)
 
   let store = ClipStore::new(data, file_only_key=true)
   let c1 = match store.ingest_envelope(w, build_capture_envelope(false, small_secret, "记事本", Bytes::new(0), small_payload), now) {
     Some(r) => r
-    None => { debug_assert(false, "ingest small clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true } }
+    None => { debug_assert(false, "ingest small clip"); empty_clip_record() }
   }
   let c2 = match store.ingest_envelope(w, build_capture_envelope(false, large_secret.slice(0, 4096), "终端", Bytes::new(0), large_payload), now + 1L) {
     Some(r) => r
-    None => { debug_assert(false, "ingest large clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true } }
+    None => { debug_assert(false, "ingest large clip"); empty_clip_record() }
   }
-  let c3 = match store.ingest_envelope(w, build_capture_envelope(true, "", "PinShot", thumb_bytes, img_payload), now + 2L) {
+  let c3 = match store.ingest_envelope(w, build_capture_envelope(true, "", "PinShot", thumb_bytes, img_payload, img_w=1920, img_h=1080), now + 2L) {
     Some(r) => r
-    None => { debug_assert(false, "ingest image clip"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: false } }
+    None => { debug_assert(false, "ingest image clip"); empty_clip_record() }
   }
+  debug_assert(c3.img_w == 1920 && c3.img_h == 1080 && c3.img_bytes == 2048 && c3.img_fmt == "PNG", "image metadata captured on ingest")
   store.close(w)
 
   // Verify zero plaintext leakage in kitebar.db AND clips/*.enc on disk.
@@ -122,6 +146,7 @@ test "clip_store: encrypts at rest, splits small vs large/image blobs, survives 
   let loaded = store2.load_index(w, "3m", now + 10L)
   debug_assert(loaded.length() == 3, "all 3 clips survived reopen")
   debug_assert(loaded[0].id == c3.id && loaded[0].image && loaded[0].source == "PinShot", "newest image first")
+  debug_assert(loaded[0].img_w == 1920 && loaded[0].img_h == 1080 && loaded[0].img_bytes == 2048 && loaded[0].img_fmt == "PNG", "image metadata survived reopen")
   debug_assert(loaded[1].id == c2.id && !loaded[1].image, "large text second")
   debug_assert(loaded[2].id == c1.id && loaded[2].text == small_secret, "small text third")
   debug_assert(fs::lstat(w, orphan).is_err(), "orphan .enc swept cleanly on open")
@@ -151,13 +176,14 @@ test "clip_store: encrypts at rest, splits small vs large/image blobs, survives 
   let store2 = ClipStore::new(data, file_only_key=true)
   let loaded_ocr = store2.load_index(w, "3m", now + 15L)
   debug_assert(loaded_ocr[0].id == c3.id && loaded_ocr[0].ocr_done && loaded_ocr[0].ocr == ocr_secret, "OCR persisted across reopen")
+  debug_assert(loaded_ocr[0].img_w == 1920 && loaded_ocr[0].img_h == 1080 && loaded_ocr[0].img_bytes == 2048 && loaded_ocr[0].img_fmt == "PNG", "save_ocr preserved image metadata")
 
   // Pin BOTH the image clip AND the >64 KiB text clip; duplicate image copy preserves pin, OCR & updates source.
   debug_assert(store2.set_pinned(w, c3.id, true, now + 20L).is_some(), "pin image clip")
   debug_assert(store2.set_pinned(w, c2.id, true, now + 21L).is_some(), "pin >64KiB text clip")
   let dup = store2.ingest_envelope(w, build_capture_envelope(true, "", "Chrome", thumb_bytes, img_payload), now + 30L)
   match dup {
-    Some(r) => debug_assert(r.id == c3.id && r.pinned && r.source == "Chrome" && r.ocr_done && r.ocr == ocr_secret, "duplicate reuses id, keeps pin + OCR, updates source")
+    Some(r) => debug_assert(r.id == c3.id && r.pinned && r.source == "Chrome" && r.ocr_done && r.ocr == ocr_secret && r.img_w == 1920 && r.img_h == 1080 && r.img_fmt == "PNG", "duplicate reuses id, keeps pin + OCR + image metadata, updates source")
     None => debug_assert(false, "dedup image")
   }
 
@@ -204,7 +230,7 @@ test "clip_store: migrates legacy pinned_clips once and enforces time-based rete
   let _ = store.ingest_envelope(w, build_capture_envelope(false, "clip-100-days-old", "C", Bytes::new(0), p100), now - 100L * day)
   let old_pin = match store.ingest_envelope(w, build_capture_envelope(false, "clip-100-days-pinned", "D", Bytes::new(0), p100_pin), now - 100L * day) {
     Some(r) => r
-    None => { debug_assert(false, "ingest old pin"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true } }
+    None => { debug_assert(false, "ingest old pin"); empty_clip_record() }
   }
   debug_assert(store.set_pinned(w, old_pin.id, true, now - 100L * day).is_some(), "pin 100d clip")
 
@@ -250,8 +276,8 @@ test "persistent Kite UI: pins images, rejects stale paste tickets, and flushes 
   debug_assert(cmds.contains("load_clips:3m"), "startup loads clip index with default 3m retention")
 
   let records = [
-    ClipRecord::{ id: 10, text: "", source: "PinShot", image: true, pinned: false, copied_at: 200L, pinned_at: 0L, ocr: "", ocr_done: false },
-    ClipRecord::{ id: 11, text: "hello world", source: "记事本", image: false, pinned: false, copied_at: 100L, pinned_at: 0L, ocr: "", ocr_done: true },
+    ClipRecord::{ id: 10, text: "", source: "PinShot", image: true, pinned: false, copied_at: 1798460621L, pinned_at: 0L, ocr: "", ocr_done: false, img_w: 1920, img_h: 1080, img_bytes: 462848, img_fmt: "PNG" },
+    ClipRecord::{ id: 11, text: "hello world", source: "记事本", image: false, pinned: false, copied_at: 100L, pinned_at: 0L, ocr: "", ocr_done: true, img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "" },
   ]
   k.event(Ev::ClipsLoaded(encode_clip_records(records)))
   debug_assert(cmds.contains("stage_ocr:10"), "un-OCRd image clip queued automatically on load")
@@ -336,6 +362,10 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
       pinned_at: if i == 0 { 1800000000L } else { 0L },
       ocr: if is_img { "发票代码 OCR_BENCH_9500" } else { "" },
       ocr_done: true,
+      img_w: if is_img { 1280 } else { 0 },
+      img_h: if is_img { 720 } else { 0 },
+      img_bytes: if is_img { 120000 } else { 0 },
+      img_fmt: if is_img { "PNG" } else { "" },
     })
   }
   let cat = clip_catalog_persistent(records, None)
@@ -363,6 +393,10 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
     pinned_at: 0L,
     ocr: "",
     ocr_done: true,
+    img_w: 0,
+    img_h: 0,
+    img_bytes: 0,
+    img_fmt: "",
   })
   let t1 = hostapi::now()
   let cat2 = clip_catalog_persistent(next_records, Some(cat))
@@ -569,7 +603,7 @@ test "chaos monkey: 300 randomized mutations, crash/reopens, AEAD tamper, orphan
   let tamper_payload = desktop::encode_text_payload("TAMPER_TARGET_" + utf16::str_repeat("T", 70000))
   let tamper_rec = match store.ingest_envelope(w, build_capture_envelope(false, "TAMPER_TARGET", "Test", Bytes::new(0), tamper_payload), clock + 1L) {
     Some(r) => r
-    None => { debug_assert(false, "ingest tamper target"); ClipRecord::{ id: 0, text: "", source: "", image: false, pinned: false, copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true } }
+    None => { debug_assert(false, "ingest tamper target"); empty_clip_record() }
   }
   let clips_folder = fs::join(data, CLIPS_SUBDIR)
   let mut tampered_any = false
@@ -592,5 +626,87 @@ test "chaos monkey: 300 randomized mutations, crash/reopens, AEAD tamper, orphan
   debug_assert(tampered_any, "located large .enc file for AEAD tamper injection")
   debug_assert(store.read_payload(w, tamper_rec.id).is_none(), "AEAD rejected tampered external ciphertext")
   store.close(w)
+  fs::remove_all(w, root) |> ignore
+}
+
+test "clip_store: parses PNG/BMP/TIFF KBPF headers and lazily backfills pre-v3 image metadata" (w : World) {
+  // 1. PNG IHDR big-endian dimensions and byte count.
+  let png = synthetic_png_bytes(2560, 1440, 5120)
+  debug_assert(parse_kbpf_image_info(synthetic_image_kbpf(png)) == (2560, 1440, 5120, "PNG"), "PNG header parsed")
+
+  // 2. Windows uncompressed top-down CF_DIB (negative biHeight).
+  let dib = Bytes::new(40 + 64)
+  write_u32_le(dib, 0, 40)
+  write_u32_le(dib, 4, 1280)
+  write_u32_le(dib, 8, -720)
+  let dib_kbpf = Bytes::new(16 + 24 + dib.length())
+  dib_kbpf[0] = 75.to_byte(); dib_kbpf[1] = 66.to_byte(); dib_kbpf[2] = 80.to_byte(); dib_kbpf[3] = 70.to_byte()
+  write_u32_le(dib_kbpf, 4, 1)
+  write_u32_le(dib_kbpf, 8, 1)
+  write_u32_le(dib_kbpf, 12, 0)
+  write_u32_le(dib_kbpf, 16 + 5 * 4, dib.length())
+  for i in 0..<dib.length() { dib_kbpf[16 + 24 + i] = dib[i] }
+  debug_assert(parse_kbpf_image_info(dib_kbpf) == (1280, 720, dib.length(), "BMP"), "uncompressed DIB parsed")
+
+  // 3. Windows XPRESS-compressed DIB reports original uncompressed byte size and BMP format.
+  write_u32_le(dib_kbpf, 12, 33177640)
+  debug_assert(parse_kbpf_image_info(dib_kbpf) == (0, 0, 33177640, "BMP"), "compressed DIB reports dib_bytes")
+
+  // 4. macOS little-endian TIFF with EXIF orientation=6 swaps display width and height.
+  let tiff = Bytes::new(8 + 2 + 3 * 12)
+  tiff[0] = 73.to_byte(); tiff[1] = 73.to_byte()
+  tiff[2] = 42.to_byte(); tiff[3] = 0.to_byte()
+  write_u32_le(tiff, 4, 8)
+  tiff[8] = 3.to_byte(); tiff[9] = 0.to_byte()
+  // tag 256 (ImageWidth = 800)
+  tiff[10] = 0.to_byte(); tiff[11] = 1.to_byte(); tiff[12] = 4.to_byte(); write_u32_le(tiff, 14, 1); write_u32_le(tiff, 18, 800)
+  // tag 257 (ImageLength = 600)
+  tiff[22] = 1.to_byte(); tiff[23] = 1.to_byte(); tiff[24] = 4.to_byte(); write_u32_le(tiff, 26, 1); write_u32_le(tiff, 30, 600)
+  // tag 274 (Orientation = 6, 90deg CW)
+  tiff[34] = 18.to_byte(); tiff[35] = 1.to_byte(); tiff[36] = 3.to_byte(); write_u32_le(tiff, 38, 1); tiff[42] = 6.to_byte()
+  let tiff_kbpf = Bytes::new(16 + 24 + tiff.length())
+  tiff_kbpf[0] = 75.to_byte(); tiff_kbpf[1] = 66.to_byte(); tiff_kbpf[2] = 80.to_byte(); tiff_kbpf[3] = 70.to_byte()
+  write_u32_le(tiff_kbpf, 4, 1)
+  write_u32_le(tiff_kbpf, 8, 0)
+  write_u32_le(tiff_kbpf, 16 + 5 * 4, tiff.length())
+  for i in 0..<tiff.length() { tiff_kbpf[16 + 24 + i] = tiff[i] }
+  debug_assert(parse_kbpf_image_info(tiff_kbpf) == (600, 800, tiff.length(), "TIFF"), "oriented TIFF parsed")
+
+  // 5. Lazy backfill on a simulated legacy v2 sealed_meta row persists into kitebar.db.
+  let root = store_root(w, "clip-image-backfill")
+  let data = fs::join(root, "surf.afk.kitebar")
+  let store = ClipStore::new(data, file_only_key=true)
+  let raw_pay = synthetic_image_kbpf(png)
+  let rec = match store.ingest_envelope(w, build_capture_envelope(true, "", "PinShot", "thumb".to_bytes(), raw_pay), 1798460621L) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest backfill image"); empty_clip_record() }
+  }
+  // Overwrite sealed_meta with a legacy v2 record (zero image metadata) to simulate pre-upgrade DB.
+  match (store.ensure_db(w), store.ensure_key(w)) {
+    (Some(db), Some(key)) =>
+      match seal_meta(w, key, rec.id, "", "PinShot", ocr="旧截图文字", ocr_done=true) {
+        Ok(legacy_meta) =>
+          db.transaction(fn(d) {
+            let up = d.prepare("UPDATE clips SET sealed_meta = ?1 WHERE id = ?2")?
+            up.bind_blob(1, legacy_meta)?
+            up.bind_int64(2, rec.id.to_int64())?
+            let _ = up.step()?
+            up.finalize()
+          }) |> ignore
+        Err(_) => debug_assert(false, "seal legacy v2 meta")
+      }
+    _ => debug_assert(false, "db/key ready")
+  }
+  let before = store.load_index(w, "3m", 1798460700L)
+  debug_assert(before.length() == 1 && before[0].img_w == 0 && before[0].img_bytes == 0 && before[0].ocr == "旧截图文字", "legacy v2 row reads cleanly with zero image meta")
+  match store.inspect_image_meta(w, rec.id) {
+    Some((iw, ih, ib, ifmt)) => debug_assert(iw == 2560 && ih == 1440 && ib == 5120 && ifmt == "PNG", "lazy backfill resolved PNG meta")
+    None => debug_assert(false, "inspect_image_meta failed")
+  }
+  store.close(w)
+  let store2 = ClipStore::new(data, file_only_key=true)
+  let after = store2.load_index(w, "3m", 1798460700L)
+  debug_assert(after.length() == 1 && after[0].img_w == 2560 && after[0].img_h == 1440 && after[0].img_bytes == 5120 && after[0].img_fmt == "PNG" && after[0].ocr == "旧截图文字", "backfilled meta persisted without losing OCR")
+  store2.close(w)
   fs::remove_all(w, root) |> ignore
 }

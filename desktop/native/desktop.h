@@ -150,6 +150,7 @@ typedef struct {
   size_t cost;
   Blob *parts[KB_FMT_FORMATS], *thumb;
   char text[KB_MAX_TEXT + 1], source[256];
+  uint32_t img_w, img_h;
 #ifdef _WIN32
   int dib_bytes; // Original byte count for internally compressed CF_DIB only.
 #endif
@@ -433,13 +434,14 @@ static Blob *serialize_captured_clip(Clip *c) {
   size_t src_len = strlen(c->source);
   size_t thumb_len = (size_t)kb_size(c->thumb);
   size_t pay_len = payload_byte_size(c);
-  size_t total = 28 + text_len + src_len + thumb_len + pay_len;
+  int has_dims = c->img_w > 0 && c->img_h > 0;
+  size_t total = 28 + text_len + src_len + thumb_len + pay_len + (has_dims ? 8 : 0);
   Blob *b = blob_alloc(total);
   if (!b) return NULL;
   unsigned char *p = b->bytes;
   memcpy(p, "KBCP", 4);
   put_u32_le(p + 4, 1u);
-  put_u32_le(p + 8, c->thumb ? 1u : 0u);
+  put_u32_le(p + 8, (c->thumb ? 1u : 0u) | (has_dims ? 2u : 0u));
   size_t off = 12;
   put_u32_le(p + off, (uint32_t)text_len); off += 4;
   if (text_len) { memcpy(p + off, c->text, text_len); off += text_len; }
@@ -449,6 +451,11 @@ static Blob *serialize_captured_clip(Clip *c) {
   if (thumb_len) { memcpy(p + off, c->thumb->bytes, thumb_len); off += thumb_len; }
   put_u32_le(p + off, (uint32_t)pay_len); off += 4;
   write_payload_bytes(p + off, c);
+  off += pay_len;
+  if (has_dims) {
+    put_u32_le(p + off, c->img_w); off += 4;
+    put_u32_le(p + off, c->img_h);
+  }
   return b;
 }
 

@@ -230,13 +230,18 @@ Blob *kb_icon(const char *s, int n) {
 }
 
 // Capture happens on a serial queue, independent of Invar's frame loop.
-static Blob *thumbnail(NSData *data) {
+static Blob *thumbnail(NSData *data, uint32_t *out_w, uint32_t *out_h) {
+  if (out_w) *out_w = 0;
+  if (out_h) *out_h = 0;
   NSDictionary *opts = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
   CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)opts);
   if (!src) return NULL;
   NSDictionary *meta = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
   long long w = [meta[(__bridge NSString *)kCGImagePropertyPixelWidth] longLongValue];
   long long h = [meta[(__bridge NSString *)kCGImagePropertyPixelHeight] longLongValue];
+  int orient = [meta[(__bridge NSString *)kCGImagePropertyOrientation] intValue];
+  long long dw = (orient >= 5 && orient <= 8) ? h : w;
+  long long dh = (orient >= 5 && orient <= 8) ? w : h;
   Blob *out = NULL;
   if (w > 0 && h > 0 && w <= KB_MAX_PIXELS / h) {
     NSDictionary *scale = @{(__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
@@ -245,6 +250,10 @@ static Blob *thumbnail(NSData *data) {
     CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)scale);
     out = png(image);
     if (image) CGImageRelease(image);
+    if (out && dw > 0 && dh > 0) {
+      if (out_w) *out_w = (uint32_t)dw;
+      if (out_h) *out_h = (uint32_t)dh;
+    }
   }
   CFRelease(src);
   return out;
@@ -283,13 +292,16 @@ static void capture_part(Clip *c, int i, NSData *d) {
     if (i == KB_FMT_TEXT || part > available / 2) return;
   }
   if (i == KB_FMT_PNG || i == KB_FMT_BITMAP) {
-    Blob *thumb = thumbnail(d);
+    uint32_t iw = 0, ih = 0;
+    Blob *thumb = thumbnail(d, &iw, &ih);
     if (!thumb) return;
     if (sizeof(Blob) + thumb->size > available - part || !add_part(c, i, d.bytes, d.length)) {
       free(thumb);
       return;
     }
     c->thumb = thumb;
+    c->img_w = iw;
+    c->img_h = ih;
     return;
   }
   add_part(c, i, d.bytes, d.length);
@@ -898,5 +910,35 @@ Blob *kb_ocr_token(int token) {
     Blob *out = ocr_clip(c);
     drop(c);
     return out;
+  }
+}
+
+int64_t kb_payload_image_dims(const unsigned char *payload, int n) {
+  @autoreleasepool {
+    if (!payload || n <= 0) return 0;
+    Clip *c = deserialize_payload(payload, (size_t)n, NULL, 0);
+    if (!c) return 0;
+    Blob *src = c->parts[KB_FMT_PNG] ? c->parts[KB_FMT_PNG] : c->parts[KB_FMT_BITMAP];
+    int64_t packed = 0;
+    if (src && src->size > 0) {
+      NSData *data = [NSData dataWithBytesNoCopy:src->bytes length:(NSUInteger)src->size freeWhenDone:NO];
+      NSDictionary *opts = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
+      CGImageSourceRef img = CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)opts);
+      if (img) {
+        NSDictionary *meta = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(img, 0, NULL));
+        CFRelease(img);
+        long long w = [meta[(__bridge NSString *)kCGImagePropertyPixelWidth] longLongValue];
+        long long h = [meta[(__bridge NSString *)kCGImagePropertyPixelHeight] longLongValue];
+        int orient = [meta[(__bridge NSString *)kCGImagePropertyOrientation] intValue];
+        if (orient >= 5 && orient <= 8) {
+          long long tmp = w; w = h; h = tmp;
+        }
+        if (w > 0 && h > 0 && w <= KB_MAX_PIXELS / h) {
+          packed = ((int64_t)w << 32) | (int64_t)h;
+        }
+      }
+    }
+    drop(c);
+    return packed;
   }
 }

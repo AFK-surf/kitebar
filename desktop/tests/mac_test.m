@@ -31,7 +31,7 @@ static void test_budget(NSData *image) {
     assert(!!c->parts[KB_FMT_URL] == !missing && c->cost <= KB_MAX_ENTRY);
     drop(c);
   }
-  Blob *preview = thumbnail(image);
+  Blob *preview = thumbnail(image, NULL, NULL);
   assert(preview);
   size_t both = image.length + preview->size + 2 * sizeof(Blob);
   free(preview);
@@ -161,6 +161,16 @@ static void test_pasteboard(void) {
   assert([pb setData:[NSData dataWithBytes:b->bytes length:b->size] forType:NSPasteboardTypePNG]);
   observe(pb, @"Fixture");
   assert(length == 2 && history[0]->thumb && history[0]->thumb->size < b->size);
+  assert(history[0]->img_w == 512 && history[0]->img_h == 512);
+  {
+    Blob *env = serialize_captured_clip(history[0]);
+    assert(env && env->size > 36 && (get_u32_le(env->bytes + 8) & 3u) == 3u);
+    assert(get_u32_le(env->bytes + env->size - 8) == 512u && get_u32_le(env->bytes + env->size - 4) == 512u);
+    kb_free(env);
+    Blob *pay = serialize_payload(history[0]);
+    assert(pay && kb_payload_image_dims(pay->bytes, pay->size) == (((int64_t)512 << 32) | 512));
+    kb_free(pay);
+  }
   assert(restore(pb, history[0], 1, 0) == 0 && restore(pb, history[0], 0, 0) == 1);
   NSData *d = [pb dataForType:NSPasteboardTypePNG];
   assert(d.length == (size_t)b->size && !memcmp(d.bytes, b->bytes, d.length));

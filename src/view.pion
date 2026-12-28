@@ -647,8 +647,8 @@ fn row(rv : view::View, k : Kite, e : signals::Signal[(Int, Row)]) -> Unit {
 fn row_content(rv : view::View, k : Kite, r : () -> Row) -> Unit {
   let page = signals::untracked(fn() { k.page.get() })
   if page == Page::Clips { clip_icon(rv, k, r) } else { item_icon(rv, k, r) }
-  // A result's digits keep one width, so a figure does not shift as it is typed.
-  let figures = signals::untracked(fn() { r().kind == "calc" })
+  // A result's digits keep one width, so figures and timestamps stay aligned.
+  let figures = signals::untracked(fn() { r().kind == "calc" || (r().kind == "clip" && r().hint == "image") })
   rv.box(fn(words : view::View) {
     words.row(true).fill().min_width(0.0).gap(12.0).align_items(view::Along::Middle)
     // The 14-point title and the 13-point subtitle share one baseline; the keycaps after them stay centred on the row.

@@ -442,6 +442,17 @@ static void test_large_images(void) {
     assert(length == i + 2 && history[i + 1]->id == first);
     Clip *saved = history[0];
     assert(!saved->parts[KB_FMT_PNG] && saved->dib_bytes >= (int)size);
+    assert(saved->img_w == (uint32_t)w && saved->img_h == (uint32_t)h);
+    {
+      Blob *env = serialize_captured_clip(saved);
+      assert(env && env->size > 36 && (get_u32_le(env->bytes + 8) & 3u) == 3u);
+      assert(get_u32_le(env->bytes + env->size - 8) == (uint32_t)w &&
+             get_u32_le(env->bytes + env->size - 4) == (uint32_t)h);
+      kb_free(env);
+      Blob *pay = serialize_payload(saved);
+      assert(pay && kb_payload_image_dims(pay->bytes, pay->size) == (((int64_t)w << 32) | (int64_t)h));
+      kb_free(pay);
+    }
     check_cost(saved, w, h);
     IWICImagingFactory *wic = factory();
     assert(wic);

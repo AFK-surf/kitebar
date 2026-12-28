@@ -273,3 +273,75 @@ test "clicking an image clip preview opens it in the default app without closing
   w.close()
   t.dispose()
 }
+
+test "image metadata formatting and Raycast-style persistent clip list and detail panel" {
+  debug_assert(format_clip_bytes(0) == "", "zero bytes hidden")
+  debug_assert(format_clip_bytes(512) == "512 B", "bytes")
+  debug_assert(format_clip_bytes(4300) == "4.2 KB", "small KB with decimal")
+  debug_assert(format_clip_bytes(462848) == "452 KB", "larger KB integer")
+  debug_assert(format_clip_bytes(1563535) == "1.5 MB", "megabytes")
+
+  // 2026-12-28 12:23:41 UTC = 1798460621; 2025-12-28 12:23:41 UTC = 1766924621
+  let ts_2026 = 1798460621L
+  let ts_2025 = 1766924621L
+  debug_assert(format_clip_image_title("", ts_2026, 1920, 1080, format_unix_utc, "2026") == "图片 (12/28 12:23:41)", "same-year title")
+  debug_assert(format_clip_image_title("", ts_2025, 1920, 1080, format_unix_utc, "2026") == "图片 (2025/12/28 12:23:41)", "cross-year title")
+  debug_assert(format_clip_image_title("", 0L, 1920, 1080, format_unix_utc, "2026") == "图片 (1920×1080)", "dims fallback without timestamp")
+  debug_assert(format_clip_image_title("", 0L, 0, 0, format_unix_utc, "2026") == "图片", "bare fallback")
+  debug_assert(format_clip_image_title("设计稿.png", ts_2026, 1920, 1080, format_unix_utc, "2026") == "设计稿.png", "explicit text kept")
+
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), persistent_clips: true, now_unix: fn() { ts_2026 } }
+  let cmds : Array[String] = []
+  let k = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::LoadClipImageMeta(id) => cmds.push("load_meta:\{id}")
+      _ => ()
+    }
+  })
+  k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true }))
+  k.clip_records.set([
+    ClipRecord::{
+      id: 21, text: "", source: "PinShot", image: true, pinned: false,
+      copied_at: ts_2026, pinned_at: 0L, ocr: "", ocr_done: true,
+      img_w: 1920, img_h: 1080, img_bytes: 462848, img_fmt: "PNG",
+    },
+    ClipRecord::{
+      id: 22, text: "", source: "Microsoft Edge", image: true, pinned: false,
+      copied_at: ts_2026 - 6L, pinned_at: 0L, ocr: "", ocr_done: true,
+      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+    },
+  ])
+  k.summon(Page::Clips)
+  let t = panel_tester(k)
+  // Left list shows timestamped titles instead of identical "图片" labels.
+  debug_assert(t.find("图片 (12/28 12:23:41)").is_some(), "first image row shows timestamp")
+  debug_assert(t.find("图片 (12/28 12:23:35)").is_some(), "second image row distinguishes 6s earlier capture")
+  // Right information panel shows Source, Type(PNG), Dimensions+Size, and Copied time without scrolling.
+  debug_assert(t.find("PinShot").is_some(), "source shown")
+  debug_assert(t.find("图片 (PNG)").is_some(), "format shown in type")
+  debug_assert(t.find("1920 × 1080 · 452 KB").is_some(), "dimensions and size shown")
+  debug_assert(t.find("2026-12-28 12:23:41").is_some(), "copied timestamp shown")
+  t.assert_ui_craft()
+
+  // Selecting an older pre-v3 image triggers lazy metadata load once and reactively updates the detail pane.
+  k.select(1)
+  t.frame(ms=16.0)
+  debug_assert(cmds == ["load_meta:22"], "pre-v3 image requests lazy backfill once")
+  k.event(Ev::ClipImageMeta(22, 2560, 1440, 1563535, "PNG"))
+  t.frame(ms=16.0)
+  debug_assert(t.find("2560 × 1440 · 1.5 MB").is_some(), "detail pane updated reactively on ClipImageMeta")
+  debug_assert(t.find("图片 (PNG)").is_some(), "format updated reactively")
+
+  // Adding OCR text produces 5 info rows cleanly inside the scrollable 151pt information box.
+  k.event(Ev::ClipOcrDone(22, "发票代码 2026"))
+  t.frame(ms=16.0)
+  debug_assert(t.find("发票代码 2026").is_some(), "OCR snippet shown in info rows")
+  t.assert_ui_craft()
+
+  // Image dimensions and format are also searchable.
+  k.set_query("2560x1440")
+  debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id == "clip:22", "image matched by dimensions")
+  k.set_query("")
+  t.dispose()
+}

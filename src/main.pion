@@ -8,6 +8,7 @@ import "hostapi"
 import "os"
 import "signals"
 import "ui"
+import "updater_sys"
 import "view"
 
 pub fn main(world : World) -> Int {
@@ -161,6 +162,7 @@ fn native_sys(home : String) -> Sys {
     copy_text: fn(text) { desktop::copy_text(text) },
     put_text: fn(text, paste) { desktop::put_text(text, paste) },
     format_unix: fn(secs) { desktop::format_unix_local(secs) },
+    now_unix: fn() { updater_sys::wall_unix() },
     retry_paste: fn() { desktop::retry_paste() },
     hotkey_set: fn(id, accel) { hostapi::hotkey_set(id, accel) },
     hotkey_clear: fn(id) { hostapi::hotkey_clear(id) },
