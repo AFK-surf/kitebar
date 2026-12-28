@@ -658,6 +658,7 @@ static int init_formats(void) {
   formats[KB_FMT_URL] = RegisterClipboardFormatW(L"UniformResourceLocatorW");
   formats[KB_FMT_PNG] = RegisterClipboardFormatW(L"PNG");
   formats[KB_FMT_BITMAP] = CF_DIB;
+  formats[KB_FMT_FILES] = CF_HDROP;
   own = RegisterClipboardFormatW(L"surf.afk.kitebar.restored");
   exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
   history_flag = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
@@ -677,7 +678,7 @@ static int allowed_flag(UINT flag) {
 }
 static int allowed_content(void) {
   return !IsClipboardFormatAvailable(own) && !IsClipboardFormatAvailable(exclude) &&
-         !IsClipboardFormatAvailable(viewer_ignore) && !IsClipboardFormatAvailable(CF_HDROP) &&
+         !IsClipboardFormatAvailable(viewer_ignore) &&
          allowed_flag(history_flag) && allowed_flag(cloud_flag);
 }
 static int is_excluded_exe(const wchar_t *path) {
@@ -722,6 +723,204 @@ static int copy_part(Clip *c, int format, const void *bytes, size_t n) {
     prefix(c->text, preview, KB_MAX_TEXT);
   }
   return add_part(c, format, bytes, n);
+}
+
+static int copy_hdrop(Clip *c, const void *bytes, size_t n) {
+  if (!c || !bytes || n < sizeof(DROPFILES)) return 0;
+  DROPFILES df;
+  memcpy(&df, bytes, sizeof(df));
+  if (df.pFiles < sizeof(DROPFILES) || df.pFiles >= n) return 0;
+  size_t room = part_room(c, KB_FMT_FILES);
+  if (room <= sizeof(Blob) + 2) return 0;
+  size_t max_bytes = room - sizeof(Blob);
+  size_t cap = 4096;
+  if (cap > max_bytes) cap = max_bytes;
+  char *buf = malloc(cap);
+  if (!buf) return 0;
+  size_t used_len = 0;
+  char preview[KB_MAX_TEXT + 1] = {0};
+  size_t prev_len = 0;
+  int count = 0;
+  const BYTE *base = (const BYTE *)bytes + df.pFiles;
+  size_t rem = n - df.pFiles;
+  if (df.fWide) {
+    size_t wrem = rem / sizeof(wchar_t);
+    const wchar_t *p = (const wchar_t *)base;
+    while (wrem > 0 && *p && count < KB_MAX_FILES) {
+      size_t wlen = wcsnlen(p, wrem);
+      if (wlen == wrem) break;
+      if (wlen > 0) {
+        char *u = utf8(p);
+        if (u) {
+          size_t ulen = strlen(u);
+          if (ulen > 0 && used_len + ulen + 1 <= max_bytes) {
+            if (used_len + ulen + 1 > cap) {
+              size_t next_cap = cap * 2;
+              while (next_cap < used_len + ulen + 1) next_cap *= 2;
+              if (next_cap > max_bytes) next_cap = max_bytes;
+              char *grown = realloc(buf, next_cap);
+              if (!grown) { free(u); break; }
+              buf = grown;
+              cap = next_cap;
+            }
+            memcpy(buf + used_len, u, ulen + 1);
+            used_len += ulen + 1;
+            if (prev_len < KB_MAX_TEXT) {
+              if (prev_len > 0 && prev_len + 1 < KB_MAX_TEXT) preview[prev_len++] = '\n';
+              size_t avail = KB_MAX_TEXT - prev_len;
+              if (avail > 0) {
+                char chunk[KB_MAX_TEXT + 1];
+                prefix(chunk, u, avail);
+                size_t clen = strlen(chunk);
+                memcpy(preview + prev_len, chunk, clen);
+                prev_len += clen;
+                preview[prev_len] = 0;
+              }
+            }
+            ++count;
+          }
+          free(u);
+        }
+      }
+      p += wlen + 1;
+      wrem -= wlen + 1;
+    }
+  } else {
+    const char *p = (const char *)base;
+    while (rem > 0 && *p && count < KB_MAX_FILES) {
+      size_t alen = strnlen(p, rem);
+      if (alen == rem) break;
+      if (alen > 0) {
+        int wm = MultiByteToWideChar(CP_ACP, 0, p, (int)alen, NULL, 0);
+        if (wm > 0) {
+          wchar_t *w = calloc((size_t)wm + 1, sizeof(wchar_t));
+          if (w) {
+            MultiByteToWideChar(CP_ACP, 0, p, (int)alen, w, wm);
+            char *u = utf8(w);
+            free(w);
+            if (u) {
+              size_t ulen = strlen(u);
+              if (ulen > 0 && used_len + ulen + 1 <= max_bytes) {
+                if (used_len + ulen + 1 > cap) {
+                  size_t next_cap = cap * 2;
+                  while (next_cap < used_len + ulen + 1) next_cap *= 2;
+                  if (next_cap > max_bytes) next_cap = max_bytes;
+                  char *grown = realloc(buf, next_cap);
+                  if (!grown) { free(u); break; }
+                  buf = grown;
+                  cap = next_cap;
+                }
+                memcpy(buf + used_len, u, ulen + 1);
+                used_len += ulen + 1;
+                if (prev_len < KB_MAX_TEXT) {
+                  if (prev_len > 0 && prev_len + 1 < KB_MAX_TEXT) preview[prev_len++] = '\n';
+                  size_t avail = KB_MAX_TEXT - prev_len;
+                  if (avail > 0) {
+                    char chunk[KB_MAX_TEXT + 1];
+                    prefix(chunk, u, avail);
+                    size_t clen = strlen(chunk);
+                    memcpy(preview + prev_len, chunk, clen);
+                    prev_len += clen;
+                    preview[prev_len] = 0;
+                  }
+                }
+                ++count;
+              }
+              free(u);
+            }
+          }
+        }
+      }
+      p += alen + 1;
+      rem -= alen + 1;
+    }
+  }
+  int ok = count > 0 && used_len > 0 && add_part(c, KB_FMT_FILES, buf, used_len);
+  if (ok) prefix(c->text, preview, KB_MAX_TEXT);
+  free(buf);
+  return ok;
+}
+
+static int file_thumb_eligible(const wchar_t *path) {
+  const wchar_t *ext = PathFindExtensionW(path);
+  if (!ext || !*ext) return 0;
+  static const wchar_t *const exts[] = {
+      L".mp4", L".mov", L".mkv", L".webm", L".avi", L".wmv", L".m4v", L".flv", L".ts", L".mpg", L".mpeg",
+      L".png", L".jpg", L".jpeg", L".webp", L".gif", L".bmp", L".heic", L".heif", L".tif", L".tiff", L".avif",
+      L".pdf",
+  };
+  for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); ++i) {
+    if (!_wcsicmp(ext, exts[i])) return 1;
+  }
+  return 0;
+}
+
+static WICBitmapAlphaChannelOption hbitmap_alpha_option(HBITMAP bitmap) {
+  BITMAP bm = {0};
+  if (!GetObjectW(bitmap, sizeof(bm), &bm) || bm.bmBitsPixel != 32 || bm.bmWidth <= 0 || bm.bmHeight <= 0 ||
+      bm.bmWidth > 512 || bm.bmHeight > 512) {
+    return WICBitmapIgnoreAlpha;
+  }
+  size_t count = (size_t)bm.bmWidth * (size_t)bm.bmHeight;
+  DWORD *pixels = malloc(count * sizeof(DWORD));
+  if (!pixels) return WICBitmapIgnoreAlpha;
+  BITMAPINFO bi = {0};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = bm.bmWidth;
+  bi.bmiHeader.biHeight = -bm.bmHeight;
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  HDC dc = GetDC(NULL);
+  int got = dc && GetDIBits(dc, bitmap, 0, (UINT)bm.bmHeight, pixels, &bi, DIB_RGB_COLORS) > 0;
+  if (dc) ReleaseDC(NULL, dc);
+  int has_alpha = 0;
+  if (got) {
+    for (size_t i = 0; i < count; ++i) {
+      if ((pixels[i] >> 24) != 0) { has_alpha = 1; break; }
+    }
+  }
+  free(pixels);
+  return has_alpha ? WICBitmapUseAlpha : WICBitmapIgnoreAlpha;
+}
+
+static void prepare_file_thumb(Clip *c) {
+  Blob *files = c ? c->parts[KB_FMT_FILES] : NULL;
+  if (!files || files->size <= 1) return;
+  const char *first = (const char *)files->bytes;
+  size_t flen = strnlen(first, (size_t)files->size);
+  if (!flen || flen + 1 != (size_t)files->size) return;
+  wchar_t *wpath = wide(first, (int)flen);
+  if (!wpath) return;
+  WIN32_FILE_ATTRIBUTE_DATA attrs;
+  // Never probe UNC/offline cloud placeholders (avoids triggering OneDrive downloads).
+  DWORD skip_mask = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                    FILE_ATTRIBUTE_OFFLINE | 0x00400000u | 0x00040000u;
+  if (PathGetDriveNumberW(wpath) >= 0 && !PathIsNetworkPathW(wpath) && file_thumb_eligible(wpath) &&
+      GetFileAttributesExW(wpath, GetFileExInfoStandard, &attrs) && !(attrs.dwFileAttributes & skip_mask)) {
+    IShellItemImageFactory *item = NULL;
+    IWICImagingFactory *wic = factory();
+    IWICBitmap *source = NULL;
+    HBITMAP bitmap = NULL;
+    SIZE size = {256, 256};
+    if (wic && SUCCEEDED(SHCreateItemFromParsingName(wpath, NULL, &IID_IShellItemImageFactory, (void **)&item)) && item &&
+        SUCCEEDED(IShellItemImageFactory_GetImage(item, size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &bitmap)) && bitmap) {
+      WICBitmapAlphaChannelOption alpha = hbitmap_alpha_option(bitmap);
+      if (SUCCEEDED(IWICImagingFactory_CreateBitmapFromHBITMAP(wic, bitmap, NULL, alpha, &source)) && source) {
+        Blob *thumb = encode(wic, (IWICBitmapSource *)source, 256);
+        if (thumb) {
+          size_t extra = sizeof(Blob) + thumb->size;
+          if (c->cost + extra <= KB_MAX_ENTRY) c->thumb = thumb;
+          else free(thumb);
+        }
+      }
+    }
+    if (source) IWICBitmap_Release(source);
+    if (bitmap) DeleteObject(bitmap);
+    if (item) IShellItemImageFactory_Release(item);
+    if (wic) IWICImagingFactory_Release(wic);
+  }
+  free(wpath);
 }
 
 static void discard_part(Clip *c, int i) {
@@ -883,7 +1082,19 @@ static void observe(void) {
   HWND owner = GetClipboardOwner();
   if (owner) GetWindowThreadProcessId(owner, &pid);
   Clip *c = pid == GetCurrentProcessId() ? NULL : new_clip(NULL);
-  for (int i = 0; c && i < KB_FMT_FORMATS; ++i) {
+  int captured_files = 0;
+  if (c && IsClipboardFormatAvailable(CF_HDROP) && seq == GetClipboardSequenceNumber()) {
+    HANDLE h = GetClipboardData(CF_HDROP);
+    SIZE_T size = h ? GlobalSize(h) : 0;
+    if (size >= sizeof(DROPFILES) && size <= KB_MAX_ENTRY) {
+      void *bytes = GlobalLock(h);
+      if (bytes) {
+        captured_files = copy_hdrop(c, bytes, size);
+        GlobalUnlock(h);
+      }
+    }
+  }
+  for (int i = 0; c && !captured_files && i < KB_FMT_V1_FORMATS; ++i) {
     if (!formats[i] || !IsClipboardFormatAvailable(formats[i]) || seq != GetClipboardSequenceNumber()) continue;
     HANDLE h = GetClipboardData(formats[i]);
     SIZE_T size = h ? GlobalSize(h) : 0;
@@ -914,7 +1125,8 @@ static void observe(void) {
     drop(c);
     return;
   }
-  prepare_image(c);
+  if (captured_files) prepare_file_thumb(c);
+  else prepare_image(c);
   finish_read(g, seq, GetClipboardSequenceNumber(), c);
 }
 
@@ -930,7 +1142,7 @@ void kb_clear(void) {
 static volatile LONG pending, busy;
 static DWORD WINAPI read_worker(void *arg) {
   (void)arg;
-  HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
   for (;;) {
     InterlockedExchange(&pending, 0);
     observe();
@@ -1157,17 +1369,134 @@ static HGLOBAL transferable(const void *bytes, size_t n) {
 static int owns_write(DWORD sequence) {
   return sequence && GetClipboardOwner() == listener && sequence == GetClipboardSequenceNumber();
 }
+static HGLOBAL build_files_text_handle(Blob *files) {
+  if (!files || files->size <= 1) return NULL;
+  const char *p = (const char *)files->bytes;
+  size_t left = (size_t)files->size;
+  size_t total_wchars = 1;
+  int count = 0;
+  while (left > 0 && count < KB_MAX_FILES) {
+    size_t slen = strnlen(p, left);
+    if (slen == left) break;
+    if (slen > 0) {
+      int m = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, (int)slen, NULL, 0);
+      if (m > 0) {
+        if (count > 0) total_wchars += 2;
+        total_wchars += (size_t)m;
+        ++count;
+      }
+    }
+    p += slen + 1;
+    left -= slen + 1;
+  }
+  if (!count) return NULL;
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_wchars * sizeof(wchar_t));
+  if (!mem) return NULL;
+  wchar_t *dst = GlobalLock(mem);
+  if (!dst) { GlobalFree(mem); return NULL; }
+  p = (const char *)files->bytes;
+  left = (size_t)files->size;
+  size_t pos = 0;
+  int written = 0;
+  while (left > 0 && written < count) {
+    size_t slen = strnlen(p, left);
+    if (slen == left) break;
+    if (slen > 0) {
+      int m = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, (int)slen, NULL, 0);
+      if (m > 0) {
+        if (written > 0) { dst[pos++] = L'\r'; dst[pos++] = L'\n'; }
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, (int)slen, dst + pos, m);
+        pos += (size_t)m;
+        ++written;
+      }
+    }
+    p += slen + 1;
+    left -= slen + 1;
+  }
+  dst[pos] = 0;
+  GlobalUnlock(mem);
+  return mem;
+}
+
+static HGLOBAL build_hdrop_handle(Blob *files) {
+  if (!files || files->size <= 1) return NULL;
+  const char *p = (const char *)files->bytes;
+  size_t left = (size_t)files->size;
+  size_t total_wchars = 1;
+  int count = 0;
+  while (left > 0 && count < KB_MAX_FILES) {
+    size_t slen = strnlen(p, left);
+    if (slen == left) break;
+    if (slen > 0) {
+      wchar_t *w = wide(p, (int)slen);
+      if (w) {
+        if (GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES) {
+          total_wchars += wcslen(w) + 1;
+          ++count;
+        }
+        free(w);
+      }
+    }
+    p += slen + 1;
+    left -= slen + 1;
+  }
+  if (!count) return NULL;
+  size_t bytes = sizeof(DROPFILES) + total_wchars * sizeof(wchar_t);
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+  if (!mem) return NULL;
+  BYTE *dst = GlobalLock(mem);
+  if (!dst) { GlobalFree(mem); return NULL; }
+  DROPFILES *df = (DROPFILES *)dst;
+  df->pFiles = sizeof(DROPFILES);
+  df->fWide = TRUE;
+  wchar_t *out = (wchar_t *)(dst + sizeof(DROPFILES));
+  p = (const char *)files->bytes;
+  left = (size_t)files->size;
+  int written = 0;
+  while (left > 0 && written < count) {
+    size_t slen = strnlen(p, left);
+    if (slen == left) break;
+    if (slen > 0) {
+      wchar_t *w = wide(p, (int)slen);
+      if (w) {
+        if (GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES) {
+          size_t wl = wcslen(w);
+          memcpy(out, w, (wl + 1) * sizeof(wchar_t));
+          out += wl + 1;
+          ++written;
+        }
+        free(w);
+      }
+    }
+    p += slen + 1;
+    left -= slen + 1;
+  }
+  *out = 0;
+  GlobalUnlock(mem);
+  return mem;
+}
+
 static int restore(Clip *c, int plain, int paste, Target before) {
-  if (!c || (plain && !c->parts[KB_FMT_TEXT]) || !ensure_listener()) return 0;
+  if (!c || (plain && !c->parts[KB_FMT_TEXT] && !c->parts[KB_FMT_FILES]) || !ensure_listener()) return 0;
   HGLOBAL copies[KB_FMT_FORMATS] = {0};
   HGLOBAL marker = transferable("1", 2);
   int ok = 0;
   if (!marker) return 0;
-  for (int i = 0; i < KB_FMT_FORMATS; ++i) {
-    Blob *part = c->parts[i];
-    if (!part || (plain && i != KB_FMT_TEXT)) continue;
-    copies[i] = transfer_data(part->bytes, part->size, i == KB_FMT_BITMAP ? c->dib_bytes : 0);
-    if (!copies[i]) goto done;
+  if (c->parts[KB_FMT_FILES]) {
+    if (plain) {
+      copies[KB_FMT_TEXT] = build_files_text_handle(c->parts[KB_FMT_FILES]);
+      if (!copies[KB_FMT_TEXT]) goto done;
+    } else {
+      copies[KB_FMT_FILES] = build_hdrop_handle(c->parts[KB_FMT_FILES]);
+      if (!copies[KB_FMT_FILES]) goto done;
+    }
+  } else {
+    for (int i = 0; i < KB_FMT_V1_FORMATS; ++i) {
+      Blob *part = c->parts[i];
+      if (!part || (plain && i != KB_FMT_TEXT)) continue;
+      copies[i] = transfer_data(part->bytes, part->size, i == KB_FMT_BITMAP ? c->dib_bytes : 0);
+      if (!copies[i]) goto done;
+    }
   }
   if (!OpenClipboard(listener)) goto done;
   if (EmptyClipboard() && SetClipboardData(own, marker)) {

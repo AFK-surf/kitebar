@@ -126,6 +126,11 @@ struct CachedClipEntry {
   img_bytes : Int
   img_fmt : String
   image : Bool
+  file : Bool
+  has_thumb : Bool
+  file_count : Int
+  file_bytes : Int64
+  is_dir : Bool
   pinned : Bool
   item : engine::Item
   row : Row
@@ -185,8 +190,9 @@ pub struct Kite {
   pending : signals::Ref[Option[(Int, String, Bool, Double)]]
   /// Request generation for async persistent paste preparation (stale results are discarded without touching clipboard).
   paste_req_id : signals::Ref[Int]
-  /// Prepared one-shot restore ticket waiting for held modifiers to release: `(ticket_id, plain, until_ms)`.
-  pending_ticket : signals::Ref[Option[(Int, Bool, Double)]]
+  paste_req_is_file : signals::Ref[Bool]
+  /// Prepared one-shot restore ticket waiting for held modifiers to release: `(ticket_id, plain, is_file, until_ms)`.
+  pending_ticket : signals::Ref[Option[(Int, Bool, Bool, Double)]]
   /// Pending quit / update-apply action waiting for `Cmd::FlushClips` to finish cleanly.
   pending_exit_action : signals::Ref[Option[String]]
   /// Suppress blur-driven dismiss while an external image viewer takes focus after clicking a clip preview.
@@ -484,6 +490,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     smoke: signals::ref_new(false),
     pending: signals::ref_new(None),
     paste_req_id: signals::ref_new(0),
+    paste_req_is_file: signals::ref_new(false),
     pending_ticket: signals::ref_new(None),
     pending_exit_action: signals::ref_new(None),
     ignore_blur_until_ms: signals::ref_new(0.0),
@@ -1284,27 +1291,30 @@ fn clip_catalog_persistent(
       Some(hit) if hit.text == r.text && hit.source == r.source && hit.ocr == r.ocr &&
                    hit.copied_at == r.copied_at && hit.img_w == r.img_w && hit.img_h == r.img_h &&
                    hit.img_bytes == r.img_bytes && hit.img_fmt == r.img_fmt &&
-                   hit.image == r.image && hit.pinned == r.pinned => {
+                   hit.image == r.image && hit.file == r.file && hit.has_thumb == r.has_thumb &&
+                   hit.file_count == r.file_count && hit.file_bytes == r.file_bytes &&
+                   hit.is_dir == r.is_dir && hit.pinned == r.pinned => {
         next.set(r.id, hit)
         items.push(hit.item)
         rows.push(hit.row)
       }
       _ => {
-        let kind = clip_kind_raw(r.text, r.image)
-        let title = if r.image {
-          format_clip_image_title(r.text, r.copied_at, r.img_w, r.img_h, format_unix, current_year)
-        } else {
-          clip_title(r.text)
-        }
+        let kind = clip_kind_raw(r.text, r.image, file=r.file)
         let id = "clip:\{r.id}"
-        let keywords : Array[String] = if r.image {
+        let (title, icon, image_key, keywords) = if r.file {
+          let (ftitle, _, ficon, fkw) = file_clip_meta(r.text, r.file_count, r.is_dir)
+          let kw : Array[String] = [r.text]
+          for w in fkw { kw.push(w) }
+          (ftitle, ficon, if r.has_thumb { id } else { "" }, kw)
+        } else if r.image {
+          let ititle = format_clip_image_title(r.text, r.copied_at, r.img_w, r.img_h, format_unix, current_year)
           let kw : Array[String] = []
           if r.ocr != "" { kw.push(r.ocr) }
           if r.img_w > 0 && r.img_h > 0 { kw.push("\{r.img_w}x\{r.img_h}") }
           if r.img_fmt != "" { kw.push(r.img_fmt) }
-          kw
+          (ititle, "image", id, kw)
         } else {
-          [r.text]
+          (clip_title(r.text), if kind == "link" { "link" } else { "file-text" }, "", [r.text])
         }
         let it = engine::item(id, title, r.source, "clip", keywords, 0, 0)
         let row = Row::{
@@ -1312,8 +1322,8 @@ fn clip_catalog_persistent(
           title,
           subtitle: r.source,
           kind: "clip",
-          icon: if r.image { "image" } else if kind == "link" { "link" } else { "file-text" },
-          image: if r.image { id } else { "" },
+          icon,
+          image: image_key,
           tag: if r.pinned { "置顶" } else { clip_type_label(kind) },
           hint: kind,
         }
@@ -1327,6 +1337,11 @@ fn clip_catalog_persistent(
           img_bytes: r.img_bytes,
           img_fmt: r.img_fmt,
           image: r.image,
+          file: r.file,
+          has_thumb: r.has_thumb,
+          file_count: r.file_count,
+          file_bytes: r.file_bytes,
+          is_dir: r.is_dir,
           pinned: r.pinned,
           item: it,
           row,
@@ -1633,8 +1648,9 @@ pub fn Kite::summon(self : Kite, page : Page, toggle~ : Bool = true, section~ : 
 fn Kite::cancel_pending_paste(self : Kite) -> Unit {
   self.pending.v = None
   self.paste_req_id.v = self.paste_req_id.v + 1
+  self.paste_req_is_file.v = false
   match self.pending_ticket.v {
-    Some((tid, _, _)) => {
+    Some((tid, _, _, _)) => {
       self.pending_ticket.v = None
       (self.sys.discard_ticket)(tid)
     }
@@ -2105,6 +2121,36 @@ fn Kite::clip_is_pinned(self : Kite, id : Int) -> Bool {
   false
 }
 
+fn Kite::clip_is_file(self : Kite, id : Int) -> Bool {
+  if !self.sys.persistent_clips {
+    return false
+  }
+  for r in self.clip_records.get() {
+    if r.id == id { return r.file }
+  }
+  false
+}
+
+fn Kite::clip_file_record(self : Kite, id : Int) -> Option[ClipRecord] {
+  if !self.sys.persistent_clips {
+    return None
+  }
+  for r in self.clip_records.get() {
+    if r.id == id && r.file { return Some(r) }
+  }
+  None
+}
+
+fn Kite::clip_first_file_path(self : Kite, id : Int) -> String {
+  match self.clip_file_record(id) {
+    Some(r) => {
+      let paths = file_clip_paths(r.text)
+      if paths.length() > 0 { paths[0] } else { "" }
+    }
+    None => ""
+  }
+}
+
 fn Kite::pinned_of(self : Kite, id : String) -> Option[PinnedClip] {
   for p in self.settings.get().pinned_clips {
     if p.id == id {
@@ -2206,6 +2252,17 @@ pub fn Kite::open_clip_image(self : Kite, id : Int) -> Unit {
   (self.send)(Cmd::OpenClipImage(id))
 }
 
+pub fn Kite::open_clip_file(self : Kite, path : String) -> Unit {
+  if path == "" {
+    return
+  }
+  self.ignore_blur_until_ms.v = hostapi::now() + 3000.0
+  if !(self.sys.open_path)(path) {
+    self.ignore_blur_until_ms.v = 0.0
+    self.notice.set("原文件已移动或删除")
+  }
+}
+
 fn Kite::clip_ocr_text(self : Kite, id : Int) -> String {
   for r in self.clip_records.get() {
     if r.id == id { return r.ocr }
@@ -2275,6 +2332,36 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
   }
   match act {
     "open" if self.clip_is_image(id) => self.open_clip_image(id)
+    "open" if self.clip_is_file(id) => self.open_clip_file(self.clip_first_file_path(id))
+    "reveal" if self.clip_is_file(id) => {
+      let path = self.clip_first_file_path(id)
+      if path != "" {
+        self.reveal(path)
+      } else {
+        self.notice.set("原文件已移动或删除")
+      }
+    }
+    "copy-path" if self.clip_is_file(id) =>
+      match self.clip_file_record(id) {
+        Some(r) => {
+          let paths = file_clip_paths(r.text)
+          if r.file_count > paths.length() {
+            self.cancel_pending_paste()
+            let req = self.paste_req_id.v
+            self.paste_req_is_file.v = true
+            (self.send)(Cmd::PreparePaste(req, id, true, false))
+          } else if paths.length() > 0 {
+            let sep = if self.sys.mac { "\n" } else { "\r\n" }
+            let sb = StringBuilder::new()
+            for i, p in paths {
+              if i > 0 { sb.write_string(sep) }
+              sb.write_string(p)
+            }
+            self.copy_text(sb.to_string(), "已复制路径")
+          }
+        }
+        None => ()
+      }
     "open-url" =>
       if self.sys.persistent_clips {
         (self.send)(Cmd::ResolveClipUrl(id))
@@ -2361,6 +2448,7 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
       if self.sys.persistent_clips {
         self.cancel_pending_paste()
         let req = self.paste_req_id.v
+        self.paste_req_is_file.v = self.clip_is_file(id)
         (self.send)(Cmd::PreparePaste(req, id, plain, paste))
         return
       }
@@ -2382,14 +2470,14 @@ pub let paste_wait_ms : Double = 500.0
 fn Kite::pending_tick(self : Kite) -> Unit {
   match self.pending_ticket.v {
     None => ()
-    Some((tid, plain, until)) =>
+    Some((tid, plain, is_file, until)) =>
       if !self.shown.get() {
         self.pending_ticket.v = None
         (self.sys.discard_ticket)(tid)
       } else if ui::mods_held() == 0 {
-        self.consume_ticket(tid, plain, true)
+        self.consume_ticket(tid, plain, true, is_file=is_file)
       } else if hostapi::now() >= until {
-        self.consume_ticket(tid, plain, false)
+        self.consume_ticket(tid, plain, false, is_file=is_file)
       } else {
         ui::wake_after(16.0)
       }
@@ -2694,13 +2782,13 @@ fn Kite::run_apply_update(self : Kite, u : VerifiedUpdate) -> Unit {
   }
 }
 
-fn Kite::consume_ticket(self : Kite, ticket_id : Int, plain : Bool, paste : Bool) -> Unit {
+fn Kite::consume_ticket(self : Kite, ticket_id : Int, plain : Bool, paste : Bool, is_file~ : Bool = false) -> Unit {
   self.paste_wake.v = None
   self.pending_ticket.v = None
   self.dismiss()
   let deadline = hostapi::now() + 200.0
   let got = (self.sys.put_ticket)(ticket_id, plain, paste)
-  self.finish_put(got, paste, deadline)
+  self.finish_put(got, paste, deadline, is_file_drop=is_file && !plain)
 }
 
 fn Kite::handle_paste_ready(self : Kite, req_id : Int, ticket_id : Int, plain : Bool, paste : Bool) -> Unit {
@@ -2708,16 +2796,17 @@ fn Kite::handle_paste_ready(self : Kite, req_id : Int, ticket_id : Int, plain : 
     if ticket_id > 0 { (self.sys.discard_ticket)(ticket_id) }
     return
   }
+  let is_file = self.paste_req_is_file.v
   if ticket_id <= 0 {
-    (self.sys.notify)("未能复制此条目，请重新选择")
+    (self.sys.notify)(if is_file && !plain { "原文件已移动或删除，无法粘贴" } else { "未能复制此条目，请重新选择" })
     return
   }
   if paste && ui::mods_held() != 0 {
-    self.pending_ticket.v = Some((ticket_id, plain, hostapi::now() + paste_wait_ms))
+    self.pending_ticket.v = Some((ticket_id, plain, is_file, hostapi::now() + paste_wait_ms))
     ui::wake_after(16.0)
     return
   }
-  self.consume_ticket(ticket_id, plain, paste)
+  self.consume_ticket(ticket_id, plain, paste, is_file=is_file)
 }
 
 /// The clip put on the clipboard, the panel put away first (and, `paste`, pasted into the app it was over).
@@ -2737,9 +2826,9 @@ fn Kite::put_pinned(self : Kite, text : String, paste : Bool) -> Unit {
   self.finish_put(got, paste, deadline)
 }
 
-fn Kite::finish_put(self : Kite, got : Int, paste : Bool, deadline : Double) -> Unit {
+fn Kite::finish_put(self : Kite, got : Int, paste : Bool, deadline : Double, is_file_drop~ : Bool = false) -> Unit {
   if got == 0 {
-    (self.sys.notify)("未能复制此条目，请重新选择")
+    (self.sys.notify)(if is_file_drop { "原文件已移动或删除，无法粘贴" } else { "未能复制此条目，请重新选择" })
   } else if !paste {
     (self.sys.notify)("已复制到剪贴板")
   } else if got == 1 {
@@ -2978,7 +3067,8 @@ fn row_actions_of(
         "clip" => {
           let pinned = r.id.starts_with("pin:") || r.tag == "置顶"
           let is_image = r.hint == "image" || r.tag == "图片"
-          let is_link = !is_image && (r.hint == "link" || r.tag == clip_type_label("link"))
+          let is_file = r.hint == "file" || r.tag == "文件"
+          let is_link = !is_image && !is_file && (r.hint == "link" || r.tag == clip_type_label("link"))
           let del_ok = can_delete()
           let remove = if mac { ui::key_code_backspace } else { ui::key_code_delete }
           let out = [
@@ -2990,6 +3080,11 @@ fn row_actions_of(
             if has_ocr {
               out.push(make_act("copy-ocr", "复制图片文字", "file-text", keywords=["ocr", "text", "copy"]))
             }
+          } else if is_file {
+            out.push(make_act("plain", "粘贴路径", "file-text", keys=if mac { "⇧↵" } else { "Shift+Enter" }, code=ui::key_code_enter, mods=shift, keywords=["plain", "path", "text", "paste"]))
+            out.push(make_act("copy-path", "复制路径", "copy", keys=copy_path_keys, code=ui::key_of_char('c'), mods=primary | shift, keywords=["copy", "path"]))
+            out.push(make_act("open", "用默认应用打开", "external-link", keywords=["open", "play", "video", "file"]))
+            out.push(make_act("reveal", reveal, "folder", keywords=["reveal", "finder", "explorer", "folder"]))
           } else {
             out.push(make_act("plain", "粘贴为纯文本", "file-text", keys=if mac { "⇧↵" } else { "Shift+Enter" }, code=ui::key_code_enter, mods=shift, keywords=["plain", "text"]))
             if is_link {
@@ -3523,29 +3618,17 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
         }
       }
     }
-    Ev::ClipUpserted(id, copied_at, pinned_at, text, source, image, ocr, ocr_done, img_w, img_h, img_bytes, img_fmt) => {
+    Ev::ClipUpserted(wire) => {
+      let recs = decode_clip_records(wire)
+      if recs.length() == 0 { return }
+      let rec = recs[0]
       let prev_id = match self.current() { Some(r) => r.id, None => "" }
-      let rec = ClipRecord::{
-        id,
-        text,
-        source,
-        image,
-        pinned: pinned_at > 0L,
-        copied_at,
-        pinned_at,
-        ocr,
-        ocr_done,
-        img_w,
-        img_h,
-        img_bytes,
-        img_fmt,
-      }
       self.clip_records.set(insert_clip_record(self.clip_records.get(), rec))
       if self.page.get() == Page::Clips && prev_id != "" {
         self.select_id(prev_id) |> ignore
       }
-      if image && !ocr_done {
-        self.enqueue_ocr(id, front=true)
+      if rec.image && !rec.ocr_done {
+        self.enqueue_ocr(rec.id, front=true)
       }
     }
     Ev::ClipImageMeta(id, img_w, img_h, img_bytes, img_fmt) => {

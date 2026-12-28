@@ -746,7 +746,7 @@ fn empty(v : view::View, k : Kite) -> Unit {
     w.words(
       fn() {
         if k.page.get() == Page::Clips {
-          if !k.watching.get() { "记录已暂停，可在操作菜单中继续" } else { "开启后复制的文字、链接和图片会出现在这里" }
+          if !k.watching.get() { "记录已暂停，可在操作菜单中继续" } else { "开启后复制的文字、链接、图片和文件会出现在这里" }
         } else {
           if k.page.get() == Page::Links { return "可在设置中添加快捷链接" }
           if mac { "换个说法，或输入 / 开头的路径" } else { "换个说法，或输入 C:\\ 开头的路径" }
