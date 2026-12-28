@@ -302,14 +302,16 @@ test "image metadata formatting and Raycast-style persistent clip list and detai
   k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true }))
   k.clip_records.set([
     ClipRecord::{
-      id: 21, text: "", source: "PinShot", image: true, pinned: false,
+      id: 21, text: "", source: "PinShot", image: true, file: false, has_thumb: true, pinned: false,
       copied_at: ts_2026, pinned_at: 0L, ocr: "", ocr_done: true,
       img_w: 1920, img_h: 1080, img_bytes: 462848, img_fmt: "PNG",
+      file_count: 0, file_bytes: 0L, is_dir: false,
     },
     ClipRecord::{
-      id: 22, text: "", source: "Microsoft Edge", image: true, pinned: false,
+      id: 22, text: "", source: "Microsoft Edge", image: true, file: false, has_thumb: true, pinned: false,
       copied_at: ts_2026 - 6L, pinned_at: 0L, ocr: "", ocr_done: true,
       img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+      file_count: 0, file_bytes: 0L, is_dir: false,
     },
   ])
   k.summon(Page::Clips)
@@ -343,5 +345,123 @@ test "image metadata formatting and Raycast-style persistent clip list and detai
   k.set_query("2560x1440")
   debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id == "clip:22", "image matched by dimensions")
   k.set_query("")
+  t.dispose()
+}
+
+test "file and video reference clips: 64-bit byte formatting, filter pills, detail preview, and file actions" {
+  debug_assert(format_clip_bytes64(0L) == "", "zero bytes")
+  debug_assert(format_clip_bytes64(2684354560L) == "2.5 GB", "2.5 GB formatting")
+  debug_assert(format_clip_bytes64(5368709120L) == "5.0 GB", "5.0 GB formatting")
+
+  let (t1, l1, i1, _) = file_clip_meta("C:\\Users\\pengx\\Videos\\demo_4k.mp4", 1, false)
+  debug_assert(t1 == "demo_4k.mp4" && l1 == "视频 (MP4)" && i1 == "video", "video classification")
+  let (t2, l2, i2, _) = file_clip_meta("C:\\Users\\pengx\\Pictures\\banner.PNG", 1, false)
+  debug_assert(t2 == "banner.PNG" && l2 == "图片文件 (PNG)" && i2 == "image", "image file classification")
+  let (t3, l3, i3, _) = file_clip_meta("C:\\Users\\pengx\\Downloads\\release.zip", 1, false)
+  debug_assert(t3 == "release.zip" && l3 == "压缩包 (ZIP)" && i3 == "archive", "archive classification")
+  let (t4, l4, i4, _) = file_clip_meta("C:\\Users\\pengx\\Projects\\kitebar", 1, true)
+  debug_assert(t4 == "kitebar" && l4 == "文件夹" && i4 == "folder", "folder classification")
+  let (t5, l5, i5, _) = file_clip_meta("C:\\a\\shot1.mp4\nC:\\a\\shot2.mp4\nC:\\a\\notes.pdf", 3, false)
+  debug_assert(t5 == "shot1.mp4 等 3 个项目" && l5 == "文件 (3 个)" && i5 == "folder", "multi-file classification")
+
+  let ts = 1798460621L
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), persistent_clips: true, now_unix: fn() { ts } }
+  let cmds : Array[String] = []
+  let k = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::LoadClipThumb(id) => cmds.push("thumb:\{id}")
+      Cmd::PreparePaste(req, id, plain, paste) => cmds.push("prepare:\{req}:\{id}:\{plain}:\{paste}")
+      _ => ()
+    }
+  })
+  k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true }))
+  k.clip_records.set([
+    ClipRecord::{
+      id: 31, text: "C:\\Users\\pengx\\Videos\\demo_4k.mp4", source: "文件资源管理器",
+      image: false, file: true, has_thumb: true, pinned: false,
+      copied_at: ts, pinned_at: 0L, ocr: "", ocr_done: true,
+      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+      file_count: 1, file_bytes: 2684354560L, is_dir: false,
+    },
+    ClipRecord::{
+      id: 32, text: "C:\\Users\\pengx\\Videos\\shot1.mp4\nC:\\Users\\pengx\\Videos\\shot2.mp4\nC:\\Users\\pengx\\Videos\\notes.pdf",
+      source: "文件资源管理器",
+      image: false, file: true, has_thumb: false, pinned: false,
+      copied_at: ts - 60L, pinned_at: 0L, ocr: "", ocr_done: true,
+      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+      file_count: 3, file_bytes: 134637158L, is_dir: false,
+    },
+    ClipRecord::{
+      id: 33, text: "C:\\Users\\pengx\\Projects\\kitebar", source: "文件资源管理器",
+      image: false, file: true, has_thumb: false, pinned: false,
+      copied_at: ts - 120L, pinned_at: 0L, ocr: "", ocr_done: true,
+      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+      file_count: 1, file_bytes: 0L, is_dir: true,
+    },
+    ClipRecord::{
+      id: 34, text: "普通文本条目", source: "记事本",
+      image: false, file: false, has_thumb: false, pinned: false,
+      copied_at: ts - 180L, pinned_at: 0L, ocr: "", ocr_done: true,
+      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+      file_count: 0, file_bytes: 0L, is_dir: false,
+    },
+  ])
+  k.summon(Page::Clips)
+  let t = panel_tester(k, dark=false)
+  debug_assert(cmds.contains("thumb:31"), "video clip with thumbnail triggers lazy LoadClipThumb")
+  k.keep_picture("clip:31", "fixture video thumb".to_bytes())
+  t.frame(ms=16.0)
+  debug_assert(t.find("demo_4k.mp4").is_some(), "video filename shown")
+  debug_assert(t.find("视频 (MP4)").is_some(), "video type label shown")
+  debug_assert(t.find("2.5 GB").is_some(), "64-bit GB size shown")
+  debug_assert(t.find("2026-12-28 12:23:41").is_some(), "copied timestamp shown")
+  t.assert_ui_craft()
+
+  // Clicking video preview opens the original file in default app without closing panel.
+  t.click(view::Role::Button, label="用默认应用打开文件")
+  t.frame(ms=16.0)
+  debug_assert(k.shown.get() && calls.log.contains("open_path C:\\Users\\pengx\\Videos\\demo_4k.mp4"), "video preview opens original file")
+
+  // File filter pill filters strictly to the 3 file clips; searching "视频" or "mp4" matches video clips.
+  t.click(view::Role::Button, label="筛选：文件")
+  t.frame(ms=16.0)
+  debug_assert(k.rows.get().length() == 3, "file filter pill selects all 3 file clips")
+  k.set_query("视频")
+  debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id == "clip:31", "search by 视频 matches mp4 clip")
+  k.set_query("")
+
+  // Inspect multi-file detail pane and folder detail pane.
+  k.select(1)
+  t.frame(ms=16.0)
+  debug_assert(t.find("文件 (3 个)").is_some() && t.find("128.4 MB · 3 个项目").is_some(), "multi-file detail metadata")
+  debug_assert(t.find("notes.pdf").is_some(), "multi-file list renders child filenames")
+  t.assert_ui_craft()
+  k.select(2)
+  t.frame(ms=16.0)
+  debug_assert(t.find("文件夹").is_some(), "folder detail type")
+  t.assert_ui_craft()
+
+  // Verify file clip action menu items and behaviors.
+  k.select(0)
+  t.frame(ms=16.0)
+  let act_ids : Array[String] = []
+  for a in k.acts() { act_ids.push(a.id) }
+  debug_assert(act_ids == ["default", "copy", "plain", "copy-path", "open", "reveal", "pin", "delete"], "file clip actions menu")
+  k.run_act("copy-path")
+  debug_assert(calls.copied.v == "C:\\Users\\pengx\\Videos\\demo_4k.mp4", "copy-path copies file path")
+  k.run_act("plain")
+  let plain_req = k.paste_req_id.v
+  debug_assert(cmds.contains("prepare:\{plain_req}:31:true:true"), "plain action requests plain path paste")
+
+  // Verify missing-file notification when non-plain file paste fails (ticket=0 or put_ticket returns 0).
+  k.choose("default")
+  let drop_req = k.paste_req_id.v
+  k.event(Ev::PasteReady(drop_req, 0, false, true))
+  debug_assert(calls.log.contains("notify 原文件已移动或删除，无法粘贴"), "missing file notifies clearly")
+
+  // Reveal action reveals file in Explorer and dismisses panel.
+  k.run_act("reveal")
+  debug_assert(!k.shown.get() && calls.log.contains("reveal C:\\Users\\pengx\\Videos\\demo_4k.mp4"), "reveal action opens folder")
   t.dispose()
 }

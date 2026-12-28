@@ -66,8 +66,8 @@ pub enum Ev {
   ClipsAvailable
   /// Encoded lightweight clipboard index (`encode_clip_records`).
   ClipsLoaded(String)
-  /// Single captured/deduplicated clip upserted into `kitebar.db`.
-  ClipUpserted(Int, Int64, Int64, String, String, Bool, String, Bool, Int, Int, Int, String)
+  /// Single captured/deduplicated clip upserted into `kitebar.db` (`encode_clip_records([rec])`).
+  ClipUpserted(String)
   /// Lazily resolved image metadata: `(clip_id, img_w, img_h, img_bytes, img_fmt)`.
   ClipImageMeta(Int, Int, Int, Int, String)
   /// Image clip payload staged for OCR worker: `(clip_id, token_or_0)`.
@@ -293,10 +293,7 @@ fn drain_captured_into_store(world : World, store : ClipStore, emit : (Ev) -> Un
     }
     let now = updater_sys::wall_unix()
     match store.ingest_envelope(world, raw, now) {
-      Some(rec) => emit(Ev::ClipUpserted(
-        rec.id, rec.copied_at, rec.pinned_at, rec.text, rec.source, rec.image, rec.ocr, rec.ocr_done,
-        rec.img_w, rec.img_h, rec.img_bytes, rec.img_fmt,
-      ))
+      Some(rec) => emit(Ev::ClipUpserted(encode_clip_records([rec])))
       None => ()
     }
   }

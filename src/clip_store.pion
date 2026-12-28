@@ -21,6 +21,8 @@ pub struct ClipRecord {
   pub text : String
   pub source : String
   pub image : Bool
+  pub file : Bool
+  pub has_thumb : Bool
   pub pinned : Bool
   pub copied_at : Int64
   pub pinned_at : Int64
@@ -30,10 +32,14 @@ pub struct ClipRecord {
   pub img_h : Int
   pub img_bytes : Int
   pub img_fmt : String
+  pub file_count : Int
+  pub file_bytes : Int64
+  pub is_dir : Bool
 }
 
 pub struct ParsedCapture {
   pub has_image : Bool
+  pub is_file : Bool
   pub text : String
   pub source : String
   pub thumb : Bytes
@@ -71,6 +77,17 @@ fn write_u32_le(out : Bytes, off : Int, v : Int) -> Unit {
   out[off + 3] = ((v >> 24) & 255).to_byte()
 }
 
+fn read_u64_le(b : Bytes, off : Int) -> Int64 {
+  let lo = read_u32_le(b, off).to_int64() & 0xFFFFFFFFL
+  let hi = read_u32_le(b, off + 4).to_int64() & 0xFFFFFFFFL
+  lo | (hi << 32)
+}
+
+fn write_u64_le(out : Bytes, off : Int, v : Int64) -> Unit {
+  write_u32_le(out, off, (v & 0xFFFFFFFFL).to_int())
+  write_u32_le(out, off + 4, ((v >> 32) & 0xFFFFFFFFL).to_int())
+}
+
 fn parse_int64_str(s : String) -> Int64 {
   if s == "" {
     return 0L
@@ -93,8 +110,10 @@ fn parse_int64_str(s : String) -> Int64 {
   if neg { -v } else { v }
 }
 
-pub fn clip_kind_raw(text : String, image : Bool) -> String {
-  if image {
+pub fn clip_kind_raw(text : String, image : Bool, file~ : Bool = false) -> String {
+  if file {
+    "file"
+  } else if image {
     "image"
   } else {
     clip_kind(desktop::Clip::{ id: 0, text, source: "", image: false })
@@ -160,7 +179,8 @@ pub fn parse_kbpf_image_info(payload : Bytes) -> (Int, Int, Int, String) {
      (payload[2].to_int() & 255) != 80 || (payload[3].to_int() & 255) != 70 {
     return (0, 0, 0, "")
   }
-  if read_u32_le(payload, 4) != 1 {
+  let ver = read_u32_le(payload, 4)
+  if ver != 1 && ver != 2 {
     return (0, 0, 0, "")
   }
   let plat = read_u32_le(payload, 8)
@@ -168,12 +188,13 @@ pub fn parse_kbpf_image_info(payload : Bytes) -> (Int, Int, Int, String) {
     return (0, 0, 0, "")
   }
   let dib_bytes = read_u32_le(payload, 12)
+  let slots = if ver == 2 { 7 } else { 6 }
   let mut off = 16
   let mut png_off = 0
   let mut png_len = 0
   let mut bmp_off = 0
   let mut bmp_len = 0
-  for slot in 0..<6 {
+  for slot in 0..<slots {
     if off + 4 > n {
       return (0, 0, 0, "")
     }
@@ -238,6 +259,92 @@ pub fn parse_kbpf_image_info(payload : Bytes) -> (Int, Int, Int, String) {
   (0, 0, 0, "")
 }
 
+/// Extract UTF-8 file paths from slot 6 (`KB_FMT_FILES`) of a `KBPF` v2 payload.
+pub fn parse_kbpf_files(payload : Bytes) -> Array[String] {
+  let out : Array[String] = []
+  let n = payload.length()
+  if n < 44 {
+    return out
+  }
+  if (payload[0].to_int() & 255) != 75 || (payload[1].to_int() & 255) != 66 ||
+     (payload[2].to_int() & 255) != 80 || (payload[3].to_int() & 255) != 70 {
+    return out
+  }
+  if read_u32_le(payload, 4) != 2 {
+    return out
+  }
+  let plat = read_u32_le(payload, 8)
+  if plat != 0 && plat != 1 {
+    return out
+  }
+  let mut off = 16
+  let mut files_off = 0
+  let mut files_len = 0
+  for slot in 0..<7 {
+    if off + 4 > n {
+      return out
+    }
+    let slen = read_u32_le(payload, off)
+    off += 4
+    if slen < 0 || slen > n - off {
+      return out
+    }
+    if slot == 6 {
+      files_off = off
+      files_len = slen
+    }
+    off += slen
+  }
+  if off != n || files_len <= 0 {
+    return out
+  }
+  let end = files_off + files_len
+  let mut start = files_off
+  while start < end && out.length() < 1024 {
+    let mut p = start
+    while p < end && (payload[p].to_int() & 255) != 0 {
+      p += 1
+    }
+    if p > start {
+      out.push(payload.slice(start, p).to_string())
+    }
+    start = p + 1
+  }
+  out
+}
+
+fn count_non_empty_lines(s : String) -> Int {
+  let mut n = 0
+  for line in s.split("\n") {
+    if line.trim() != "" {
+      n += 1
+    }
+  }
+  n
+}
+
+fn stat_file_paths(world : World, paths : Array[String]) -> (Int64, Bool) {
+  let mut total = 0L
+  let mut single_is_dir = false
+  let limit = if paths.length() > 32 { 32 } else { paths.length() }
+  for i in 0..<limit {
+    let p = paths[i]
+    if p == "" || p.starts_with("\\\\") || p.starts_with("//") {
+      continue
+    }
+    match fs::lstat(world, p) {
+      Ok(m) =>
+        match m.kind {
+          fs::FileKind::File if m.size > 0L => total = total + m.size
+          fs::FileKind::Dir if paths.length() == 1 => single_is_dir = true
+          _ => ()
+        }
+      Err(_) => ()
+    }
+  }
+  (total, single_is_dir)
+}
+
 /// Parse a native `KBCP` capture envelope produced by `desktop::take_captured_clip()`.
 pub fn parse_capture_envelope(raw : Bytes) -> Option[ParsedCapture] {
   let n = raw.length()
@@ -296,7 +403,8 @@ pub fn parse_capture_envelope(raw : Bytes) -> Option[ParsedCapture] {
   if off != n {
     return None
   }
-  Some(ParsedCapture::{ has_image: (flags & 1) != 0, text, source, thumb, payload, img_w, img_h })
+  let is_file = (flags & 4) != 0
+  Some(ParsedCapture::{ has_image: !is_file && (flags & 1) != 0, is_file, text, source, thumb, payload, img_w, img_h })
 }
 
 /// Build a synthetic `KBCP` envelope (for tests and legacy pin migration).
@@ -308,6 +416,7 @@ pub fn build_capture_envelope(
   payload : Bytes,
   img_w~ : Int = 0,
   img_h~ : Int = 0,
+  is_file~ : Bool = false,
 ) -> Bytes {
   let tb = text.to_bytes()
   let sb = source.to_bytes()
@@ -319,7 +428,10 @@ pub fn build_capture_envelope(
   out[2] = 67.to_byte()
   out[3] = 80.to_byte()
   write_u32_le(out, 4, 1)
-  write_u32_le(out, 8, (if has_image { 1 } else { 0 }) | (if has_dims { 2 } else { 0 }))
+  let flags = (if has_image || (is_file && thumb.length() > 0) { 1 } else { 0 }) |
+    (if has_dims { 2 } else { 0 }) |
+    (if is_file { 4 } else { 0 })
+  write_u32_le(out, 8, flags)
   let mut off = 12
   write_u32_le(out, off, tb.length()); off += 4
   for i in 0..<tb.length() { out[off + i] = tb[i] }
@@ -346,7 +458,10 @@ pub fn encode_clip_records(records : Array[ClipRecord]) -> String {
   for r in records {
     let img = if r.image { 1 } else { 0 }
     let od = if r.ocr_done { 1 } else { 0 }
-    sb.write_string("\{r.id}|\{r.copied_at}|\{r.pinned_at}|\{img}|\{od}|\{r.text.length()}|\{r.source.length()}|\{r.ocr.length()}|\{r.img_w}|\{r.img_h}|\{r.img_bytes}|\{r.img_fmt.length()}\n")
+    let fl = if r.file { 1 } else { 0 }
+    let ht = if r.has_thumb { 1 } else { 0 }
+    let dr = if r.is_dir { 1 } else { 0 }
+    sb.write_string("\{r.id}|\{r.copied_at}|\{r.pinned_at}|\{img}|\{od}|\{r.text.length()}|\{r.source.length()}|\{r.ocr.length()}|\{r.img_w}|\{r.img_h}|\{r.img_bytes}|\{r.img_fmt.length()}|\{fl}|\{ht}|\{r.file_count}|\{r.file_bytes}|\{dr}\n")
     sb.write_string(r.text)
     sb.write_string(r.source)
     sb.write_string(r.ocr)
@@ -371,7 +486,7 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
     let header = wire.slice(pos, nl)
     pos = nl + 1
     let parts = header.split("|")
-    if parts.length() != 12 {
+    if parts.length() != 17 {
       break
     }
     let id = parse_int64_str(parts[0]).to_int()
@@ -386,6 +501,11 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
     let img_h = parse_int64_str(parts[9]).to_int()
     let img_bytes = parse_int64_str(parts[10]).to_int()
     let flen = parse_int64_str(parts[11]).to_int()
+    let file = parts[12] == "1"
+    let has_thumb = parts[13] == "1"
+    let file_count = parse_int64_str(parts[14]).to_int()
+    let file_bytes = parse_int64_str(parts[15])
+    let is_dir = parts[16] == "1"
     if tlen < 0 || slen < 0 || olen < 0 || flen < 0 || pos + tlen + slen + olen + flen > n {
       break
     }
@@ -405,6 +525,8 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
       text,
       source,
       image,
+      file,
+      has_thumb,
       pinned: pinned_at > 0L,
       copied_at,
       pinned_at,
@@ -414,6 +536,9 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
       img_h,
       img_bytes,
       img_fmt,
+      file_count,
+      file_bytes,
+      is_dir,
     })
   }
   out
@@ -530,13 +655,18 @@ fn seal_meta(
   img_h~ : Int = 0,
   img_bytes~ : Int = 0,
   img_fmt~ : String = "",
+  has_thumb~ : Bool = false,
+  file_count~ : Int = 0,
+  file_bytes~ : Int64 = 0L,
+  is_dir~ : Bool = false,
 ) -> Result[Bytes, String] {
   let tb = text.to_bytes()
   let sb = source.to_bytes()
   let ob = ocr.to_bytes()
   let fb = img_fmt.to_bytes()
-  let has_img_meta = img_w > 0 || img_h > 0 || img_bytes > 0 || fb.length() > 0
-  let extra = if has_img_meta { 16 + fb.length() } else { 0 }
+  let has_file_meta = has_thumb || file_count > 0 || file_bytes > 0L || is_dir
+  let has_img_meta = has_file_meta || img_w > 0 || img_h > 0 || img_bytes > 0 || fb.length() > 0
+  let extra = (if has_img_meta { 16 + fb.length() } else { 0 }) + (if has_file_meta { 13 } else { 0 })
   let plain = Bytes::new(13 + tb.length() + sb.length() + ob.length() + extra)
   write_u32_le(plain, 0, tb.length())
   for i in 0..<tb.length() { plain[4 + i] = tb[i] }
@@ -554,12 +684,18 @@ fn seal_meta(
     write_u32_le(plain, m_off + 8, if img_bytes > 0 { img_bytes } else { 0 })
     write_u32_le(plain, m_off + 12, fb.length())
     for i in 0..<fb.length() { plain[m_off + 16 + i] = fb[i] }
+    if has_file_meta {
+      let f_off = m_off + 16 + fb.length()
+      plain[f_off] = ((if has_thumb { 1 } else { 0 }) | (if is_dir { 2 } else { 0 })).to_byte()
+      write_u32_le(plain, f_off + 1, if file_count > 0 { file_count } else { 0 })
+      write_u64_le(plain, f_off + 5, if file_bytes > 0L { file_bytes } else { 0L })
+    }
   }
   seal_clip_data(world, key, "kitebar:meta:v1:\{id}".to_bytes(), plain)
 }
 
-/// Backward-compatible metadata reader: seamlessly reads v1 (text+source), v2 (+ocr), and v3 (+image dims/size/fmt).
-fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, String, Bool, Int, Int, Int, String)] {
+/// Backward-compatible metadata reader: reads v1 (text+source), v2 (+ocr), v3 (+image meta), and v4 (+file meta).
+fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, String, Bool, Int, Int, Int, String, Bool, Int, Int64, Bool)] {
   let plain = match open_clip_data(key, "kitebar:meta:v1:\{id}".to_bytes(), sealed) {
     Ok(b) => b
     Err(_) => return None
@@ -580,7 +716,7 @@ fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, S
   let source = if slen > 0 { plain.slice(8 + tlen, 8 + tlen + slen).to_string() } else { "" }
   let tail = 8 + tlen + slen
   if tail == n {
-    return Some((text, source, "", false, 0, 0, 0, ""))
+    return Some((text, source, "", false, 0, 0, 0, "", false, 0, 0L, false))
   }
   if tail + 5 > n {
     return None
@@ -593,7 +729,7 @@ fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, S
   let ocr = if olen > 0 { plain.slice(tail + 5, tail + 5 + olen).to_string() } else { "" }
   let tail2 = tail + 5 + olen
   if tail2 == n {
-    return Some((text, source, ocr, (flags & 1) != 0, 0, 0, 0, ""))
+    return Some((text, source, ocr, (flags & 1) != 0, 0, 0, 0, "", false, 0, 0L, false))
   }
   if tail2 + 16 > n {
     return None
@@ -602,19 +738,36 @@ fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, S
   let img_h = read_u32_le(plain, tail2 + 4)
   let img_bytes = read_u32_le(plain, tail2 + 8)
   let flen = read_u32_le(plain, tail2 + 12)
-  if flen < 0 || flen > 16 || tail2 + 16 + flen != n {
+  if flen < 0 || flen > 16 || tail2 + 16 + flen > n {
     return None
   }
-  let img_fmt = if flen > 0 { plain.slice(tail2 + 16, n).to_string() } else { "" }
+  let tail3 = tail2 + 16 + flen
+  let img_fmt = if flen > 0 { plain.slice(tail2 + 16, tail3).to_string() } else { "" }
+  let rw = if img_w > 0 { img_w } else { 0 }
+  let rh = if img_h > 0 { img_h } else { 0 }
+  let rb = if img_bytes > 0 { img_bytes } else { 0 }
+  if tail3 == n {
+    return Some((text, source, ocr, (flags & 1) != 0, rw, rh, rb, img_fmt, false, 0, 0L, false))
+  }
+  if tail3 + 13 != n {
+    return None
+  }
+  let fflags = plain[tail3].to_int() & 255
+  let fcount = read_u32_le(plain, tail3 + 1)
+  let fbytes = read_u64_le(plain, tail3 + 5)
   Some((
     text,
     source,
     ocr,
     (flags & 1) != 0,
-    if img_w > 0 { img_w } else { 0 },
-    if img_h > 0 { img_h } else { 0 },
-    if img_bytes > 0 { img_bytes } else { 0 },
+    rw,
+    rh,
+    rb,
     img_fmt,
+    (fflags & 1) != 0,
+    if fcount > 0 { fcount } else { 0 },
+    if fbytes > 0L { fbytes } else { 0L },
+    (fflags & 2) != 0,
   ))
 }
 
@@ -1031,12 +1184,15 @@ pub fn ClipStore::load_index(
             let kind = match st.column_text(3) { Ok(v) => v, Err(_) => "text" }
             let sealed = match st.column_blob(4) { Ok(v) => v, Err(_) => Bytes::new(0) }
             match open_meta(key, id, sealed) {
-              Some((text, source, ocr, ocr_done, img_w, img_h, img_bytes, img_fmt)) =>
+              Some((text, source, ocr, ocr_done, img_w, img_h, img_bytes, img_fmt, has_thumb, file_count, file_bytes, is_dir)) => {
+                let is_file = kind == "file"
                 out.push(ClipRecord::{
                   id,
                   text,
                   source,
                   image: kind == "image",
+                  file: is_file,
+                  has_thumb: kind == "image" || has_thumb,
                   pinned: pinned_at > 0L,
                   copied_at,
                   pinned_at,
@@ -1046,7 +1202,11 @@ pub fn ClipStore::load_index(
                   img_h,
                   img_bytes,
                   img_fmt,
+                  file_count: if is_file && file_count <= 0 { count_non_empty_lines(text) } else { file_count },
+                  file_bytes,
+                  is_dir,
                 })
+              }
               None => ()
             }
           }
@@ -1086,7 +1246,7 @@ fn ClipStore::ingest_envelope_pinned(
     None => return None
   }
   let fp = clip_fingerprint(key, cap.payload)
-  let kind = clip_kind_raw(cap.text, cap.has_image)
+  let kind = clip_kind_raw(cap.text, cap.has_image, file=cap.is_file)
   let (img_w, img_h, img_bytes, img_fmt) = if cap.has_image {
     let (pw, ph, pb, pf) = parse_kbpf_image_info(cap.payload)
     let w = if cap.img_w > 0 && cap.img_h > 0 { cap.img_w } else { pw }
@@ -1095,6 +1255,15 @@ fn ClipStore::ingest_envelope_pinned(
   } else {
     (0, 0, 0, "")
   }
+  let (file_count, file_bytes, is_dir) = if cap.is_file {
+    let paths = parse_kbpf_files(cap.payload)
+    let cnt = if paths.length() > 0 { paths.length() } else { count_non_empty_lines(cap.text) }
+    let (sz, dir_flag) = stat_file_paths(world, paths)
+    (cnt, sz, dir_flag)
+  } else {
+    (0, 0L, false)
+  }
+  let new_has_thumb = cap.has_image || cap.thumb.length() > 0
 
   // Check duplicate by keyed fingerprint (indexed via idx_clips_fp).
   let mut existing_id = 0
@@ -1118,18 +1287,23 @@ fn ClipStore::ingest_envelope_pinned(
 
   if existing_id > 0 {
     let next_pinned = if existing_pinned > 0L { existing_pinned } else { force_pinned_at }
-    let (prev_ocr, prev_ocr_done, prev_w, prev_h, prev_bytes, prev_fmt) = match open_meta(key, existing_id, existing_meta) {
-      Some((_, _, o, od, ow, oh, ob, ofmt)) => (o, od || !cap.has_image, ow, oh, ob, ofmt)
-      None => ("", !cap.has_image, 0, 0, 0, "")
+    let (prev_ocr, prev_ocr_done, prev_w, prev_h, prev_bytes, prev_fmt, prev_ht, prev_fc, prev_fb, prev_dir) = match open_meta(key, existing_id, existing_meta) {
+      Some((_, _, o, od, ow, oh, ob, ofmt, oht, ofc, ofb, odir)) => (o, od || !cap.has_image, ow, oh, ob, ofmt, oht, ofc, ofb, odir)
+      None => ("", !cap.has_image, 0, 0, 0, "", false, 0, 0L, false)
     }
     let next_w = if img_w > 0 { img_w } else { prev_w }
     let next_h = if img_h > 0 { img_h } else { prev_h }
     let next_bytes = if img_bytes > 0 { img_bytes } else { prev_bytes }
     let next_fmt = if img_fmt != "" { img_fmt } else { prev_fmt }
+    let next_ht = if cap.has_image { true } else { prev_ht }
+    let next_fc = if file_count > 0 { file_count } else { prev_fc }
+    let next_fb = if file_bytes > 0L { file_bytes } else { prev_fb }
+    let next_dir = if cap.is_file { is_dir } else { prev_dir }
     let sealed_m = match seal_meta(
       world, key, existing_id, cap.text, cap.source,
       ocr=prev_ocr, ocr_done=prev_ocr_done,
       img_w=next_w, img_h=next_h, img_bytes=next_bytes, img_fmt=next_fmt,
+      has_thumb=next_ht, file_count=next_fc, file_bytes=next_fb, is_dir=next_dir,
     ) {
       Ok(b) => b
       Err(_) => return None
@@ -1161,6 +1335,8 @@ fn ClipStore::ingest_envelope_pinned(
         text: cap.text,
         source: cap.source,
         image: cap.has_image,
+        file: cap.is_file,
+        has_thumb: next_ht,
         pinned: next_pinned > 0L,
         copied_at: now_sec,
         pinned_at: next_pinned,
@@ -1170,6 +1346,9 @@ fn ClipStore::ingest_envelope_pinned(
         img_h: next_h,
         img_bytes: next_bytes,
         img_fmt: next_fmt,
+        file_count: next_fc,
+        file_bytes: next_fb,
+        is_dir: next_dir,
       })
     }
     return None
@@ -1234,6 +1413,7 @@ fn ClipStore::ingest_envelope_pinned(
     world, key, new_id, cap.text, cap.source,
     ocr="", ocr_done=init_ocr_done,
     img_w=img_w, img_h=img_h, img_bytes=img_bytes, img_fmt=img_fmt,
+    has_thumb=new_has_thumb, file_count=file_count, file_bytes=file_bytes, is_dir=is_dir,
   ) {
     Ok(b) => b
     Err(_) => {
@@ -1288,6 +1468,8 @@ fn ClipStore::ingest_envelope_pinned(
       text: cap.text,
       source: cap.source,
       image: cap.has_image,
+      file: cap.is_file,
+      has_thumb: new_has_thumb,
       pinned: force_pinned_at > 0L,
       copied_at: now_sec,
       pinned_at: force_pinned_at,
@@ -1297,6 +1479,9 @@ fn ClipStore::ingest_envelope_pinned(
       img_h,
       img_bytes,
       img_fmt,
+      file_count,
+      file_bytes,
+      is_dir,
     })
   } else {
     if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
@@ -1461,8 +1646,8 @@ pub fn ClipStore::save_ocr(self : ClipStore, world : World, id : Int, ocr_text :
   if !found {
     return false
   }
-  let (text, source, img_w, img_h, img_bytes, img_fmt) = match open_meta(key, id, existing_meta) {
-    Some((t, s, _, _, w, h, bytes, fmt)) => (t, s, w, h, bytes, fmt)
+  let (text, source, img_w, img_h, img_bytes, img_fmt, has_thumb, file_count, file_bytes, is_dir) = match open_meta(key, id, existing_meta) {
+    Some((t, s, _, _, w, h, bytes, fmt, ht, fc, fb, dr)) => (t, s, w, h, bytes, fmt, ht, fc, fb, dr)
     None => return false
   }
   let clean_ocr = truncate_utf8(ocr_text.trim(), 4096)
@@ -1470,6 +1655,7 @@ pub fn ClipStore::save_ocr(self : ClipStore, world : World, id : Int, ocr_text :
     world, key, id, text, source,
     ocr=clean_ocr, ocr_done=true,
     img_w=img_w, img_h=img_h, img_bytes=img_bytes, img_fmt=img_fmt,
+    has_thumb=has_thumb, file_count=file_count, file_bytes=file_bytes, is_dir=is_dir,
   ) {
     Ok(b) => b
     Err(_) => return false
@@ -1523,11 +1709,12 @@ pub fn ClipStore::inspect_image_meta(self : ClipStore, world : World, id : Int) 
   }
   if found {
     match open_meta(key, id, existing_meta) {
-      Some((text, source, ocr, ocr_done, _, _, _, _)) =>
+      Some((text, source, ocr, ocr_done, _, _, _, _, has_thumb, file_count, file_bytes, is_dir)) =>
         match seal_meta(
           world, key, id, text, source,
           ocr=ocr, ocr_done=ocr_done,
           img_w=img_w, img_h=img_h, img_bytes=img_bytes, img_fmt=img_fmt,
+          has_thumb=has_thumb, file_count=file_count, file_bytes=file_bytes, is_dir=is_dir,
         ) {
           Ok(resealed) =>
             db.transaction(fn(d : sqlite::Db) {

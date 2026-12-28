@@ -28,7 +28,7 @@ static void wake_handoff_locked(void) { pthread_cond_broadcast(&handoff_cv); }
 enum {
   KB_MAX_PREVIEW = 512 << 10, KB_MAX_TEXT = 4096,
   KB_MAX_ENTRY = 8 << 20, KB_MAX_HISTORY = 32 << 20, KB_MAX_COUNT = 100,
-  KB_MAX_PIXELS = 16 << 20, KB_MAX_APPS = 16384
+  KB_MAX_PIXELS = 16 << 20, KB_MAX_APPS = 16384, KB_MAX_FILES = 1024
 };
 
 #ifdef _WIN32
@@ -144,7 +144,11 @@ static int known_admin(const char *s, int n) {
 
 // One platform representation per slot. The text representation stays in
 // native encoding, independent of the bounded UTF-8 string used for search.
-enum { KB_FMT_TEXT, KB_FMT_RTF, KB_FMT_HTML, KB_FMT_URL, KB_FMT_PNG, KB_FMT_BITMAP, KB_FMT_FORMATS };
+enum {
+  KB_FMT_TEXT, KB_FMT_RTF, KB_FMT_HTML, KB_FMT_URL, KB_FMT_PNG, KB_FMT_BITMAP,
+  KB_FMT_FILES, KB_FMT_FORMATS
+};
+enum { KB_FMT_V1_FORMATS = KB_FMT_FILES };
 typedef struct {
   int id, refs;
   size_t cost;
@@ -287,7 +291,7 @@ static void insert(Clip *c) {
 #ifdef _WIN32
   if (c->parts[KB_FMT_BITMAP] && c->thumb) limit = KB_MAX_BITMAP_ENTRY;
 #endif
-  if ((!c->parts[KB_FMT_TEXT] && !c->thumb) || c->cost > limit || kb_size(c->thumb) > KB_MAX_PREVIEW) {
+  if ((!c->parts[KB_FMT_TEXT] && !c->parts[KB_FMT_FILES] && !c->thumb) || c->cost > limit || kb_size(c->thumb) > KB_MAX_PREVIEW) {
     drop(c);
     return;
   }
@@ -373,7 +377,7 @@ Rows *kb_clips(void) {
   lock_state();
   for (int i = 0; i < length; ++i) {
     Clip *c = history[i];
-    add_row(r, c->text, c->source, c->id, c->thumb != NULL);
+    add_row(r, c->text, c->source, c->id, c->parts[KB_FMT_FILES] ? 0 : (c->thumb != NULL));
   }
   unlock_state();
   return r;
@@ -393,14 +397,17 @@ void kb_delete(int id) {
   unlock_state();
 }
 static size_t payload_byte_size(Clip *c) {
+  int slots = c->parts[KB_FMT_FILES] ? KB_FMT_FORMATS : KB_FMT_V1_FORMATS;
   size_t total = 16;
-  for (int i = 0; i < KB_FMT_FORMATS; ++i) total += 4 + (size_t)kb_size(c->parts[i]);
+  for (int i = 0; i < slots; ++i) total += 4 + (size_t)kb_size(c->parts[i]);
   return total;
 }
 
 static void write_payload_bytes(unsigned char *out, Clip *c) {
+  int has_files = c->parts[KB_FMT_FILES] != NULL;
+  int slots = has_files ? KB_FMT_FORMATS : KB_FMT_V1_FORMATS;
   memcpy(out, "KBPF", 4);
-  put_u32_le(out + 4, 1u);
+  put_u32_le(out + 4, has_files ? 2u : 1u);
   put_u32_le(out + 8, KB_PLATFORM_ID);
 #ifdef _WIN32
   put_u32_le(out + 12, c->dib_bytes > 0 ? (uint32_t)c->dib_bytes : 0u);
@@ -408,7 +415,7 @@ static void write_payload_bytes(unsigned char *out, Clip *c) {
   put_u32_le(out + 12, 0u);
 #endif
   size_t off = 16;
-  for (int i = 0; i < KB_FMT_FORMATS; ++i) {
+  for (int i = 0; i < slots; ++i) {
     int n = kb_size(c->parts[i]);
     put_u32_le(out + off, (uint32_t)n);
     off += 4;
@@ -435,13 +442,14 @@ static Blob *serialize_captured_clip(Clip *c) {
   size_t thumb_len = (size_t)kb_size(c->thumb);
   size_t pay_len = payload_byte_size(c);
   int has_dims = c->img_w > 0 && c->img_h > 0;
+  int is_file = c->parts[KB_FMT_FILES] != NULL;
   size_t total = 28 + text_len + src_len + thumb_len + pay_len + (has_dims ? 8 : 0);
   Blob *b = blob_alloc(total);
   if (!b) return NULL;
   unsigned char *p = b->bytes;
   memcpy(p, "KBCP", 4);
   put_u32_le(p + 4, 1u);
-  put_u32_le(p + 8, (c->thumb ? 1u : 0u) | (has_dims ? 2u : 0u));
+  put_u32_le(p + 8, (c->thumb ? 1u : 0u) | (has_dims ? 2u : 0u) | (is_file ? 4u : 0u));
   size_t off = 12;
   put_u32_le(p + off, (uint32_t)text_len); off += 4;
   if (text_len) { memcpy(p + off, c->text, text_len); off += text_len; }
@@ -460,15 +468,17 @@ static Blob *serialize_captured_clip(Clip *c) {
 }
 
 static Clip *deserialize_payload(const unsigned char *buf, size_t n, const unsigned char *thumb, size_t tn) {
-  if (!buf || n < 16 + KB_FMT_FORMATS * 4) return NULL;
+  if (!buf || n < 16 + KB_FMT_V1_FORMATS * 4) return NULL;
   if (memcmp(buf, "KBPF", 4) != 0) return NULL;
-  if (get_u32_le(buf + 4) != 1u || get_u32_le(buf + 8) != KB_PLATFORM_ID) return NULL;
+  uint32_t ver = get_u32_le(buf + 4);
+  if ((ver != 1u && ver != 2u) || get_u32_le(buf + 8) != KB_PLATFORM_ID) return NULL;
+  int slots = ver == 2u ? KB_FMT_FORMATS : KB_FMT_V1_FORMATS;
   uint32_t dib = get_u32_le(buf + 12);
   if (dib > KB_MAX_HISTORY) return NULL;
   Clip *c = new_clip(NULL);
   if (!c) return NULL;
   size_t off = 16;
-  for (int i = 0; i < KB_FMT_FORMATS; ++i) {
+  for (int i = 0; i < slots; ++i) {
     if (off + 4 > n) { drop(c); return NULL; }
     uint32_t len = get_u32_le(buf + off);
     off += 4;
@@ -489,7 +499,8 @@ static Clip *deserialize_payload(const unsigned char *buf, size_t n, const unsig
     c->thumb = blob(thumb, tn);
     if (!c->thumb) { drop(c); return NULL; }
   }
-  if (!c->parts[KB_FMT_TEXT] && !c->parts[KB_FMT_PNG] && !c->parts[KB_FMT_BITMAP] && !c->thumb) {
+  if (!c->parts[KB_FMT_TEXT] && !c->parts[KB_FMT_PNG] && !c->parts[KB_FMT_BITMAP] &&
+      !c->parts[KB_FMT_FILES] && !c->thumb) {
     drop(c);
     return NULL;
   }

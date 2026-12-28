@@ -602,6 +602,192 @@ static void test_parts(void) {
   puts("Win32 native Unicode, rich text, WIC clipboard images and focus identity passed");
 }
 
+static HGLOBAL make_wide_hdrop(const wchar_t *const *paths, int n) {
+  size_t wchars = 1;
+  for (int i = 0; i < n; ++i) wchars += wcslen(paths[i]) + 1;
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + wchars * sizeof(wchar_t));
+  assert(mem);
+  BYTE *dst = GlobalLock(mem);
+  assert(dst);
+  DROPFILES *df = (DROPFILES *)dst;
+  df->pFiles = sizeof(DROPFILES);
+  df->fWide = TRUE;
+  wchar_t *out = (wchar_t *)(dst + sizeof(DROPFILES));
+  for (int i = 0; i < n; ++i) {
+    size_t l = wcslen(paths[i]);
+    memcpy(out, paths[i], (l + 1) * sizeof(wchar_t));
+    out += l + 1;
+  }
+  *out = 0;
+  GlobalUnlock(mem);
+  return mem;
+}
+
+static HGLOBAL make_ansi_hdrop(const char *const *paths, int n) {
+  size_t chars = 1;
+  for (int i = 0; i < n; ++i) chars += strlen(paths[i]) + 1;
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + chars);
+  assert(mem);
+  BYTE *dst = GlobalLock(mem);
+  assert(dst);
+  DROPFILES *df = (DROPFILES *)dst;
+  df->pFiles = sizeof(DROPFILES);
+  df->fWide = FALSE;
+  char *out = (char *)(dst + sizeof(DROPFILES));
+  for (int i = 0; i < n; ++i) {
+    size_t l = strlen(paths[i]);
+    memcpy(out, paths[i], l + 1);
+    out += l + 1;
+  }
+  *out = 0;
+  GlobalUnlock(mem);
+  return mem;
+}
+
+static void test_file_refs(void) {
+  formats[KB_FMT_TEXT] = CF_UNICODETEXT;
+  formats[KB_FMT_FILES] = CF_HDROP;
+  own = 21; exclude = 22; history_flag = 23; cloud_flag = 24;
+  assert(file_thumb_eligible(L"C:\\Videos\\clip.MP4"));
+  assert(file_thumb_eligible(L"C:\\Photos\\shot.png"));
+  assert(!file_thumb_eligible(L"C:\\Docs\\readme.txt"));
+
+  GUID guid;
+  wchar_t temp[MAX_PATH], name[40];
+  DWORD tn = GetTempPathW(MAX_PATH, temp);
+  assert(tn && tn < MAX_PATH && temp[tn - 1] == L'\\');
+  assert(SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(&guid, name, 40));
+  wchar_t *dir = join(temp, name);
+  assert(dir && CreateDirectoryW(dir, NULL));
+  wchar_t *png_w = join(dir, L"clip_demo.png");
+  wchar_t *vid_w = join(dir, L"demo.mp4");
+  assert(png_w && vid_w);
+
+  struct { BITMAPINFOHEADER h; DWORD bits[16]; } px = {0};
+  px.h.biSize = sizeof(BITMAPINFOHEADER);
+  px.h.biWidth = 4;
+  px.h.biHeight = -4;
+  px.h.biPlanes = 1;
+  px.h.biBitCount = 32;
+  for (int i = 0; i < 16; ++i) px.bits[i] = 0xff336699u;
+  Blob *dib = blob(&px, sizeof(px));
+  Blob *png = fixture_png(dib, 64);
+  HANDLE f1 = CreateFileW(png_w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  DWORD wrote = 0;
+  assert(f1 != INVALID_HANDLE_VALUE && WriteFile(f1, png->bytes, (DWORD)png->size, &wrote, NULL) && wrote == (DWORD)png->size);
+  CloseHandle(f1);
+  kb_free(png);
+  kb_free(dib);
+
+  HANDLE f2 = CreateFileW(vid_w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  const char mp4_stub[] = "ftypmp42";
+  assert(f2 != INVALID_HANDLE_VALUE && WriteFile(f2, mp4_stub, sizeof(mp4_stub) - 1, &wrote, NULL));
+  CloseHandle(f2);
+
+  char *png_u8 = utf8(png_w);
+  char *vid_u8 = utf8(vid_w);
+  assert(png_u8 && vid_u8);
+
+  // Single wide CF_HDROP capture + KBPF v2 / KBCP bit 2 + restore (file drop and plain path).
+  empty_board();
+  kb_clear();
+  const wchar_t *one[1] = {png_w};
+  board[CF_HDROP] = make_wide_hdrop(one, 1);
+  listener = (HWND)(uintptr_t)1;
+  fake_owner = NULL;
+  change = opens = 0;
+  available = 1;
+  reset_monitor(1, fake_sequence++);
+  observe();
+  assert(length == 1 && history[0]->parts[KB_FMT_FILES] && !history[0]->parts[KB_FMT_TEXT]);
+  assert(!strcmp(history[0]->text, png_u8));
+  if (history[0]->thumb) assert(complete_png(history[0]->thumb));
+  Rows *rows = kb_clips();
+  assert(kb_count(rows) == 1 && !kb_image(rows, 0));
+  kb_release(rows);
+  {
+    Blob *env = serialize_captured_clip(history[0]);
+    assert(env && env->size > 28 && (get_u32_le(env->bytes + 8) & 4u) == 4u);
+    kb_free(env);
+    Blob *pay = serialize_payload(history[0]);
+    assert(pay && pay->size > 44 && !memcmp(pay->bytes, "KBPF", 4) && get_u32_le(pay->bytes + 4) == 2u);
+    Clip *rt = deserialize_payload(pay->bytes, pay->size,
+                                   history[0]->thumb ? history[0]->thumb->bytes : NULL,
+                                   history[0]->thumb ? (size_t)history[0]->thumb->size : 0);
+    assert(rt && rt->parts[KB_FMT_FILES] && duplicate(rt, history[0]));
+    drop(rt);
+    kb_free(pay);
+  }
+  assert(kb_put(history[0]->id, 0, 0) == 1 && board[own] && board[CF_HDROP] && !board[CF_UNICODETEXT]);
+  {
+    DROPFILES *df = GlobalLock(board[CF_HDROP]);
+    assert(df && df->fWide && df->pFiles == sizeof(DROPFILES));
+    const wchar_t *p = (const wchar_t *)((const BYTE *)df + df->pFiles);
+    assert(!wcscmp(p, png_w) && p[wcslen(p) + 1] == 0);
+    GlobalUnlock(board[CF_HDROP]);
+  }
+  assert(kb_put(history[0]->id, 1, 0) == 1 && board[own] && board[CF_UNICODETEXT] && !board[CF_HDROP]);
+  {
+    const wchar_t *txt = GlobalLock(board[CF_UNICODETEXT]);
+    assert(txt && !wcscmp(txt, png_w));
+    GlobalUnlock(board[CF_UNICODETEXT]);
+  }
+
+  // Multi-file ANSI CF_HDROP capture + partial survival + all-deleted fallback.
+  empty_board();
+  kb_clear();
+  const char *two[2] = {vid_u8, png_u8};
+  board[CF_HDROP] = make_ansi_hdrop(two, 2);
+  fake_owner = NULL;
+  change = opens = 0;
+  available = 1;
+  reset_monitor(1, fake_sequence++);
+  observe();
+  assert(length == 1 && history[0]->parts[KB_FMT_FILES] && !history[0]->thumb);
+  size_t expect_len = strlen(vid_u8) + 1 + strlen(png_u8);
+  char *expect_preview = malloc(expect_len + 1);
+  assert(expect_preview);
+  snprintf(expect_preview, expect_len + 1, "%s\n%s", vid_u8, png_u8);
+  assert(!strcmp(history[0]->text, expect_preview));
+  free(expect_preview);
+
+  assert(kb_put(history[0]->id, 1, 0) == 1 && board[CF_UNICODETEXT]);
+  {
+    size_t wl = wcslen(vid_w) + 2 + wcslen(png_w);
+    wchar_t *ew = calloc(wl + 1, sizeof(wchar_t));
+    assert(ew);
+    swprintf(ew, wl + 1, L"%ls\r\n%ls", vid_w, png_w);
+    const wchar_t *txt = GlobalLock(board[CF_UNICODETEXT]);
+    assert(txt && !wcscmp(txt, ew));
+    GlobalUnlock(board[CF_UNICODETEXT]);
+    free(ew);
+  }
+  assert(DeleteFileW(vid_w));
+  assert(kb_put(history[0]->id, 0, 0) == 1 && board[CF_HDROP]);
+  {
+    DROPFILES *df = GlobalLock(board[CF_HDROP]);
+    assert(df && df->fWide);
+    const wchar_t *p = (const wchar_t *)((const BYTE *)df + df->pFiles);
+    assert(!wcscmp(p, png_w) && p[wcslen(p) + 1] == 0);
+    GlobalUnlock(board[CF_HDROP]);
+  }
+  assert(DeleteFileW(png_w));
+  assert(kb_put(history[0]->id, 0, 0) == 0);
+  assert(kb_put(history[0]->id, 1, 0) == 1 && board[CF_UNICODETEXT]);
+
+  listener = fake_owner = NULL;
+  reset_monitor(0, 0);
+  empty_board();
+  kb_clear();
+  assert(RemoveDirectoryW(dir));
+  free(png_u8);
+  free(vid_u8);
+  free(png_w);
+  free(vid_w);
+  free(dir);
+  puts("Win32 CF_HDROP single/multi file capture, KBPF v2 roundtrip, restore and missing-file guard passed");
+}
+
 static void test_join(void) {
   static const struct { const wchar_t *base, *file, *expected; } cases[] = {
     {L"C:\\Temp\\", L"Fixture", L"C:\\Temp\\Fixture"},
@@ -706,6 +892,7 @@ int main(void) {
   test_labels();
   test_large_images();
   test_parts();
+  test_file_refs();
   test_join();
   test_local_files();
   test_legacy_run_entry();

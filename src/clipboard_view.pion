@@ -2,6 +2,7 @@ import "desktop"
 import "signals"
 import "text"
 import "ui"
+import "utf16"
 import "view"
 
 /// One CSS hex literal, in the same RGBA order as the view's ink.
@@ -49,8 +50,10 @@ fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
       let row = r()
       if row.hint == "color" || row.tag == clip_type_label("color") {
         "color"
+      } else if row.image != "" {
+        "thumb:" + row.icon
       } else if row.icon == "image" {
-        "image"
+        "thumb:image"
       } else if row.id.starts_with("pin:") || row.tag == "置顶" {
         "pin"
       } else {
@@ -59,47 +62,75 @@ fn clip_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
     }, fn(tile : view::View, kind : String) {
       tile.fixed(22.0, 22.0).radius(r_badge).clips(true)
         .align_items(view::Along::Middle).lies_along(view::Lies::Middle)
-      match kind {
-        "color" => {
-          tile.ground(fn() { clip_color(r().title).unwrap_or(0L) })
-            .edge(fn() { (1.0, pal().swatch_edge) })
+      if kind == "color" {
+        tile.ground(fn() { clip_color(r().title).unwrap_or(0L) })
+          .edge(fn() { (1.0, pal().swatch_edge) })
+      } else if kind.starts_with("thumb:") {
+        let fb = kind.slice(6, kind.length())
+        let icon = match fb {
+          "video" | "folder" | "archive" | "file" => fb
+          _ => "image"
         }
-        "image" => clip_picture(tile, k, fn() { r().image }, small=true)
-        "pin" => {
-          tile.ground(fn() { pal().cap })
-          glyph_node(tile, "pin", size=14.0, ink=fn() { pal().accent }) |> ignore
+        clip_picture(tile, k, fn() { r().image }, small=true, fallback_icon=icon)
+      } else if kind == "pin" {
+        tile.ground(fn() { pal().cap })
+        glyph_node(tile, "pin", size=14.0, ink=fn() { pal().accent }) |> ignore
+      } else {
+        tile.ground(fn() { pal().cap })
+        let icon = match kind {
+          "link" | "video" | "folder" | "archive" | "image" => kind
+          _ => "file"
         }
-        _ => {
-          tile.ground(fn() { pal().cap })
-          glyph_node(tile, if kind == "link" { "link" } else { "file" }, size=16.0, ink=fn() { pal().ink }) |> ignore
-        }
+        glyph_node(tile, icon, size=16.0, ink=fn() { pal().ink }) |> ignore
       }
     }, at_once=true)
   })
 }
 
 /// Use only the model's in-memory thumbnail, shared with the visible row.
-fn clip_picture(v : view::View, k : Kite, key : () -> String, small~ : Bool = false, open_id~ : Int = -1) -> Unit {
+fn clip_picture(
+  v : view::View,
+  k : Kite,
+  key : () -> String,
+  small~ : Bool = false,
+  open_id~ : Int = -1,
+  open_file_path~ : String = "",
+  fallback_icon~ : String = "image",
+) -> Unit {
   v.pick(fn() {
     let _ = k.icons.get()
     ui::has_image(key())
   }, fn(image : view::View, ready : Bool) {
     if small { image.fixed(22.0, 22.0) } else { image.fill() }
+    let clickable = !small && (open_id >= 0 || open_file_path != "")
     if ready {
       image.image(fn() { Some((key(), "", if small { 66 } else { 512 })) }).image_contains(true)
-      if !small && open_id >= 0 {
+      if clickable {
         image.radius(r_control)
           .ground(fn() { if image.pressed() { pal().pressed } else if image.pointed() { pal().tile } else { 0L } })
-          .says(Some(view::said(view::Role::Button, label="用默认应用打开图片")))
-          .on_press(fn() { k.open_clip_image(open_id) })
+          .says(Some(view::said(view::Role::Button, label=if open_file_path != "" { "用默认应用打开文件" } else { "用默认应用打开图片" })))
+          .on_press(fn() {
+            if open_file_path != "" { k.open_clip_file(open_file_path) } else { k.open_clip_image(open_id) }
+          })
       }
     } else {
       image.lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(8.0)
-      glyph_node(image, "image", size=if small { 18.0 } else { 28.0 }, ink=fn() { pal().muted }) |> ignore
+      if small && fallback_icon != "image" {
+        image.ground(fn() { pal().cap })
+      }
+      glyph_node(image, fallback_icon, size=if small { 16.0 } else { 28.0 }, ink=fn() { pal().muted }) |> ignore
       if !small {
         image.box(fn(w : view::View) {
-          w.words("图片预览不可用", look=look(13.0)).ink(fn() { pal().muted })
+          w.words(if open_file_path != "" { "预览不可用" } else { "图片预览不可用" }, look=look(13.0)).ink(fn() { pal().muted })
         })
+        if clickable {
+          image.radius(r_control)
+            .ground(fn() { if image.pressed() { pal().pressed } else if image.pointed() { pal().tile } else { 0L } })
+            .says(Some(view::said(view::Role::Button, label=if open_file_path != "" { "用默认应用打开文件" } else { "用默认应用打开图片" })))
+            .on_press(fn() {
+              if open_file_path != "" { k.open_clip_file(open_file_path) } else { k.open_clip_image(open_id) }
+            })
+        }
       }
     }
   }, at_once=true)
@@ -107,7 +138,7 @@ fn clip_picture(v : view::View, k : Kite, key : () -> String, small~ : Bool = fa
 
 fn clip_filter_bar(parent : view::View, k : Kite) -> Unit {
   parent.box(fn(bar : view::View) {
-    bar.row(true).rigid().padding((8.0, 4.0, 8.0, 0.0)).gap(4.0).align_items(view::Along::Middle)
+    bar.row(true).rigid().padding((8.0, 4.0, 8.0, 0.0)).gap(3.0).align_items(view::Along::Middle)
     for kind in clip_types() {
       let label = clip_filter_pill_label(kind)
       bar.box(fn(pill : view::View) {
@@ -139,23 +170,117 @@ fn clip_filter_bar(parent : view::View, k : Kite) -> Unit {
   })
 }
 
-pub fn format_clip_bytes(bytes : Int) -> String {
-  if bytes <= 0 {
+pub fn format_clip_bytes64(bytes : Int64) -> String {
+  if bytes <= 0L {
     return ""
   }
-  if bytes < 1024 {
+  if bytes < 1024L {
     return "\{bytes} B"
   }
-  if bytes < 10240 {
-    let kb10 = (bytes * 10 + 512) / 1024
-    return "\{kb10 / 10}.\{kb10 % 10} KB"
+  if bytes < 10240L {
+    let kb10 = (bytes * 10L + 512L) / 1024L
+    return "\{kb10 / 10L}.\{kb10 % 10L} KB"
   }
-  if bytes < 1048576 {
-    let kb = (bytes + 512) / 1024
+  if bytes < 1048576L {
+    let kb = (bytes + 512L) / 1024L
     return "\{kb} KB"
   }
-  let mb10 = (bytes.to_int64() * 10L + 524288L) / 1048576L
-  "\{mb10 / 10L}.\{mb10 % 10L} MB"
+  if bytes < 1073741824L {
+    let mb10 = (bytes * 10L + 524288L) / 1048576L
+    return "\{mb10 / 10L}.\{mb10 % 10L} MB"
+  }
+  let gb10 = (bytes * 10L + 536870912L) / 1073741824L
+  "\{gb10 / 10L}.\{gb10 % 10L} GB"
+}
+
+pub fn format_clip_bytes(bytes : Int) -> String {
+  format_clip_bytes64(bytes.to_int64())
+}
+
+pub fn file_clip_paths(text : String) -> Array[String] {
+  let out : Array[String] = []
+  for line in text.split("\n") {
+    let t = line.trim()
+    if t != "" {
+      out.push(t)
+    }
+  }
+  out
+}
+
+fn file_ext_lower(name : String) -> String {
+  let mut dot = -1
+  for i in 0..<name.length() {
+    if name.code_unit_at(i) == 46 {
+      dot = i
+    }
+  }
+  if dot <= 0 || dot >= name.length() - 1 {
+    return ""
+  }
+  utf16::to_lower(name.slice(dot + 1, name.length()))
+}
+
+fn is_video_ext(ext : String) -> Bool {
+  ["mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v", "flv", "ts", "mpg", "mpeg"].contains(ext)
+}
+
+fn is_image_file_ext(ext : String) -> Bool {
+  ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "tif", "tiff", "avif", "svg"].contains(ext)
+}
+
+fn is_audio_ext(ext : String) -> Bool {
+  ["mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma"].contains(ext)
+}
+
+fn is_archive_ext(ext : String) -> Bool {
+  ["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "dmg", "iso"].contains(ext)
+}
+
+fn file_single_icon(name : String, is_dir : Bool) -> String {
+  if is_dir {
+    return "folder"
+  }
+  let ext = file_ext_lower(name)
+  if is_video_ext(ext) {
+    "video"
+  } else if is_image_file_ext(ext) {
+    "image"
+  } else if is_archive_ext(ext) {
+    "archive"
+  } else {
+    "file"
+  }
+}
+
+/// Returns `(list_title, type_label, icon_name, category_keywords)` for a file-reference clip.
+pub fn file_clip_meta(text : String, file_count : Int, is_dir : Bool) -> (String, String, String, Array[String]) {
+  let paths = file_clip_paths(text)
+  let count = if file_count > paths.length() { file_count } else { paths.length() }
+  let first = if paths.length() > 0 { paths[0] } else { "" }
+  let (_, base) = split_dir_file(first)
+  let name = if base != "" { base } else if first != "" { first } else { "文件" }
+  if count > 1 {
+    return ("\{name} 等 \{count} 个项目", "文件 (\{count} 个)", "folder", ["文件", "file", "files"])
+  }
+  if is_dir {
+    return (name, "文件夹", "folder", ["文件夹", "目录", "folder", "dir", "文件", "file"])
+  }
+  let ext = file_ext_lower(name)
+  let ext_upper = utf16::to_upper(ext)
+  if is_video_ext(ext) {
+    (name, "视频 (\{ext_upper})", "video", ["视频", "video", ext, "文件", "file"])
+  } else if is_image_file_ext(ext) {
+    (name, "图片文件 (\{ext_upper})", "image", ["图片", "图片文件", "image", ext, "文件", "file"])
+  } else if is_audio_ext(ext) {
+    (name, "音频 (\{ext_upper})", "file", ["音频", "audio", ext, "文件", "file"])
+  } else if is_archive_ext(ext) {
+    (name, "压缩包 (\{ext_upper})", "archive", ["压缩包", "archive", ext, "文件", "file"])
+  } else if ext != "" {
+    (name, "文件 (\{ext_upper})", "file", ["文件", "file", ext])
+  } else {
+    (name, "文件", "file", ["文件", "file"])
+  }
 }
 
 pub fn format_clip_datetime(secs : Int64, format_unix : (Int64) -> String) -> String {
@@ -211,10 +336,19 @@ struct ClipPreviewKey {
   img_h : Int
   img_bytes : Int
   img_fmt : String
+  file : Bool
+  has_thumb : Bool
+  file_count : Int
+  file_bytes : Int64
+  is_dir : Bool
 }
 
 fn clip_preview_key_plain(sel : Option[Row]) -> ClipPreviewKey {
-  ClipPreviewKey::{ row: sel, pinned: false, copied_at: 0L, ocr: "", img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "" }
+  ClipPreviewKey::{
+    row: sel, pinned: false, copied_at: 0L, ocr: "",
+    img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+    file: false, has_thumb: false, file_count: 0, file_bytes: 0L, is_dir: false,
+  }
 }
 
 fn clip_preview_key(sel : Option[Row], records : Array[ClipRecord]) -> ClipPreviewKey {
@@ -232,6 +366,11 @@ fn clip_preview_key(sel : Option[Row], records : Array[ClipRecord]) -> ClipPrevi
             img_h: r.img_h,
             img_bytes: r.img_bytes,
             img_fmt: r.img_fmt,
+            file: r.file,
+            has_thumb: r.has_thumb,
+            file_count: r.file_count,
+            file_bytes: r.file_bytes,
+            is_dir: r.is_dir,
           }
         }
       }
@@ -310,6 +449,11 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
             img_h=r.img_h,
             img_bytes=r.img_bytes,
             img_fmt=r.img_fmt,
+            file=r.file,
+            has_thumb=r.has_thumb,
+            file_count=r.file_count,
+            file_bytes=r.file_bytes,
+            is_dir=r.is_dir,
           )
           break
         }
@@ -337,9 +481,21 @@ fn clip_detail(
   img_h~ : Int = 0,
   img_bytes~ : Int = 0,
   img_fmt~ : String = "",
+  file~ : Bool = false,
+  has_thumb~ : Bool = false,
+  file_count~ : Int = 0,
+  file_bytes~ : Int64 = 0L,
+  is_dir~ : Bool = false,
 ) -> Unit {
-  let kind = clip_kind(c)
-  let type_val = if c.image && img_fmt != "" {
+  let kind = if file { "file" } else { clip_kind(c) }
+  let (file_name, file_type, file_icon, _) = if file {
+    file_clip_meta(c.text, file_count, is_dir)
+  } else {
+    ("", "", "file", [])
+  }
+  let type_val = if file {
+    if pinned { "置顶（\{file_type}）" } else { file_type }
+  } else if c.image && img_fmt != "" {
     if pinned { "置顶（图片 · \{img_fmt}）" } else { "图片 (\{img_fmt})" }
   } else if pinned {
     "置顶（\{clip_type_label(kind)}）"
@@ -350,68 +506,157 @@ fn clip_detail(
     ("来源", if c.source == "" { "未知" } else { c.source }),
     ("类型", type_val),
   ]
-  if c.image {
-    let size_text = format_clip_bytes(img_bytes)
-    if img_w > 0 && img_h > 0 && size_text != "" {
-      info.push(("尺寸", "\{img_w} × \{img_h} · \{size_text}"))
-    } else if img_w > 0 && img_h > 0 {
-      info.push(("尺寸", "\{img_w} × \{img_h}"))
+  if file {
+    let paths = file_clip_paths(c.text)
+    let count = if file_count > paths.length() { file_count } else { paths.length() }
+    let first_path = if paths.length() > 0 { paths[0] } else { "" }
+    let (parent_dir, base_name) = split_dir_file(first_path)
+    let size_text = format_clip_bytes64(file_bytes)
+    if size_text != "" && count > 1 {
+      info.push(("大小", "\{size_text} · \{count} 个项目"))
     } else if size_text != "" {
       info.push(("大小", size_text))
+    } else if count > 1 {
+      info.push(("项目数", "\{count} 个"))
+    } else if first_path != "" {
+      info.push(("位置", if parent_dir != "" { parent_dir } else { first_path }))
     }
-    if ocr != "" {
-      info.push(("识别文字", clip_title(ocr)))
-    }
-  }
-  right.box(fn(preview : view::View) {
-    preview.fill().clips(true)
-    if c.image {
-      preview.padding((16.0, 16.0, 16.0, 16.0))
-      clip_picture(preview, k, fn() { key }, open_id=c.id)
-    } else if kind == "color" {
-      let literal = c.text.trim()
-      let color = clip_color(literal).unwrap_or(0L)
-      preview.padding((0.0, 32.0, 0.0, 0.0)).align_items(view::Along::Middle)
-      preview.box(fn(card : view::View) {
-        card.fixed(188.0, 168.0).radius(r_card).ground(fn() { pal().chip })
-          .edge(fn() { (1.0, pal().chip_edge) })
-        card.box(fn(swatch : view::View) {
-          swatch.fixed(180.0, 120.0).margin((4.0, 4.0, 4.0, 0.0))
-            .radius(r_badge).ground(color)
+    right.box(fn(preview : view::View) {
+      preview.fill().clips(true)
+      if count > 1 {
+        preview.scroll_column(fn(list_box : view::View) {
+          list_box.padding((16.0, 14.0, 16.0, 14.0)).gap(8.0)
+          for p in paths {
+            let (dir, name) = split_dir_file(p)
+            let label = if name != "" { name } else { p }
+            let icon = file_single_icon(label, false)
+            list_box.box(fn(item : view::View) {
+              item.row(true).rigid().gap(10.0).align_items(view::Along::Start)
+              symbol_tile(item, icon, 20.0, 12.0)
+              item.box(fn(col : view::View) {
+                col.fill().min_width(0.0).gap(1.0)
+                col.box(fn(w : view::View) {
+                  w.words(label, look=look(13.0, weight=500)).ellipsis_past(true).ink(fn() { pal().ink })
+                })
+                if dir != "" {
+                  col.box(fn(w : view::View) {
+                    w.words(dir, look=look(11.0)).ellipsis_past(true).ink(fn() { pal().faint })
+                  })
+                }
+              })
+            })
+          }
+          if count > paths.length() {
+            list_box.box(fn(more : view::View) {
+              more.words("另有 \{count - paths.length()} 个项目…", look=look(12.0)).ink(fn() { pal().faint })
+            })
+          }
         })
-        card.box(fn(label : view::View) {
-          label.fill().padding((8.0, 0.0, 8.0, 0.0)).lies_along(view::Lies::Middle)
-          label.box(fn(w : view::View) {
-            w.words(literal, look=look(12.0, tabular=true)).ink(fn() { pal().chip_ink })
+      } else if has_thumb {
+        preview.padding((16.0, 14.0, 16.0, 12.0)).gap(8.0)
+        preview.box(fn(thumb_box : view::View) {
+          thumb_box.fill().clips(true)
+          clip_picture(thumb_box, k, fn() { key }, open_file_path=first_path, fallback_icon=file_icon)
+        })
+        preview.box(fn(cap : view::View) {
+          cap.rigid().gap(2.0).align_items(view::Along::Middle)
+          cap.box(fn(w : view::View) {
+            w.max_width(420.0).words(if base_name != "" { base_name } else { file_name }, look=look(13.0, weight=500))
+              .ellipsis_past(true).ink(fn() { pal().ink })
+          })
+          if parent_dir != "" {
+            cap.box(fn(w : view::View) {
+              w.max_width(420.0).words(parent_dir, look=look(11.0))
+                .ellipsis_past(true).ink(fn() { pal().faint })
+            })
+          }
+        })
+      } else {
+        preview.padding((24.0, 16.0, 24.0, 16.0)).lies_along(view::Lies::Middle).align_items(view::Along::Middle).gap(10.0)
+        preview.box(fn(tile : view::View) {
+          tile.fixed(52.0, 52.0).radius(r_card).lies_along(view::Lies::Middle).align_items(view::Along::Middle)
+            .ground(fn() { if tile.pressed() { pal().pressed } else if tile.pointed() { pal().hover } else { pal().tile } })
+            .edge(fn() { (1.0, pal().cap_edge) })
+            .says(Some(view::said(view::Role::Button, label="用默认应用打开文件")))
+            .on_press(fn() { k.open_clip_file(first_path) })
+          glyph_node(tile, file_icon, size=24.0, ink=fn() { pal().ink }) |> ignore
+        })
+        preview.box(fn(w : view::View) {
+          w.max_width(400.0).words(file_name, look=look(14.0, weight=500))
+            .ellipsis_past(true).ink(fn() { pal().ink })
+        })
+        if first_path != "" {
+          preview.box(fn(w : view::View) {
+            w.max_width(400.0).words(first_path, look=look(12.0))
+              .ellipsis_past(true).ink(fn() { pal().faint })
+          })
+        }
+      }
+    })
+  } else {
+    if c.image {
+      let size_text = format_clip_bytes(img_bytes)
+      if img_w > 0 && img_h > 0 && size_text != "" {
+        info.push(("尺寸", "\{img_w} × \{img_h} · \{size_text}"))
+      } else if img_w > 0 && img_h > 0 {
+        info.push(("尺寸", "\{img_w} × \{img_h}"))
+      } else if size_text != "" {
+        info.push(("大小", size_text))
+      }
+      if ocr != "" {
+        info.push(("识别文字", clip_title(ocr)))
+      }
+    }
+    right.box(fn(preview : view::View) {
+      preview.fill().clips(true)
+      if c.image {
+        preview.padding((16.0, 16.0, 16.0, 16.0))
+        clip_picture(preview, k, fn() { key }, open_id=c.id)
+      } else if kind == "color" {
+        let literal = c.text.trim()
+        let color = clip_color(literal).unwrap_or(0L)
+        preview.padding((0.0, 32.0, 0.0, 0.0)).align_items(view::Along::Middle)
+        preview.box(fn(card : view::View) {
+          card.fixed(188.0, 168.0).radius(r_card).ground(fn() { pal().chip })
+            .edge(fn() { (1.0, pal().chip_edge) })
+          card.box(fn(swatch : view::View) {
+            swatch.fixed(180.0, 120.0).margin((4.0, 4.0, 4.0, 0.0))
+              .radius(r_badge).ground(color)
+          })
+          card.box(fn(label : view::View) {
+            label.fill().padding((8.0, 0.0, 8.0, 0.0)).lies_along(view::Lies::Middle)
+            label.box(fn(w : view::View) {
+              w.words(literal, look=look(12.0, tabular=true)).ink(fn() { pal().chip_ink })
+            })
           })
         })
-      })
-      let r = (color >> 24) & 255L
-      let g = (color >> 16) & 255L
-      let b = (color >> 8) & 255L
-      let a = color & 255L
-      if literal.length() == 5 || literal.length() == 9 {
-        info.push(("RGBA", "\{r}, \{g}, \{b}, \{a}"))
-      } else {
-        info.push(("RGB", "\{r}, \{g}, \{b}"))
-      }
-    } else {
-      preview.scroll_column(fn(content : view::View) {
-        content.padding((16.0, 16.0, 16.0, 16.0))
-        content.box(fn(w : view::View) {
-          w.words_runs([text::span(c.text, mono=true)], look=view::WordsLook::of(12.0, line=14.5))
-            .ink(fn() { pal().ink })
-        })
-      })
-      match clip_counts(c.text) {
-        Some((chars, lines)) => {
-          info.push(("字符数", "\{chars}"))
-          info.push(("行数", "\{lines}"))
+        let r = (color >> 24) & 255L
+        let g = (color >> 16) & 255L
+        let b = (color >> 8) & 255L
+        let a = color & 255L
+        if literal.length() == 5 || literal.length() == 9 {
+          info.push(("RGBA", "\{r}, \{g}, \{b}, \{a}"))
+        } else {
+          info.push(("RGB", "\{r}, \{g}, \{b}"))
         }
-        None => info.push(("预览", "预览可能不完整"))
+      } else {
+        preview.scroll_column(fn(content : view::View) {
+          content.padding((16.0, 16.0, 16.0, 16.0))
+          content.box(fn(w : view::View) {
+            w.words_runs([text::span(c.text, mono=true)], look=view::WordsLook::of(12.0, line=14.5))
+              .ink(fn() { pal().ink })
+          })
+        })
+        match clip_counts(c.text) {
+          Some((chars, lines)) => {
+            info.push(("字符数", "\{chars}"))
+            info.push(("行数", "\{lines}"))
+          }
+          None => info.push(("预览", "预览可能不完整"))
+        }
       }
-    }
-  })
+    })
+  }
   let copied_text = format_clip_datetime(copied_at, k.sys.format_unix)
   if copied_text != "" {
     info.push(("复制时间", copied_text))

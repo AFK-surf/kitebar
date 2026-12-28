@@ -202,6 +202,93 @@ static void test_pasteboard(void) {
   puts("isolated pasteboard, rich and plain text, opt-in, private markers, images and self-write passed");
 }
 
+static void test_file_refs(void) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+  assert([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]);
+  NSString *pngPath = [dir stringByAppendingPathComponent:@"clip_demo.png"];
+  NSString *vidPath = [dir stringByAppendingPathComponent:@"demo.mp4"];
+
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(NULL, 128, 128, 8, 0, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGContextSetRGBFillColor(ctx, 0.2, 0.4, 0.8, 1.0);
+  CGContextFillRect(ctx, CGRectMake(0, 0, 128, 128));
+  CGImageRef img = CGBitmapContextCreateImage(ctx);
+  Blob *b = png(img);
+  assert(b && [[NSData dataWithBytes:b->bytes length:(NSUInteger)b->size] writeToFile:pngPath atomically:YES]);
+  kb_free(b);
+  CGImageRelease(img);
+  CGContextRelease(ctx);
+  CGColorSpaceRelease(space);
+  assert([[@"ftypmp42" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:vidPath atomically:YES]);
+
+  NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+  kb_clear();
+  reset_monitor(1, pb.changeCount);
+
+  // Single file via fileReferenceURL (file:///.file/id=...) resolves to POSIX path and generates thumbnail.
+  NSURL *pngURL = [NSURL fileURLWithPath:pngPath];
+  NSURL *refURL = pngURL.fileReferenceURL ?: pngURL;
+  NSString *expectedPng = (refURL.filePathURL ?: pngURL).path;
+  [pb clearContents];
+  NSPasteboardItem *one = [NSPasteboardItem new];
+  assert([one setString:refURL.absoluteString forType:NSPasteboardTypeFileURL]);
+  assert([pb writeObjects:@[one]]);
+  observe(pb, @"Finder");
+  assert(length == 1 && history[0]->parts[KB_FMT_FILES] && !history[0]->parts[KB_FMT_TEXT]);
+  assert(!strcmp(history[0]->text, expectedPng.UTF8String));
+  assert(history[0]->thumb && history[0]->thumb->size > 8 && !memcmp(history[0]->thumb->bytes, "\x89PNG", 4));
+  Rows *rows = kb_clips();
+  assert(kb_count(rows) == 1 && !kb_image(rows, 0));
+  kb_release(rows);
+  {
+    Blob *env = serialize_captured_clip(history[0]);
+    assert(env && env->size > 28 && (get_u32_le(env->bytes + 8) & 5u) == 5u);
+    kb_free(env);
+    Blob *pay = serialize_payload(history[0]);
+    assert(pay && pay->size > 44 && !memcmp(pay->bytes, "KBPF", 4) && get_u32_le(pay->bytes + 4) == 2u);
+    Clip *rt = deserialize_payload(pay->bytes, (size_t)pay->size, history[0]->thumb->bytes, (size_t)history[0]->thumb->size);
+    assert(rt && rt->parts[KB_FMT_FILES] && duplicate(rt, history[0]));
+    drop(rt);
+    kb_free(pay);
+  }
+  assert(restore(pb, history[0], 0, 0) == 1);
+  assert(pb.pasteboardItems.count == 1 && [pb.types containsObject:own]);
+  NSURL *restoredURL = [NSURL URLWithString:[pb.pasteboardItems.firstObject stringForType:NSPasteboardTypeFileURL]];
+  assert(restoredURL.isFileURL && [restoredURL.path isEqual:expectedPng]);
+  assert(restore(pb, history[0], 1, 0) == 1);
+  assert([[pb stringForType:NSPasteboardTypeString] isEqual:expectedPng]);
+
+  // Multi-item Finder selection: captures all items, skips single-file thumb, restores surviving subset, rejects all-deleted.
+  kb_clear();
+  NSURL *vidURL = [NSURL fileURLWithPath:vidPath];
+  [pb clearContents];
+  NSPasteboardItem *it1 = [NSPasteboardItem new];
+  NSPasteboardItem *it2 = [NSPasteboardItem new];
+  assert([it1 setString:vidURL.absoluteString forType:NSPasteboardTypeFileURL]);
+  assert([it2 setString:pngURL.absoluteString forType:NSPasteboardTypeFileURL]);
+  NSArray<NSPasteboardItem *> *twoItems = @[it1, it2];
+  assert([pb writeObjects:twoItems]);
+  observe(pb, @"Finder");
+  assert(length == 1 && history[0]->parts[KB_FMT_FILES] && !history[0]->thumb);
+  NSString *joined = [NSString stringWithFormat:@"%@\n%@", vidURL.path, pngURL.path];
+  assert(!strcmp(history[0]->text, joined.UTF8String));
+  assert(restore(pb, history[0], 0, 0) == 1 && pb.pasteboardItems.count == 2);
+  assert(restore(pb, history[0], 1, 0) == 1 && [[pb stringForType:NSPasteboardTypeString] isEqual:joined]);
+
+  assert([fm removeItemAtPath:vidPath error:nil]);
+  assert(restore(pb, history[0], 0, 0) == 1 && pb.pasteboardItems.count == 1);
+  assert([fm removeItemAtPath:pngPath error:nil]);
+  assert(restore(pb, history[0], 0, 0) == 0);
+  assert(restore(pb, history[0], 1, 0) == 1 && [[pb stringForType:NSPasteboardTypeString] isEqual:joined]);
+
+  reset_monitor(0, 0);
+  kb_clear();
+  [pb releaseGlobally];
+  assert([fm removeItemAtPath:dir error:nil]);
+  puts("macOS NSPasteboardTypeFileURL single/multi file capture, KBPF v2 roundtrip, thumbnail and missing-file guard passed");
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     if (argc == 2 && !strcmp(argv[1], "--pasteboard-only")) {
@@ -257,6 +344,7 @@ int main(int argc, const char *argv[]) {
     publish(NULL);
     puts("visible app link preserved, directory and hidden links skipped, changed target rejected");
     test_pasteboard();
+    test_file_refs();
     assert(!kb_launch("file:///tmp", 11));
     assert(!kb_launch_admin("file:///tmp", 11));
     assert(!kb_icon("unknown", 7));

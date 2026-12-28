@@ -645,8 +645,8 @@ test "panel model separates clipboard page menu with clear confirmation and pres
   k.event(Ev::Settings(""))
   k.enable_clips()
   k.clip_records.set([
-    ClipRecord::{ id: 10, text: "", source: "Snip", image: true, pinned: false, copied_at: 200L, pinned_at: 0L, ocr: "", ocr_done: false, img_w: 1920, img_h: 1080, img_bytes: 204800, img_fmt: "PNG" },
-    ClipRecord::{ id: 11, text: "pinned note", source: "Notes", image: false, pinned: true, copied_at: 100L, pinned_at: 150L, ocr: "", ocr_done: true, img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "" },
+    ClipRecord::{ id: 10, text: "", source: "Snip", image: true, file: false, has_thumb: true, pinned: false, copied_at: 200L, pinned_at: 0L, ocr: "", ocr_done: false, img_w: 1920, img_h: 1080, img_bytes: 204800, img_fmt: "PNG", file_count: 0, file_bytes: 0L, is_dir: false },
+    ClipRecord::{ id: 11, text: "pinned note", source: "Notes", image: false, file: false, has_thumb: false, pinned: true, copied_at: 100L, pinned_at: 150L, ocr: "", ocr_done: true, img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "", file_count: 0, file_bytes: 0L, is_dir: false },
   ])
   k.summon(Page::Clips)
 
