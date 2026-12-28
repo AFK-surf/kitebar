@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 app=out/Kitebar.app
-helper="$app/Contents/Helpers/invar-updater"
+helper="$app/Contents/Helpers/kitebar-updater"
 version="${KITEBAR_VERSION:-0.1.0}"
 build="${KITEBAR_BUILD:-1}"
 

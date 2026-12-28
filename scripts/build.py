@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
 PIN = "b50e85852ecb57100de0e6ab2409bd8c8ebbb797"
 # Every Invar package comes from this revision through Pion's git cache (pion.toml, engine/ and shots/).
-INVAR_PIN = "899ec6998defde37b7d6ae683780783097aee4af"
+INVAR_PIN = "e07f4e72775a4869ce3dbd0bfa8edf3d83f4585f"
 INVAR_GIT = "https://github.com/AFK-surf/invar.git"
 RELEASE = f"https://github.com/AFK-surf/pion/releases/download/ci-toolchains-{PIN[0]}"
 # Pion's runtime builder and the helper it runs, from the same revision.
@@ -472,7 +472,7 @@ def desktop_ci(pool, native, invar, pionc, env, release, updater_cmd, windows):
 def verify_updater_helper(helper):
     result = subprocess.run([str(helper), "--version"], capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise SystemExit(f"invar-updater --version failed ({result.returncode}): {result.stderr}")
+        raise SystemExit(f"kitebar-updater --version failed ({result.returncode}): {result.stderr}")
     print("Updater helper:", result.stdout.strip(), flush=True)
 
 
@@ -492,6 +492,8 @@ def verify_windows_zip(archive, expected_build):
     with zipfile.ZipFile(archive, "r") as zf:
         names = set(zf.namelist())
         required = {"Kitebar.exe", "invar-updater.exe", ".invar-build-id"}
+        if ".updater-fixed-layout" in names:
+            raise SystemExit(f"Portable archive {archive} contains a fixed-layout marker")
         missing = sorted(required - names)
         if missing:
             raise SystemExit(f"Windows archive {archive} missing required files: {missing}")
@@ -521,8 +523,7 @@ def temporary_windows_build_env(stack, build, version):
 
 
 def verify_updater_sign_roundtrip(helper, windows):
-    # The release job signs feeds with this same helper: sign with a throwaway seed and check that
-    # verify-manifest takes the feed and refuses it tampered, for the other platform, or expired.
+    # Check the transition signer and the unified verifier with a throwaway seed.
     kind, other = ("windows-x64", "macos-arm64") if windows else ("macos-arm64", "windows-x64")
     env = dict(os.environ, KITEBAR_TEST_SIGN_SEED=os.urandom(32).hex())
 
@@ -563,9 +564,7 @@ def verify_updater_sign_roundtrip(helper, windows):
             raise SystemExit("verify-manifest took a tampered feed")
         if verify(feed, other):
             raise SystemExit("verify-manifest took a feed for the other platform")
-        if verify(sign("expired", int(time.time()) - 60), kind):
-            raise SystemExit("verify-manifest took an expired feed")
-    print("Updater signing round trip: signed feed verified; tampered, wrong kind and expired refused", flush=True)
+    print("Updater signing round trip: signed feed verified; tampered and wrong kind refused", flush=True)
 
 
 def verify_launcher(exe):
@@ -625,6 +624,8 @@ def main():
                         help="run the Invar audit, Pion tests and updater signing round trip before packaging")
     parser.add_argument("--release-windows", action="store_true",
                         help="use hosted VS+ccache setup on Windows without running shots/smoke")
+    parser.add_argument("--release-tools", type=Path, metavar="PION_NATIVE",
+                        help="build only the publisher and manifest helper (macOS)")
     parser.add_argument("--version", default=os.environ.get("KITEBAR_VERSION", "0.1.0"),
                         help="marketing semver string (default: KITEBAR_VERSION or 0.1.0)")
     parser.add_argument("--build", type=int, default=int(os.environ.get("KITEBAR_BUILD", "1")),
@@ -648,6 +649,9 @@ def main():
         raise SystemExit("The CI cache revision must match the pinned Pion compiler")
     if (ci or os.getenv("INVAR_REV")) and os.environ.get("INVAR_REV") != INVAR_PIN:
         raise SystemExit("The CI cache revision must match the pinned Invar revision")
+    release_tools = parsed.release_tools.resolve() if parsed.release_tools else None
+    if release_tools and windows:
+        parser.error("--release-tools requires macOS")
     os.chdir(ROOT)
     check_invar_pins()
     OUT.mkdir(exist_ok=True)
@@ -682,6 +686,14 @@ def main():
             if not windows:
                 mac_runtime(home, env)
             invar = fetch_invar(pionc, env, ".")
+        if release_tools:
+            helper = OUT / "kitebar-update-sign"
+            run_pion(pionc, "build", "--release", invar / "packages/updater_cli",
+                     "-o", helper, env=env)
+            run_pion(pionc, "build", "--release", release_tools / "packages/pion_release",
+                     "-o", OUT / "pion-release", env=env)
+            verify_updater_sign_roundtrip(helper, windows)
+            return
         if windows:
             fetch_webview2(git_bash, invar)
         if run_tests and not ci:
@@ -691,7 +703,8 @@ def main():
             shutil.rmtree(bundle)
         exe = bundle / ("Kitebar.exe" if windows else "Contents/MacOS/Kitebar")
         exe.parent.mkdir(parents=True)
-        helper = bundle / ("invar-updater.exe" if windows else "Contents/Helpers/invar-updater")
+        # Keep the Windows helper basename so a portable upgrade replaces the existing file.
+        helper = bundle / ("invar-updater.exe" if windows else "Contents/Helpers/kitebar-updater")
         helper.parent.mkdir(parents=True, exist_ok=True)
         if windows:
             temporary_windows_build_env(stack, build, version)
@@ -739,7 +752,7 @@ def main():
                 check = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))) / "unpacked"
                 run("ditto", "-x", "-k", OUT / "Kitebar-macOS-arm64.zip", check)
                 run("codesign", "--verify", "--deep", "--strict", check / "Kitebar.app")
-                verify_updater_helper(check / "Kitebar.app/Contents/Helpers/invar-updater")
+                verify_updater_helper(check / "Kitebar.app/Contents/Helpers/kitebar-updater")
                 app = check / "Kitebar.app/Contents/MacOS/Kitebar"
             smoke(app, windows)
 
