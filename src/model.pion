@@ -7,7 +7,6 @@ import "engine"
 import "hostapi"
 import "signals"
 import "ui"
-import "updater"
 import "updater_sys"
 import "utf16"
 
@@ -2634,7 +2633,6 @@ pub fn Kite::handle_update_feed(
   manual : Bool,
   pubkeys~ : Array[String] = KITEBAR_UPDATE_PUBKEYS,
   base_url~ : String = "",
-  now_unix~ : Int64 = updater_sys::wall_unix(),
 ) -> Unit {
   let is_manual = manual || self.update_check_manual.v
   self.update_checking.v = false
@@ -2652,7 +2650,7 @@ pub fn Kite::handle_update_feed(
     return
   }
   let cur_build = (self.sys.app_version)()
-  match verify_kitebar_feed(body, cur_build, self.sys.mac, pubkeys=pubkeys, base_url=base_url, now_unix=now_unix) {
+  match verify_kitebar_feed(body, cur_build, self.sys.mac, pubkeys=pubkeys, base_url=base_url) {
     Ok(None) =>
       if is_manual && ready_build.is_none() {
         self.set_update_state(UpdateUiState::UpToDate)
@@ -2690,22 +2688,28 @@ pub fn Kite::download_update(self : Kite, u : VerifiedUpdate, now~ : Bool = true
 }
 
 pub fn Kite::sync_update_state(self : Kite) -> Unit {
-  let st = updater::parse_update_state((self.sys.update_state)())
+  let status = match codec::parse_json((self.sys.update_state)()) {
+    Ok(codec::Json::Object(obj)) => obj
+    _ => collections::OrderedMap::new()
+  }
+  let phase = jstr(status, "phase", "idle")
+  let error = jstr(status, "error", "")
   match self.update.get() {
     UpdateUiState::Installing(u) => {
-      match st.phase {
-        updater::UpdatePhase::Failed => {
+      match phase {
+        "failed" => {
           self.update_polling.v = false
-          self.set_update_state(UpdateUiState::Failed(update_error_label(st.error), Some(u)))
+          self.set_update_state(UpdateUiState::Failed(update_error_label(error), Some(u)))
         }
-        updater::UpdatePhase::Installing => {
+        "installing" => {
           if hostapi::now() - self.update_installing_since_ms.v >= UPDATE_INSTALL_TIMEOUT_MS {
             self.update_polling.v = false
             self.set_update_state(UpdateUiState::Failed("安装未完成，请重试或手动下载更新", Some(u)))
           }
         }
         _ => {
-          if st.phase == updater::UpdatePhase::Idle ||
+          if (phase != "waiting" && phase != "downloading" && phase != "retrying" &&
+            phase != "ready" && phase != "allow" && phase != "asking") ||
              hostapi::now() - self.update_installing_since_ms.v >= UPDATE_INSTALL_TIMEOUT_MS {
             self.update_polling.v = false
             self.set_update_state(UpdateUiState::Failed("安装未完成，请重试或手动下载更新", Some(u)))
@@ -2716,29 +2720,37 @@ pub fn Kite::sync_update_state(self : Kite) -> Unit {
     }
     _ => ()
   }
-  match st.phase {
-    updater::UpdatePhase::Waiting | updater::UpdatePhase::Downloading | updater::UpdatePhase::Retrying =>
+  match phase {
+    "waiting" | "downloading" | "retrying" =>
       match self.update_candidate.v {
-        Some(u) => self.set_update_state(UpdateUiState::Downloading(u, st.percent))
+        Some(u) => self.set_update_state(UpdateUiState::Downloading(u, jint(status, "percent", -1)))
         None => ()
       }
-    updater::UpdatePhase::Ready => {
+    "ready" => {
       self.update_polling.v = false
       match self.update_candidate.v {
         Some(u) => self.set_update_state(UpdateUiState::Ready(u))
         None => ()
       }
     }
-    updater::UpdatePhase::Installing =>
+    "installing" =>
       match self.update_candidate.v {
         Some(u) => self.set_update_state(UpdateUiState::Installing(u))
         None => ()
       }
-    updater::UpdatePhase::Failed => {
+    "failed" => {
       self.update_polling.v = false
-      self.set_update_state(UpdateUiState::Failed(update_error_label(st.error), self.update_candidate.v))
+      self.set_update_state(UpdateUiState::Failed(update_error_label(error), self.update_candidate.v))
     }
-    updater::UpdatePhase::Idle | updater::UpdatePhase::Asking =>
+    "idle" => {
+      self.update_polling.v = false
+      // Background downloads can be refused without changing the host phase.
+      if self.update.get() is UpdateUiState::Downloading(_, _) {
+        self.update_candidate.v = None
+        self.set_update_state(UpdateUiState::Idle)
+      }
+    }
+    _ =>
       self.update_polling.v = false
   }
 }

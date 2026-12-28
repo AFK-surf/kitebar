@@ -20,9 +20,9 @@ on:
         default: false
         type: boolean
       platforms:
-        description: Platforms to build and publish
+        description: Platforms to build (publishing requires Windows)
         type: choice
-        default: all
+        default: windows
         options:
           - all
           - windows
@@ -32,12 +32,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: kitebar-release-${{ github.ref }}
+  group: kitebar-release
   cancel-in-progress: false
 
 env:
   PION_REV: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
-  INVAR_REV: 899ec6998defde37b7d6ae683780783097aee4af
+  INVAR_REV: e07f4e72775a4869ce3dbd0bfa8edf3d83f4585f
   KITEBAR_UPDATE_PUBKEY: 7JLH7XylaRhtzNjIrAC581EcwlpOa21uC097AHlVeb0=
 
 jobs:
@@ -61,8 +61,6 @@ jobs:
         id: resolve
         shell: python3 {0}
         env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           IN_VERSION: ${{ inputs.version }}
@@ -70,7 +68,7 @@ jobs:
           IN_PUBLISH: ${{ inputs.publish }}
           IN_PLATFORMS: ${{ inputs.platforms }}
         run: |
-          import json, os, re, subprocess
+          import os, re
 
           event = os.environ["EVENT_NAME"]
           if event == "push":
@@ -80,13 +78,13 @@ jobs:
               version = tag[1:]
               raw_build = ""
               publish = "true"
-              build_mac = "true"
+              build_mac = "false"
               build_win = "true"
           else:
               version = os.environ["IN_VERSION"].strip()
               raw_build = os.environ.get("IN_BUILD", "").strip()
               publish = "true" if os.environ.get("IN_PUBLISH", "").lower() == "true" else "false"
-              platforms = (os.environ.get("IN_PLATFORMS") or "all").strip().lower()
+              platforms = (os.environ.get("IN_PLATFORMS") or "windows").strip().lower()
               if platforms not in ("all", "windows", "macos"):
                   raise SystemExit(f"Unsupported platforms input: {platforms!r}")
               build_mac = "true" if platforms in ("all", "macos") else "false"
@@ -109,50 +107,10 @@ jobs:
               if build < 1000:
                   raise SystemExit(f"Computed build must be >= 1000: {build}")
 
-          # Enforce strict monotonicity against the latest published GitHub Release (if any)
-          # for only the platform manifest(s) targeted by this run.
-          # Authenticate with GH_TOKEN so private repos are readable; only HTTP 404 (no prior release) skips.
-          target_manifests = []
-          if build_mac == "true":
-              target_manifests.append("latest-macos-arm64.json")
-          if build_win == "true":
-              target_manifests.append("latest-windows-x64.json")
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          latest_proc = subprocess.run(
-              ["gh", "api", f"repos/{repo}/releases/latest"],
-              stdout=subprocess.PIPE,
-              stderr=subprocess.PIPE,
-              text=True,
-          )
-          if latest_proc.returncode == 0:
-              rel = json.loads(latest_proc.stdout)
-              checked = []
-              for target_name in target_manifests:
-                  for asset in rel.get("assets", []):
-                      if asset.get("name") == target_name:
-                          asset_api = asset.get("url", "")
-                          if asset_api:
-                              dl = subprocess.run(
-                                  ["gh", "api", "-H", "Accept: application/octet-stream", asset_api],
-                                  check=True,
-                                  stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE,
-                                  text=True,
-                              )
-                              prev = json.loads(dl.stdout)
-                              prev_build = int(prev.get("versionCode") or prev.get("build") or 0)
-                              if build <= prev_build:
-                                  raise SystemExit(
-                                      f"New build {build} must be strictly greater than latest {target_name} build {prev_build}"
-                                  )
-                              checked.append(f"{target_name}={prev_build}")
-                          break
-              print(f"Verified monotonic build {build} > previous ({', '.join(checked) or 'no matching manifests'})")
-          elif "404" in latest_proc.stderr or "Not Found" in latest_proc.stderr:
-              print("No prior published release found (HTTP 404); skipping previous build comparison")
-          else:
-              raise SystemExit(f"Failed to query latest release: {latest_proc.stderr.strip()}")
+          if not 1000 <= build <= 2147483647:
+              raise SystemExit("Build must fit the supported updater build range")
+          if publish == "true" and build_win != "true":
+              raise SystemExit("Publishing requires Windows")
 
           mac_archive = f"Kitebar-{version}-{build}-arm64-mac.zip"
           win_archive = f"Kitebar-{version}-{build}-x64-win.zip"
@@ -200,7 +158,7 @@ jobs:
           restore-keys: |
             kitebar-macos-15-${{ env.PION_REV }}-
 
-      - name: Test and build Kitebar.app and invar-updater
+      - name: Test and build Kitebar.app and kitebar-updater
         working-directory: kitebar
         shell: bash
         env:
@@ -254,7 +212,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
 
           app="out/Kitebar.app"
-          helper="$app/Contents/Helpers/invar-updater"
+          helper="$app/Contents/Helpers/kitebar-updater"
           # Inside-out Developer ID signing with hardened runtime + secure timestamp
           codesign --force --options runtime --timestamp --sign "$MAC_SIGNING_SHA1" "$helper"
           codesign --force --options runtime --timestamp --sign "$MAC_SIGNING_SHA1" "$app"
@@ -273,9 +231,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-mac
-          path: |
-            kitebar/out/${{ needs.meta.outputs.mac_archive }}
-            kitebar/out/Kitebar.app/Contents/Helpers/invar-updater
+          path: kitebar/out/${{ needs.meta.outputs.mac_archive }}
           if-no-files-found: error
           compression-level: 0
 
@@ -356,9 +312,7 @@ jobs:
         with:
           name: release-mac
           overwrite: true
-          path: |
-            dist/${{ needs.meta.outputs.mac_archive }}
-            dist/Kitebar.app/Contents/Helpers/invar-updater
+          path: dist/${{ needs.meta.outputs.mac_archive }}
           if-no-files-found: error
           compression-level: 0
 
@@ -413,9 +367,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-win
-          path: |
-            kitebar/out/${{ needs.meta.outputs.win_archive }}
-            kitebar/out/windows/invar-updater.exe
+          path: kitebar/out/${{ needs.meta.outputs.win_archive }}
           if-no-files-found: error
           compression-level: 0
 
@@ -429,10 +381,56 @@ jobs:
             echo "::warning title=CI duration > 60s::Release build-win job took ${elapsed}s"
           fi
 
+  release-tools:
+    needs: meta
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: kitebar
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: AFK-surf/pion-native
+          ref: 3cffac0134a2669824eec54f591eff14a90b82d2
+          persist-credentials: false
+          path: pion-release-source
+
+      - name: Build publisher and verify manifest signing with a test key
+        working-directory: kitebar
+        run: python3 scripts/build.py --release-tools ../pion-release-source
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-tools
+          path: |
+            kitebar/out/pion-release
+            kitebar/out/kitebar-update-sign
+          if-no-files-found: error
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Release tools job took ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::Release tools job took ${elapsed}s"
+          fi
+
   publish:
-    needs: [meta, build-mac, notarize-mac, build-win]
-    if: ${{ !cancelled() && needs.meta.result == 'success' && (needs.meta.outputs.build_mac != 'true' || (needs.build-mac.result == 'success' && (needs.meta.outputs.publish != 'true' || needs.notarize-mac.result == 'success'))) && (needs.meta.outputs.build_win != 'true' || needs.build-win.result == 'success') }}
-    runs-on: ${{ needs.meta.outputs.build_mac == 'true' && 'macos-15' || 'windows-2025' }}
+    needs: [meta, build-mac, notarize-mac, build-win, release-tools]
+    if: >-
+      ${{ !cancelled() && needs.meta.outputs.publish == 'true' &&
+          needs.build-win.result == 'success' && needs.release-tools.result == 'success' &&
+          (needs.meta.outputs.build_mac != 'true' ||
+            (needs.build-mac.result == 'success' && needs.notarize-mac.result == 'success')) }}
+    runs-on: macos-15
     environment: ios-testflight
     permissions:
       contents: write
@@ -458,130 +456,30 @@ jobs:
           name: release-win
           path: dist/win
 
-      - name: Generate and cross-verify signed release manifests
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-tools
+          path: dist/tools
+
+      - name: Publish and verify stable feeds before publishing the legacy release
         shell: bash
         env:
-          PUBLISH: ${{ needs.meta.outputs.publish }}
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.meta.outputs.version }}
           BUILD: ${{ needs.meta.outputs.build }}
           BUILD_MAC: ${{ needs.meta.outputs.build_mac }}
-          BUILD_WIN: ${{ needs.meta.outputs.build_win }}
           MAC_ARCHIVE: ${{ needs.meta.outputs.mac_archive }}
           WIN_ARCHIVE: ${{ needs.meta.outputs.win_archive }}
           KITEBAR_SIGN_KEY: ${{ secrets.KITEBAR_SIGN_KEY }}
         run: |
           set -euo pipefail
-          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
-            PY=python3
-          elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
-            PY=python
-          else
-            echo "::error::Python interpreter not found"
-            exit 1
-          fi
-
+          chmod +x dist/tools/kitebar-update-sign dist/tools/pion-release
+          args=(--win "dist/win/$WIN_ARCHIVE")
           if [ "$BUILD_MAC" = "true" ]; then
-            helper=$(find dist/mac -name invar-updater -type f | head -n 1)
-            test -n "$helper" && test -f "$helper"
-            chmod +x "$helper"
-            mac_zip=$(find dist/mac -name "$MAC_ARCHIVE" -type f | head -n 1)
-            test -n "$mac_zip" && test -f "$mac_zip"
-          else
-            helper=$(find dist/win -name invar-updater.exe -type f | head -n 1)
-            test -n "$helper" && test -f "$helper"
+            args+=(--mac "dist/mac/$MAC_ARCHIVE")
           fi
-
-          if [ "$BUILD_WIN" = "true" ]; then
-            win_zip=$(find dist/win -name "$WIN_ARCHIVE" -type f | head -n 1)
-            test -n "$win_zip" && test -f "$win_zip"
-          fi
-
-          if [ -z "${KITEBAR_SIGN_KEY:-}" ]; then
-            if [ "$PUBLISH" = "true" ]; then
-              echo "::error::publish=true requires KITEBAR_SIGN_KEY secret (fail-closed)"
-              exit 1
-            fi
-            echo "Dry-run (publish=false): KITEBAR_SIGN_KEY not set; skipping manifest signing"
-            unset KITEBAR_SIGN_KEY
-            "$helper" --version
-            exit 0
-          fi
-
-          mkdir -p dist/release
-          # Unsigned payload for one platform: what the signed release carries (expires in 365 days).
-          payload() {
-            "$PY" - "$1" "$2" "$3" <<'PYEOF'
-          import hashlib, json, os, sys, time
-          kind, artifact, out = sys.argv[1:4]
-          digest = hashlib.sha256()
-          with open(artifact, "rb") as f:
-              for chunk in iter(lambda: f.read(1 << 20), b""):
-                  digest.update(chunk)
-          version = os.environ["VERSION"]
-          json.dump({
-              "kind": kind,
-              "version": version,
-              "build": int(os.environ["BUILD"]),
-              "file": os.path.basename(artifact),
-              "sha256": digest.hexdigest(),
-              "size": os.path.getsize(artifact),
-              "expires": int(time.time()) + 365 * 86400,
-              "notes_url": f"https://github.com/AFK-surf/kitebar/releases/tag/v{version}",
-          }, open(out, "w", encoding="utf-8"))
-          PYEOF
-          }
-          kinds=()
-          if [ "$BUILD_MAC" = "true" ]; then
-            cp "$mac_zip" "dist/release/$MAC_ARCHIVE"
-            payload macos-arm64 "dist/release/$MAC_ARCHIVE" "$RUNNER_TEMP/payload-macos-arm64.json"
-            kinds+=(macos-arm64)
-          fi
-          if [ "$BUILD_WIN" = "true" ]; then
-            cp "$win_zip" "dist/release/$WIN_ARCHIVE"
-            payload windows-x64 "dist/release/$WIN_ARCHIVE" "$RUNNER_TEMP/payload-windows-x64.json"
-            kinds+=(windows-x64)
-          fi
-          for kind in "${kinds[@]}"; do
-            "$helper" sign-manifest --in "$RUNNER_TEMP/payload-$kind.json" --seed-env KITEBAR_SIGN_KEY \
-              --out "dist/release/latest-$kind.json"
-          done
-
-          # Drop signing key from environment before invoking the verifier.
-          unset KITEBAR_SIGN_KEY
-          "$helper" --version
-
-          # Verify with the native invar-updater against the pinned public key (expiry enforced).
-          for kind in "${kinds[@]}"; do
-            "$helper" verify-manifest \
-              --manifest "dist/release/latest-$kind.json" \
-              --kind "$kind" --keys "$KITEBAR_UPDATE_PUBKEY" \
-              --current-build 0 --current-version 0.0.0
-          done
-
-      - name: Publish GitHub Release
-        if: needs.meta.outputs.publish == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          assets=(dist/release/*)
-          if [ "${#assets[@]}" -eq 0 ]; then
-            echo "::error::No release assets found in dist/release/"
-            exit 1
-          fi
-          tag="v$VERSION"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" --clobber "${assets[@]}"
-          else
-            gh release create "$tag" \
-              --target "${{ github.sha }}" \
-              --title "Kitebar $tag" \
-              --generate-notes \
-              "${assets[@]}"
-          fi
+          python3 scripts/publish_release.py --helper dist/tools/kitebar-update-sign \
+            --publisher dist/tools/pion-release "${args[@]}"
 
       - name: Check 60s duration target
         if: always()

@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 3
     env:
       PION_REV: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
-      INVAR_REV: 899ec6998defde37b7d6ae683780783097aee4af
+      INVAR_REV: e07f4e72775a4869ce3dbd0bfa8edf3d83f4585f
     steps:
       - name: Record job start
         shell: bash
@@ -37,6 +37,11 @@ jobs:
         with:
           persist-credentials: false
           path: kitebar
+
+      - name: Test release probes over loopback
+        if: runner.os == 'macOS'
+        working-directory: kitebar
+        run: python3 -B -m unittest discover -s scripts -p test_publish_release.py
 
       - name: Restore Pion dependencies and compilation cache
         id: cache

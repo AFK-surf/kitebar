@@ -4,28 +4,25 @@ import "ui"
 import "updater"
 import "view"
 
-// Ed25519 test vectors with RFC 8032 seed 1 & seed 2 (expires=2000000000): the `versionCode` feeds the retired Python
-// signer wrote for v0.1.1-v0.1.3, and the `build` feed `invar-updater sign-manifest` writes now.
+// RFC 8032 test seeds 1 and 2 sign stable-channel manifests in the publisher's wire format.
 let test_pubkey_b64 : String = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 
 let test_pubkey2_b64 : String = "PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="
 
-let test_now_unix : Int64 = 1900000000L
+let test_signed_mac_feed : String = "{\"file\":\"macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiY2hhbm5lbCI6InN0YWJsZSIsImZpbGUiOiJtYWNvcy1hcm02NC0xMDEyLUtpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsIm5vdGVzX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9BRkstc3VyZi9raXRlYmFyL3JlbGVhc2VzL3RhZy92MC4xLjEyIiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEyMzQ1Njc4LCJ2ZXJzaW9uIjoiMC4xLjEyIn0=\",\"signature\":\"45fYgLc34DSbc78CPl6QJ4key/TUZuCjYU+VesGzy1eFlyBXdB+/bPeVOmYfvZbvaD0ejpDrnd8qla+Mm3xmCg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
 
-let test_signed_mac_feed : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsIm5vdGVzX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9BRkstc3VyZi9raXRlYmFyL3JlbGVhc2VzL3RhZy92MC4xLjEyIiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEyMzQ1Njc4LCJ2ZXJzaW9uIjoiMC4xLjEyIn0=\",\"signature\":\"IK1lHfy2WXyzmAiu8idlvuTmSERSoIZiJ3NxlJ7CFjlTrXY3EJtKdMboP0wf0HhTzOL/FtNmuBKRMgzv5L9PCg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
-
-let test_signed_mac_feed_key2 : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"39f713d0a644253f\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsIm5vdGVzX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9BRkstc3VyZi9raXRlYmFyL3JlbGVhc2VzL3RhZy92MC4xLjEyIiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEyMzQ1Njc4LCJ2ZXJzaW9uIjoiMC4xLjEyIn0=\",\"signature\":\"3J5mSAsynnJB1+kUOYezxPiWxTfmIcHfYSqelzQRcaos1SxQ4gjwZvVxWBWhDp+//vHKMyC0vqurVBfbbYgvDg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
+let test_signed_mac_feed_key2 : String = "{\"file\":\"macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"39f713d0a644253f\",\"release\":\"eyJidWlsZCI6MTAxMiwiY2hhbm5lbCI6InN0YWJsZSIsImZpbGUiOiJtYWNvcy1hcm02NC0xMDEyLUtpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsIm5vdGVzX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9BRkstc3VyZi9raXRlYmFyL3JlbGVhc2VzL3RhZy92MC4xLjEyIiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEyMzQ1Njc4LCJ2ZXJzaW9uIjoiMC4xLjEyIn0=\",\"signature\":\"pYcpgGJASV51ELqIjaBNl68R0GIFErWlIjePa0u+aMLepA6xFImDZlotbSppE+5tPJd31kxVtC12p81MCJ+8Dw==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
 
 // Signed payload omits `notes_url`, while unsigned outer JSON injects an attacker URL.
-let test_outer_notes_spoof_feed : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://evil.example/phish\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsInNoYTI1NiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzaXplIjoxMjM0NTY3OCwidmVyc2lvbiI6IjAuMS4xMiJ9\",\"signature\":\"ekgLxLCyUnrZ8zcTRIJCkxppk6lLqfU6gORtLZ0hILsvDvmnruSnNFvHtbP2M928pBkBi6kr6jYKrzY5zHthDg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
+let test_outer_notes_spoof_feed : String = "{\"file\":\"macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://evil.example/phish\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiY2hhbm5lbCI6InN0YWJsZSIsImZpbGUiOiJtYWNvcy1hcm02NC0xMDEyLUtpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsInNoYTI1NiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzaXplIjoxMjM0NTY3OCwidmVyc2lvbiI6IjAuMS4xMiJ9\",\"signature\":\"ldpJ6mDtkvUGGqxbjHqpfd7lT8tIsJIbjWyPnTS0iDQ33pNnyIDeu7XO4TveTGvgEEmHex5eVIXSgdl5tm75DQ==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
 
 test "updater verifies cross-language Ed25519 manifest and rejects adversarial outer tampering" {
-  // Valid manifest signed by the retired Python signer passes against matching pubkey, platform & non-expired clock.
-  match verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) {
+  // A manifest signed with the RFC test seed passes with the matching key, platform, and channel.
+  match verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64]) {
     Ok(Some(u)) => {
       debug_assert(u.version == "0.1.12" && u.build == 1012, "version and build")
-      debug_assert(u.file == "Kitebar-0.1.12-1012-arm64-mac.zip", "artifact filename")
-      debug_assert(u.url == "https://github.com/AFK-surf/kitebar/releases/download/v0.1.12/Kitebar-0.1.12-1012-arm64-mac.zip", "release URL")
+      debug_assert(u.file == "macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip", "artifact filename")
+      debug_assert(u.url == "https://github.com/AFK-surf/kitebar/releases/download/latest-stable/macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip", "release URL")
       debug_assert(u.notes_url == "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12", "notes URL")
       debug_assert(u.size == 12345678L, "artifact size")
     }
@@ -34,30 +31,30 @@ test "updater verifies cross-language Ed25519 manifest and rejects adversarial o
   }
 
   // Custom base URL injection (test-only parameter, never env var).
-  match verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64], base_url="http://127.0.0.1:9999/rel/", now_unix=test_now_unix) {
-    Ok(Some(u)) => debug_assert(u.url == "http://127.0.0.1:9999/rel/Kitebar-0.1.12-1012-arm64-mac.zip", "custom base url")
+  match verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64], base_url="http://127.0.0.1:9999/rel/") {
+    Ok(Some(u)) => debug_assert(u.url == "http://127.0.0.1:9999/rel/macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip", "custom base url")
     _ => debug_assert(false, "expected custom base url")
   }
 
   // P0-1 adversarial: injecting unsigned outer `deltas[]` into a validly signed feed MUST fail.
   let injected_deltas = test_signed_mac_feed.replace(
-    "\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",",
-    "\"deltas\":[{\"from\":1000,\"file\":\"evil.zip\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":100}],\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",",
+    "\"file\":\"macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip\",",
+    "\"deltas\":[{\"from\":1000,\"file\":\"evil.zip\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":100}],\"file\":\"macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip\",",
   )
   debug_assert(
-    verify_kitebar_feed(injected_deltas, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
+    verify_kitebar_feed(injected_deltas, 1000, true, pubkeys=[test_pubkey_b64]).is_err(),
     "unsigned outer deltas must be rejected",
   )
 
   // P2-1 adversarial: tampering outer `version` to differ from signed payload MUST fail.
   let spoofed_version = test_signed_mac_feed.replace("\"version\":\"0.1.12\"", "\"version\":\"9.9.9\"")
   debug_assert(
-    verify_kitebar_feed(spoofed_version, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
+    verify_kitebar_feed(spoofed_version, 1000, true, pubkeys=[test_pubkey_b64]).is_err(),
     "tampered outer version must be rejected",
   )
 
   // P2-1 adversarial: unsigned outer `notes_url` MUST be ignored when signed payload omits `notes_url`.
-  match verify_kitebar_feed(test_outer_notes_spoof_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) {
+  match verify_kitebar_feed(test_outer_notes_spoof_feed, 1000, true, pubkeys=[test_pubkey_b64]) {
     Ok(Some(u)) =>
       debug_assert(
         u.notes_url == "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12",
@@ -66,67 +63,46 @@ test "updater verifies cross-language Ed25519 manifest and rejects adversarial o
     _ => debug_assert(false, "expected valid feed ignoring unsigned outer notes_url")
   }
 
-  // P1-A / P2-2: expired manifest returns Ok(None) when already up-to-date (current >= signed_build),
-  // and returns Err("signed release manifest has expired") when behind (current < signed_build).
-  debug_assert(
-    verify_kitebar_feed(test_signed_mac_feed, 1012, true, pubkeys=[test_pubkey_b64], now_unix=2000000001L) == Ok(None),
-    "expired manifest still reports up-to-date for current build == signed build",
-  )
-  debug_assert(
-    verify_kitebar_feed(test_signed_mac_feed, 2000, true, pubkeys=[test_pubkey_b64], now_unix=2000000001L) == Ok(None),
-    "expired manifest still reports up-to-date for current build > signed build",
-  )
-  debug_assert(
-    verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=2000000001L) == Err("signed release manifest has expired"),
-    "expired manifest must be rejected for older build",
-  )
-
-  // Anti-downgrade: same or newer installed build returns Ok(None).
-  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1012, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) == Ok(None), "same build is up to date")
-  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 2000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) == Ok(None), "newer build refuses downgrade")
+  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1012, true, pubkeys=[test_pubkey_b64]) == Ok(None), "same build is up to date")
+  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 2000, true, pubkeys=[test_pubkey_b64]) == Ok(None), "newer build refuses downgrade")
 
   // Cross-platform kind mismatch rejected.
-  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1000, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "mac feed rejected on Windows")
+  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1000, false, pubkeys=[test_pubkey_b64]).is_err(), "mac feed rejected on Windows")
 
   // Unknown public key (production key vs test-signed manifest) rejected.
-  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1000, true, now_unix=test_now_unix).is_err(), "unknown pubkey rejected")
+  debug_assert(verify_kitebar_feed(test_signed_mac_feed, 1000, true).is_err(), "unknown pubkey rejected")
 
   // 1-bit signature tamper rejected.
-  let tampered = test_signed_mac_feed.replace("IK1lHfy2", "JK1lHfy2")
-  debug_assert(verify_kitebar_feed(tampered, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "1-bit signature tamper rejected")
+  let tampered = test_signed_mac_feed.replace("45fYgLc3", "A5fYgLc3")
+  debug_assert(verify_kitebar_feed(tampered, 1000, true, pubkeys=[test_pubkey_b64]).is_err(), "1-bit signature tamper rejected")
 
   // Unsigned feed rejected.
-  let unsigned = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
-  debug_assert(verify_kitebar_feed(unsigned, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "unsigned feed rejected")
+  let unsigned = "{\"file\":\"macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
+  debug_assert(verify_kitebar_feed(unsigned, 1000, true, pubkeys=[test_pubkey_b64]).is_err(), "unsigned feed rejected")
 }
 
-// `invar-updater sign-manifest --seed-env` with seed 1: the outer feed mirrors `build` (no `versionCode`) and no `notes_url`.
-let test_sign_manifest_win_feed : String = "{\"version\":\"0.1.13\",\"build\":1013,\"file\":\"Kitebar-0.1.13-1013-x64-win.zip\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":23456789,\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMywiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEzLTEwMTMteDY0LXdpbi56aXAiLCJraW5kIjoid2luZG93cy14NjQiLCJub3Rlc191cmwiOiJodHRwczovL2dpdGh1Yi5jb20vQUZLLXN1cmYva2l0ZWJhci9yZWxlYXNlcy90YWcvdjAuMS4xMyIsInNoYTI1NiI6ImJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIiLCJzaXplIjoyMzQ1Njc4OSwidmVyc2lvbiI6IjAuMS4xMyJ9\",\"signature\":\"kRW+LaamzwRsECSh/GLrr2Jz65rwcv+S/dyuUL9Wpsk9pAigEUMgRHxM1E27ztBY9AE/vK4cxTZREfq50xIpBg==\"}}"
+let test_signed_win_feed : String = "{\"version\":\"0.1.13\",\"file\":\"windows-x64-1013-Kitebar-0.1.13-1013-x64-win.zip\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":23456789,\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMywiY2hhbm5lbCI6InN0YWJsZSIsImZpbGUiOiJ3aW5kb3dzLXg2NC0xMDEzLUtpdGViYXItMC4xLjEzLTEwMTMteDY0LXdpbi56aXAiLCJraW5kIjoid2luZG93cy14NjQiLCJub3Rlc191cmwiOiJodHRwczovL2dpdGh1Yi5jb20vQUZLLXN1cmYva2l0ZWJhci9yZWxlYXNlcy90YWcvdjAuMS4xMyIsInNoYTI1NiI6ImJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIiLCJzaXplIjoyMzQ1Njc4OSwidmVyc2lvbiI6IjAuMS4xMyJ9\",\"signature\":\"/qkKG5mdLsd/G9lMQoRlakls6W1bz/fJBjdesSJS1PJLyEnADs/yA5LIH98UN8/XDIfMFDc9pY1+C9XAjRSMBA==\"},\"versionCode\":1013}"
 
-test "updater verifies feeds signed by invar-updater sign-manifest" {
-  match verify_kitebar_feed(test_sign_manifest_win_feed, 1000, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) {
+test "updater verifies the Windows stable manifest" {
+  match verify_kitebar_feed(test_signed_win_feed, 1000, false, pubkeys=[test_pubkey_b64]) {
     Ok(Some(u)) => {
       debug_assert(u.version == "0.1.13" && u.build == 1013, "version and build from the signed release")
-      debug_assert(u.file == "Kitebar-0.1.13-1013-x64-win.zip" && u.size == 23456789L, "artifact name and size")
+      debug_assert(u.file == "windows-x64-1013-Kitebar-0.1.13-1013-x64-win.zip" && u.size == 23456789L, "artifact name and size")
       debug_assert(u.sha256 == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "artifact digest")
       debug_assert(u.notes_url == "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.13", "signed notes URL")
-      debug_assert(u.url == "https://github.com/AFK-surf/kitebar/releases/download/v0.1.13/Kitebar-0.1.13-1013-x64-win.zip", "release URL")
+      debug_assert(u.url == "https://github.com/AFK-surf/kitebar/releases/download/latest-stable/windows-x64-1013-Kitebar-0.1.13-1013-x64-win.zip", "release URL")
     }
     Ok(None) => debug_assert(false, "expected available update")
     Err(e) => debug_assert(false, "expected a valid sign-manifest feed, got: \{e}")
   }
   debug_assert(
-    verify_kitebar_feed(test_sign_manifest_win_feed, 1013, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix) == Ok(None),
+    verify_kitebar_feed(test_signed_win_feed, 1013, false, pubkeys=[test_pubkey_b64]) == Ok(None),
     "same build is up to date",
   )
-  debug_assert(verify_kitebar_feed(test_sign_manifest_win_feed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "Windows feed rejected on macOS")
-  debug_assert(
-    verify_kitebar_feed(test_sign_manifest_win_feed, 1000, false, pubkeys=[test_pubkey_b64], now_unix=2000000001L) == Err("signed release manifest has expired"),
-    "expired feed rejected",
-  )
-  let outer_build = test_sign_manifest_win_feed.replace("\"build\":1013", "\"build\":1014")
-  debug_assert(verify_kitebar_feed(outer_build, 1000, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(), "tampered outer build rejected")
-  debug_assert(verify_kitebar_feed(test_sign_manifest_win_feed, 1000, false, pubkeys=[test_pubkey2_b64], now_unix=test_now_unix).is_err(), "other key rejected")
+  debug_assert(verify_kitebar_feed(test_signed_win_feed, 1000, true, pubkeys=[test_pubkey_b64]).is_err(), "Windows feed rejected on macOS")
+  let outer_build = test_signed_win_feed.replace("\"versionCode\":1013", "\"versionCode\":1014")
+  debug_assert(verify_kitebar_feed(outer_build, 1000, false, pubkeys=[test_pubkey_b64]).is_err(), "tampered outer build rejected")
+  debug_assert(verify_kitebar_feed(test_signed_win_feed, 1000, false, pubkeys=[test_pubkey2_b64]).is_err(), "other key rejected")
 }
 
 test "updater settings persist auto_update and default true for legacy settings" {
@@ -139,6 +115,38 @@ test "updater settings persist auto_update and default true for legacy settings"
   debug_assert(!roundtrip.auto_update, "auto_update=false persists through JSON round-trip")
 }
 
+let legacy_signed_mac_feed : String = "{\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxMiwiZXhwaXJlcyI6MjAwMDAwMDAwMCwiZmlsZSI6IktpdGViYXItMC4xLjEyLTEwMTItYXJtNjQtbWFjLnppcCIsImtpbmQiOiJtYWNvcy1hcm02NCIsIm5vdGVzX3VybCI6Imh0dHBzOi8vZ2l0aHViLmNvbS9BRkstc3VyZi9raXRlYmFyL3JlbGVhc2VzL3RhZy92MC4xLjEyIiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEyMzQ1Njc4LCJ2ZXJzaW9uIjoiMC4xLjEyIn0=\",\"signature\":\"IK1lHfy2WXyzmAiu8idlvuTmSERSoIZiJ3NxlJ7CFjlTrXY3EJtKdMboP0wf0HhTzOL/FtNmuBKRMgzv5L9PCg==\"},\"size\":12345678,\"version\":\"0.1.12\",\"versionCode\":1012}"
+
+test "updater rejects a legacy manifest signed by a trusted key" {
+  debug_assert(
+    verify_kitebar_feed(legacy_signed_mac_feed, 1000, true, pubkeys=[test_pubkey_b64]) == Err("signed channel mismatch"),
+    "a valid legacy signature cannot opt into the stable channel",
+  )
+}
+
+test "updater checks again after the host silently refuses a download" {
+  let calls = Calls::new([])
+  calls.app_version.v = 1000
+  let sent : Array[String] = []
+  let k = Kite::new(fixture_sys(calls, mac=true), fn(c : Cmd) {
+    match c {
+      Cmd::FetchUpdateFeed(url, _) => sent.push(url)
+      _ => ()
+    }
+  })
+  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64])
+  debug_assert(k.update.get() is UpdateUiState::Downloading(_, _), "download requested")
+  debug_assert(k.update_polling.v, "host status poll scheduled")
+
+  calls.update_state.v = "{\"phase\":\"idle\"}"
+  k.sync_update_state()
+  debug_assert(k.update.get() == UpdateUiState::Idle, "host refused the download")
+  debug_assert(!k.update_polling.v, "idle host stops polling")
+
+  k.check_for_updates(manual=false)
+  debug_assert(sent.length() == 1 && sent[0] == update_feed_url(true), "background check can fetch again")
+}
+
 test "updater state machine handles download polling, apply failure recovery, and dev build guard" {
   let calls = Calls::new([])
   calls.app_version.v = 1000
@@ -149,18 +157,18 @@ test "updater state machine handles download polling, apply failure recovery, an
   debug_assert(k.update_scheduled.v && calls.log.contains("wait_update update-boot"), "release build schedules boot check")
 
   // With auto_update=true and release build, verified feed silently starts host fetch with now=false.
-  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64])
   debug_assert(k.update_polling.v, "polling active after update_fetch")
   let mut saw_fetch = false
   for entry in calls.log {
-    if entry.starts_with("update_fetch Kitebar-0.1.12-1012-arm64-mac.zip") && entry.contains("now=false") {
+    if entry.starts_with("update_fetch macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip") && entry.contains("now=false") {
       saw_fetch = true
     }
   }
   debug_assert(saw_fetch, "silent background fetch invoked with now=false")
 
   // Host reports downloading 48% -> UI updates and keeps polling.
-  calls.update_state.v = "{\"phase\":\"downloading\",\"percent\":48,\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\"}"
+  calls.update_state.v = "{\"phase\":\"downloading\",\"percent\":48,\"file\":\"macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip\"}"
   k.sync_update_state()
   match k.update.get() {
     UpdateUiState::Downloading(u, 48) => debug_assert(u.version == "0.1.12", "downloading 48%")
@@ -169,7 +177,7 @@ test "updater state machine handles download polling, apply failure recovery, an
   debug_assert(k.update_polling.v, "still polling while downloading")
 
   // Host reports ready -> UI transitions to Ready and stops polling without restarting.
-  calls.update_state.v = "{\"phase\":\"ready\",\"percent\":100,\"file\":\"Kitebar-0.1.12-1012-arm64-mac.zip\"}"
+  calls.update_state.v = "{\"phase\":\"ready\",\"percent\":100,\"file\":\"macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip\"}"
   k.sync_update_state()
   match k.update.get() {
     UpdateUiState::Ready(u) => debug_assert(u.version == "0.1.12", "ready state")
@@ -215,8 +223,8 @@ test "updater state machine handles download polling, apply failure recovery, an
   let cand = VerifiedUpdate::{
     version: "0.1.12",
     build: 1012,
-    file: "Kitebar-0.1.12-1012-arm64-mac.zip",
-    url: "https://github.com/AFK-surf/kitebar/releases/download/v0.1.12/Kitebar-0.1.12-1012-arm64-mac.zip",
+    file: "macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip",
+    url: "https://github.com/AFK-surf/kitebar/releases/download/latest-stable/macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip",
     sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     size: 12345678L,
     notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12",
@@ -282,36 +290,36 @@ test "invalid notes fall back to the release tag" {
     debug_assert(release_notes_url(url, "1") == "https://github.com/AFK-surf/kitebar/releases/tag/v1", "unsafe notes")
   }
   debug_assert(release_notes_url("https://example.com/notes", "1") == "https://example.com/notes", "valid notes")
-  let bad = test_signed_mac_feed.replace("IK1lHfy2", "JK1lHfy2")
-  debug_assert(verify_kitebar_feed(bad, 1012, true, pubkeys=[test_pubkey_b64], now_unix=2000000001L).is_err(), "expired signature tamper")
+  let bad = test_signed_mac_feed.replace("45fYgLc3", "A5fYgLc3")
+  debug_assert(verify_kitebar_feed(bad, 1012, true, pubkeys=[test_pubkey_b64]).is_err(), "signature tamper on the installed build")
 }
 
 test "updater dual-pubkey keyring parses both pinned keys and verifies primary/backup independently" {
   debug_assert(KITEBAR_UPDATE_PUBKEYS.length() == 2, "two pinned production pubkeys")
   match codec::from_base64_exact(KITEBAR_UPDATE_PUBKEY) {
-    Some(raw) => debug_assert(raw.length() == 32 && updater::key_id(raw) == KITEBAR_UPDATE_KEY_ID, "primary key_id matches")
+    Some(raw) => debug_assert(raw.length() == 32 && updater::key_id_from_base64(KITEBAR_UPDATE_PUBKEY).unwrap_or("") == KITEBAR_UPDATE_KEY_ID, "primary key_id matches")
     None => debug_assert(false, "primary pubkey valid base64")
   }
   match codec::from_base64_exact(KITEBAR_UPDATE_BACKUP_PUBKEY) {
-    Some(raw) => debug_assert(raw.length() == 32 && updater::key_id(raw) == KITEBAR_UPDATE_BACKUP_KEY_ID, "backup key_id matches")
+    Some(raw) => debug_assert(raw.length() == 32 && updater::key_id_from_base64(KITEBAR_UPDATE_BACKUP_PUBKEY).unwrap_or("") == KITEBAR_UPDATE_BACKUP_KEY_ID, "backup key_id matches")
     None => debug_assert(false, "backup pubkey valid base64")
   }
 
   let ring = [test_pubkey_b64, test_pubkey2_b64]
   debug_assert(
-    verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=ring, now_unix=test_now_unix).is_ok(),
+    verify_kitebar_feed(test_signed_mac_feed, 1000, true, pubkeys=ring).is_ok(),
     "primary key verifies in dual keyring",
   )
   debug_assert(
-    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true, pubkeys=ring, now_unix=test_now_unix).is_ok(),
+    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true, pubkeys=ring).is_ok(),
     "backup key verifies in dual keyring",
   )
   debug_assert(
-    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
+    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true, pubkeys=[test_pubkey_b64]).is_err(),
     "unlisted key rejected when not in keyring",
   )
   debug_assert(
-    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true, now_unix=test_now_unix).is_err(),
+    verify_kitebar_feed(test_signed_mac_feed_key2, 1000, true).is_err(),
     "test key rejected by production keyring",
   )
 }
@@ -423,10 +431,10 @@ test "dynamic app version, cmd:check-update, tray menu sync, footer ready button
 }
 
 test "signed update rejects an unsigned directory prefix on the outer file" {
-  let file = "Kitebar-0.1.12-1012-arm64-mac.zip"
+  let file = "macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip"
   let prefixed = test_signed_mac_feed.replace(file, "x/y/" + file)
   debug_assert(
-    verify_kitebar_feed(prefixed, 1000, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix).is_err(),
+    verify_kitebar_feed(prefixed, 1000, true, pubkeys=[test_pubkey_b64]).is_err(),
     "outer directories cannot change the signed artifact URL",
   )
 }
@@ -459,8 +467,8 @@ fn test_feed_update() -> VerifiedUpdate {
   VerifiedUpdate::{
     version: "0.1.12",
     build: 1012,
-    file: "Kitebar-0.1.12-1012-arm64-mac.zip",
-    url: "https://github.com/AFK-surf/kitebar/releases/download/v0.1.12/Kitebar-0.1.12-1012-arm64-mac.zip",
+    file: "macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip",
+    url: "https://github.com/AFK-surf/kitebar/releases/download/latest-stable/macos-arm64-1012-Kitebar-0.1.12-1012-arm64-mac.zip",
     sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     size: 12345678L,
     notes_url: "https://github.com/AFK-surf/kitebar/releases/tag/v0.1.12",
@@ -476,7 +484,7 @@ test "update check honours automatic download turned off while the check is out"
   debug_assert(feeds.v == 1, "background check sent")
   k.toggle_auto_update()
   debug_assert(!k.settings.get().auto_update, "automatic download turned off")
-  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64])
   debug_assert(update_fetch_count(calls) == 0, "no download once automatic download is off")
   debug_assert(!k.update_polling.v, "no polling without a download")
   debug_assert(k.update.get() == UpdateUiState::Available(test_feed_update()), "the update is only offered")
@@ -492,7 +500,7 @@ test "manual check joins a background check that is out" {
   k.check_for_updates(manual=true)
   debug_assert(feeds.v == 1, "manual check joins the one out")
   debug_assert(k.update.get() == UpdateUiState::Checking, "manual check shows Checking")
-  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64])
   debug_assert(update_fetch_count(calls) == 1, "one download")
   match k.update.get() {
     UpdateUiState::Downloading(u, _) => debug_assert(u.build == 1012, "downloading the found update")
@@ -520,7 +528,7 @@ test "manual check joins a background check that is out" {
   k3.check_for_updates(manual=false)
   k3.check_for_updates(manual=true)
   debug_assert(feeds3.v == 1, "joined")
-  k3.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  k3.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64])
   debug_assert(k3.update.get() == UpdateUiState::UpToDate, "joined up-to-date check leaves Checking")
   k3.check_for_updates(manual=true)
   debug_assert(feeds3.v == 2, "a new manual check is sent")
@@ -536,14 +544,14 @@ test "a late feed answer never overrides a download, an install or a ready updat
     k.set_update_state(st)
     k.handle_update_feed(false, "timeout", true)
     debug_assert(k.update.get() == st, "late failure keeps the state")
-    k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+    k.handle_update_feed(true, test_signed_mac_feed, false, pubkeys=[test_pubkey_b64])
     debug_assert(k.update.get() == st, "late update keeps the state")
     debug_assert(update_fetch_count(calls) == 0, "no second download")
   }
   k.set_update_state(UpdateUiState::Ready(u))
   k.handle_update_feed(false, "timeout", true)
   debug_assert(k.update.get() == UpdateUiState::Ready(u), "late failure keeps Ready")
-  k.handle_update_feed(true, test_signed_mac_feed, true, pubkeys=[test_pubkey_b64], now_unix=test_now_unix)
+  k.handle_update_feed(true, test_signed_mac_feed, true, pubkeys=[test_pubkey_b64])
   debug_assert(k.update.get() == UpdateUiState::Ready(u), "same build keeps Ready")
   debug_assert(update_fetch_count(calls) == 0, "the ready build is not downloaded again")
 }
