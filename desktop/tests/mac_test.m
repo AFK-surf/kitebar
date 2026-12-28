@@ -262,7 +262,6 @@ static void test_file_refs(void) {
   // Multi-item Finder selection: captures all items, skips single-file thumb, restores surviving subset, rejects all-deleted.
   kb_clear();
   NSURL *vidURL = [NSURL fileURLWithPath:vidPath];
-  NSString *expectedVid = (vidURL.filePathURL ?: vidURL).path;
   [pb clearContents];
   NSPasteboardItem *it1 = [NSPasteboardItem new];
   NSPasteboardItem *it2 = [NSPasteboardItem new];
@@ -272,7 +271,7 @@ static void test_file_refs(void) {
   assert([pb writeObjects:twoItems]);
   observe(pb, @"Finder");
   assert(length == 1 && history[0]->parts[KB_FMT_FILES] && !history[0]->thumb);
-  NSString *joined = [NSString stringWithFormat:@"%@\n%@", expectedVid, expectedPng];
+  NSString *joined = [NSString stringWithFormat:@"%@\n%@", vidURL.path, pngURL.path];
   assert(!strcmp(history[0]->text, joined.UTF8String));
   assert(restore(pb, history[0], 0, 0) == 1 && pb.pasteboardItems.count == 2);
   assert(restore(pb, history[0], 1, 0) == 1 && [[pb stringForType:NSPasteboardTypeString] isEqual:joined]);
