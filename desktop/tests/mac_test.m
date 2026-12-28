@@ -268,7 +268,8 @@ static void test_file_refs(void) {
   NSPasteboardItem *it2 = [NSPasteboardItem new];
   assert([it1 setString:vidURL.absoluteString forType:NSPasteboardTypeFileURL]);
   assert([it2 setString:pngURL.absoluteString forType:NSPasteboardTypeFileURL]);
-  assert([pb writeObjects:@[it1, it2]]);
+  NSArray<NSPasteboardItem *> *twoItems = @[it1, it2];
+  assert([pb writeObjects:twoItems]);
   observe(pb, @"Finder");
   assert(length == 1 && history[0]->parts[KB_FMT_FILES] && !history[0]->thumb);
   NSString *joined = [NSString stringWithFormat:@"%@\n%@", expectedVid, expectedPng];
