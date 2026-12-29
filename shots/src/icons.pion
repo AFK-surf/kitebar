@@ -3,10 +3,91 @@ import "pixels"
 import "ui"
 import "view"
 
+fn synth_rgba_png(w : Int, h : Int, fill : (Int, Int) -> (Int, Int, Int, Int)) -> Bytes {
+  let rgba = FixedArray::make(w * h * 4, 0.to_byte())
+  for y in 0..<h {
+    for x in 0..<w {
+      let (r, g, b, a) = fill(x, y)
+      let i = (y * w + x) * 4
+      rgba[i] = r.to_byte()
+      rgba[i + 1] = g.to_byte()
+      rgba[i + 2] = b.to_byte()
+      rgba[i + 3] = a.to_byte()
+    }
+  }
+  pixels::png(w, h, rgba)
+}
+
+fn synth_og_demo_assets() -> (Array[(String, Bytes)], Array[(String, Bool)]) {
+  let assets : Array[(String, Bytes)] = []
+  let fav_meta : Array[(String, Bool)] = []
+  // Monochrome black circular emblem on transparent background (GitHub style, dark_glyph=true).
+  assets.push(("fav:https://github.com", synth_rgba_png(48, 48, fn(x, y) {
+    let dx = x - 24
+    let dy = y - 24
+    let d2 = dx * dx + dy * dy
+    if d2 <= 400 && !(dy > 4 && dx * dx < 49) { (24, 24, 28, 255) } else { (0, 0, 0, 0) }
+  })))
+  fav_meta.push(("https://github.com", true))
+  // Vibrant red rounded badge with white play triangle (YouTube style, dark_glyph=false).
+  assets.push(("fav:https://www.youtube.com", synth_rgba_png(48, 48, fn(x, y) {
+    let inside = x >= 4 && x < 44 && y >= 10 && y < 38
+    if !inside { return (0, 0, 0, 0) }
+    let in_tri = x >= 19 && x <= 32 && (y - 24).abs() <= (32 - x) * 7 / 13
+    if in_tri { (255, 255, 255, 255) } else { (230, 33, 23, 255) }
+  })))
+  fav_meta.push(("https://www.youtube.com", false))
+  // Monochrome black X strokes on transparent background (X style, dark_glyph=true).
+  assets.push(("fav:https://x.com", synth_rgba_png(48, 48, fn(x, y) {
+    if x < 8 || x > 39 || y < 8 || y > 39 { return (0, 0, 0, 0) }
+    if (x - y).abs() <= 4 || (x + y - 47).abs() <= 4 { (18, 18, 22, 255) } else { (0, 0, 0, 0) }
+  })))
+  fav_meta.push(("https://x.com", true))
+  // Indigo rounded badge with white horizontal bar (Monoid style, dark_glyph=false).
+  assets.push(("fav:https://app.monoid.zone", synth_rgba_png(48, 48, fn(x, y) {
+    let dx = x - 24
+    let dy = y - 24
+    if dx * dx + dy * dy > 440 { return (0, 0, 0, 0) }
+    if dx.abs() <= 10 && dy.abs() <= 4 { (255, 255, 255, 255) } else { (91, 92, 230, 255) }
+  })))
+  fav_meta.push(("https://app.monoid.zone", false))
+  // Orange square with white Y (Hacker News style, dark_glyph=false).
+  assets.push(("fav:https://news.ycombinator.com", synth_rgba_png(48, 48, fn(x, y) {
+    if x < 4 || x >= 44 || y < 4 || y >= 44 { return (0, 0, 0, 0) }
+    let stem = y >= 24 && y <= 36 && (x - 24).abs() <= 2
+    let arms = y >= 12 && y < 24 && ((x - (14 + (y - 12) * 10 / 12)).abs() <= 2 || (x - (34 - (y - 12) * 10 / 12)).abs() <= 2)
+    if stem || arms { (255, 255, 255, 255) } else { (255, 102, 0, 255) }
+  })))
+  fav_meta.push(("https://news.ycombinator.com", false))
+  // Crisp 320x180 editorial 16:9 OG cover image for clip:901 (GitHub repo card aesthetic).
+  assets.push(("clip:901", synth_rgba_png(320, 180, fn(x, y) {
+    let r = 20 + x * 18 / 320
+    let g = 24 + y * 22 / 180
+    let b = 38 + (x + y) * 30 / 500
+    // Accent brand stripe along bottom and subtle geometric kite card motif in center-left.
+    if y >= 170 { return (47, 85, 232, 255) }
+    if x >= 26 && x <= 74 && y >= 32 && y <= 80 && (x + y <= 116) { return (130, 156, 255, 255) }
+    if x >= 94 && x <= 264 && y >= 42 && y <= 54 { return (235, 240, 252, 255) }
+    if x >= 94 && x <= 214 && y >= 66 && y <= 74 { return (155, 165, 190, 255) }
+    if x >= 26 && x <= 294 && y >= 112 && y <= 148 {
+      if x == 26 || x == 294 || y == 112 || y == 148 { return (72, 82, 112, 255) }
+      return (32, 38, 56, 255)
+    }
+    (r, g, b, 255)
+  })))
+  (assets, fav_meta)
+}
+
 // Optional, local fixtures for the Windows favorites catalogue only. Load
 // before mounting the tree so no render callback ever reads a file.
 fn demo_panel(world : World, k : kitebar::Kite, page : String, compare~ : Bool = false) -> Option[(view::View) -> Unit] {
   let icons : Array[(String, Bytes)] = []
+  let fav_meta : Array[(String, Bool)] = []
+  if page == "22-clip-link-og" || page == "23-clip-link-og-generic" {
+    let (og_assets, og_meta) = synth_og_demo_assets()
+    for a in og_assets { icons.push(a) }
+    for m in og_meta { fav_meta.push(m) }
+  }
   let dir = ui::env("KITEBAR_DEMO_ICONS")
   if dir != "" && (page == "15-favorites" || page == "16-vsc") {
     for app in k.apps.get() {
@@ -35,6 +116,7 @@ fn demo_panel(world : World, k : kitebar::Kite, page : String, compare~ : Bool =
   // fresh Tester, before panel() can request any images from its worker.
   Some(fn(root : view::View) {
     for icon in icons { ui::add_image(icon.0, icon.1) }
+    for meta in fav_meta { k.seed_favicon_meta(meta.0, meta.1) }
     if compare { staged(root, k) } else { kitebar::panel(root, k) }
   })
 }

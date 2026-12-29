@@ -458,3 +458,134 @@ test "file and video reference clips: 64-bit byte formatting, filter pills, deta
   debug_assert(!k.shown.get() && calls.log.contains("reveal C:\\Users\\pengx\\Videos\\demo_4k.mp4"), "reveal action opens folder")
   t.dispose()
 }
+
+test "link OG Proposal A UI: all 5 states, smart titles, dark favicon plate, Ctrl+O, actions & settings toggle" {
+  for dark in [false, true] {
+    let calls = Calls::new([])
+    let sys = Sys::{ ..fixture_sys(calls, mac=false), persistent_clips: true }
+    let cmds : Array[String] = []
+    let k = Kite::new(sys, fn(c : Cmd) {
+      match c {
+        Cmd::LoadClipThumb(id) => cmds.push("thumb:\{id}")
+        Cmd::LoadClipFavicon(orig) => cmds.push("fav:" + orig)
+        Cmd::PrepareLinkOg(id, manual) => cmds.push("prep:\{id}:\{manual}")
+        Cmd::ResolveClipUrl(id) => cmds.push("resolve_url:\{id}")
+        _ => ()
+      }
+    })
+    k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true, link_preview: true }))
+    let ts = 1798460621L
+    k.clip_records.set([
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 701, text: "https://github.com/AFK-surf/kitebar", source: "Zan", copied_at: ts,
+        has_thumb: true, og_state: OG_STATE_OK,
+        og_title: "GitHub - AFK-surf/kitebar", og_desc: "Local-first encrypted launcher & clipboard",
+        og_site: "GitHub", og_type: "website", og_img_w: 480, og_img_h: 270, og_fetched_at: ts,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 702, text: "https://x.com/afk_surf/status/12345", source: "Zan", copied_at: ts - 60L,
+        has_thumb: true, og_state: OG_STATE_OK,
+        og_title: "X 上的 AFK Lab", og_desc: "Square avatar preview card",
+        og_site: "X", og_type: "article", og_img_w: 200, og_img_h: 200, og_fetched_at: ts - 60L,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 703, text: "https://news.ycombinator.com/item?id=1", source: "Edge", copied_at: ts - 120L,
+        og_state: OG_STATE_OK,
+        og_title: "Text-only OG article", og_desc: "Renders full-width card without cover",
+        og_site: "Hacker News", og_type: "article", og_fetched_at: ts - 120L,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 704, text: "https://app.monoid.zone/o/01M3K/chat%3Ac-99", source: "monoid.zone", copied_at: ts - 180L,
+        og_state: OG_STATE_GENERIC,
+        og_title: "monoid.zone", og_desc: "把你的机器连到任何地方",
+        og_site: "monoid.zone", og_type: "website", og_fetched_at: ts - 180L,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 705, text: "https://bucket.s3.amazonaws.com/f.png?X-Amz-Signature=deadbeef", source: "终端", copied_at: ts - 240L,
+        og_state: OG_STATE_SKIPPED, og_fetched_at: ts - 240L,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 706, text: "https://example.com/pending", source: "Zan", copied_at: ts - 300L,
+        og_state: OG_STATE_PENDING,
+      },
+    ])
+    k.summon(Page::Clips)
+    let t = panel_tester(k, dark=dark)
+
+    // Left list uses specific OG titles and compact URL for generic SPA links (never collapsing to "monoid.zone").
+    let rows = k.rows.get()
+    debug_assert(rows[0].title == "GitHub - AFK-surf/kitebar", "specific OG title in left list")
+    debug_assert(rows[3].title == "app.monoid.zone/o/01M3K/chat%3Ac-99", "generic SPA link keeps readable compact URL")
+    debug_assert(cmds.contains("thumb:701"), "previewing link with cover lazily requests thumb")
+    debug_assert(cmds.contains("fav:https://github.com"), "link row requests favicon")
+
+    // Seed cover & dark_glyph favicon and verify dark-mode soft backing plate.
+    k.keep_picture("clip:701", "fixture og cover".to_bytes())
+    k.keep_favicon("https://github.com", "fixture gh fav".to_bytes(), true)
+    k.keep_favicon("https://news.ycombinator.com", "fixture hn fav".to_bytes(), false)
+    t.frame(ms=16.0)
+    let mut saw_plate = false
+    for r in t.drawn_rect_corners() {
+      if r.4 == 0xDEDEE2FFL { saw_plate = true }
+    }
+    debug_assert(saw_plate == dark, "dark_glyph icon plate drawn only in dark mode")
+
+    // Right info pane shows 来源/网站/类型/复制时间 and never 字符数/行数.
+    debug_assert(t.find("网站").is_some() && t.find("GitHub").is_some() && t.find("字符数").is_none(), "link info metadata")
+    t.assert_ui_craft()
+
+    // Check square cover, text-only, generic SPA, skipped-sensitive, and pending priority-queue states.
+    k.keep_picture("clip:702", "fixture sq cover".to_bytes())
+    for idx in [1, 2, 3, 4, 5] {
+      k.select(idx)
+      t.frame(ms=16.0)
+      if idx == 3 {
+        debug_assert(t.find("通用页").is_some() && t.find("在默认浏览器中打开").is_some(), "generic SPA card")
+      } else if idx == 4 {
+        debug_assert(t.find("含敏感参数或内网地址 · 未自动联网").is_some(), "skipped sensitive pill")
+      } else if idx == 5 {
+        debug_assert(cmds.contains("prep:706:false"), "selecting pending link bumps OG fetch queue")
+        k.event(Ev::LinkOgPrepared(706, "", false, false))
+      }
+      t.assert_ui_craft()
+    }
+
+    // Actions menu, Ctrl+O shortcut, copy-md, copy-title, refresh-og & card click.
+    k.select(0)
+    t.frame(ms=16.0)
+    let act_ids : Array[String] = []
+    for a in k.acts() { act_ids.push(a.id) }
+    debug_assert(act_ids == ["default", "copy", "plain", "open-url", "copy-md", "copy-title", "refresh-og", "pin", "delete"], "link OG actions menu")
+    k.run_act("copy-md")
+    debug_assert(calls.copied.v == "[GitHub - AFK-surf/kitebar](https://github.com/AFK-surf/kitebar)", "copy-md formats markdown link")
+    k.run_act("copy-title")
+    debug_assert(calls.copied.v == "GitHub - AFK-surf/kitebar", "copy-title copies og_title")
+    k.run_act("refresh-og")
+    debug_assert(cmds.contains("prep:701:true"), "refresh-og dispatches manual OG fetch")
+    t.key(ui::key_of_char('o'), mods=ui::mod_ctrl)
+    t.frame(ms=16.0)
+    debug_assert(cmds.contains("resolve_url:701"), "Ctrl+O opens link in browser")
+    t.click(view::Role::Button, label="在浏览器中打开链接")
+    t.frame(ms=16.0)
+
+    // Settings switch toggles link_preview cleanly and reverts list titles immediately.
+    k.open_page(Page::Settings, section="剪贴板历史")
+    t.frame(ms=16.0)
+    t.get(view::Role::Switch, label="链接预览", checked=view::Check::On) |> ignore
+    t.click(view::Role::Switch, label="链接预览")
+    t.frame(ms=16.0)
+    debug_assert(!k.settings.get().link_preview, "settings switch disables link_preview")
+    t.assert_ui_craft()
+    k.open_page(Page::Clips)
+    t.frame(ms=16.0)
+    debug_assert(k.rows.get()[0].title == "github.com/AFK-surf/kitebar", "disabling link_preview reverts left title to compact URL")
+    t.assert_ui_craft()
+    t.dispose()
+  }
+}

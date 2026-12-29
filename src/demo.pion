@@ -244,7 +244,7 @@ fn demo_icon(path : String) -> Bytes {
 
 /// The pages the pictures show (shots/: one picture each, light and dark).
 pub fn demo_pages() -> Array[String] {
-  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "05-clips-pinned", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "settings-update", "settings-update-downloading"]
+  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "05-clips-pinned", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "22-clip-link-og", "23-clip-link-og-generic", "settings-update", "settings-update-downloading"]
 }
 
 /// The panel's state for one picture, on the synthetic data (`real_icons`: the system's own icons of the apps shown,
@@ -264,6 +264,103 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
     for i, hex in ["#d3c1ec", "#f89038", "#a83830"] {
       clips.push(desktop::Clip::{ id: 4 - i, text: hex, source: "Comet", image: false })
     }
+  }
+  if page == "22-clip-link-og" || page == "23-clip-link-og-generic" {
+    let calls = Calls::new([])
+    let sys = Sys::{ ..fixture_sys(calls, mac=mac), persistent_clips: true }
+    let k = Kite::new(sys, fn(_c : Cmd) { () })
+    k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true, link_preview: true }))
+    k.event(Ev::Apps(demo_apps_text(mac=mac)))
+    let ts = 1798460621L
+    k.clip_records.set([
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 901,
+        text: "https://github.com/AFK-surf/kitebar",
+        source: if mac { "Safari 浏览器" } else { "Zan" },
+        copied_at: ts,
+        has_thumb: true,
+        og_state: OG_STATE_OK,
+        og_title: "GitHub - AFK-surf/kitebar: 本地优先的跨平台启动器与加密剪贴板",
+        og_desc: "基于 Pion 与 Invar 构建的轻量原生启动器，支持毫秒级检索、加密持久化剪贴板历史与零代理本机链接预览。",
+        og_site: "GitHub",
+        og_type: "website",
+        og_img_w: 480,
+        og_img_h: 270,
+        og_fetched_at: ts,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 902,
+        text: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        source: if mac { "Safari 浏览器" } else { "Microsoft Edge" },
+        copied_at: ts - 120L,
+        has_thumb: true,
+        og_state: OG_STATE_OK,
+        og_title: "Invar GPU UI 架构深潜：从零到 120fps 跨端渲染实践",
+        og_desc: "AFK Engineering",
+        og_site: "YouTube",
+        og_type: "video",
+        og_img_w: 480,
+        og_img_h: 360,
+        og_fetched_at: ts - 120L,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 903,
+        text: "https://x.com/afk_surf/status/189234567890",
+        source: if mac { "Safari 浏览器" } else { "Zan" },
+        copied_at: ts - 300L,
+        has_thumb: true,
+        og_state: OG_STATE_OK,
+        og_title: "X 上的 AFK Lab (@afk_surf)",
+        og_desc: "Kitebar 现已支持纯本机直连 Open Graph 链接预览：零第三方代理、加密落盘、自动跳过内网与敏感链接。",
+        og_site: "X",
+        og_type: "article",
+        og_img_w: 240,
+        og_img_h: 240,
+        og_fetched_at: ts - 300L,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 904,
+        text: "https://app.monoid.zone/o/01M3KMWT642H5H3A120045017A/chat%3Ac-e938a1b2c3d4",
+        source: "monoid.zone",
+        copied_at: ts - 480L,
+        og_state: OG_STATE_GENERIC,
+        og_title: "monoid.zone",
+        og_desc: "把你的机器连到任何地方",
+        og_site: "monoid.zone",
+        og_type: "website",
+        og_fetched_at: ts - 480L,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 905,
+        text: "https://news.ycombinator.com/item?id=42981023",
+        source: if mac { "Safari 浏览器" } else { "Zan" },
+        copied_at: ts - 900L,
+        og_state: OG_STATE_OK,
+        og_title: "Show HN: Local-first encrypted clipboard history with zero plaintext on disk",
+        og_desc: "Per-clip XChaCha20-Poly1305 envelopes, streaming HTML head parsing, and deterministic SSRF blocking.",
+        og_site: "Hacker News",
+        og_type: "article",
+        og_fetched_at: ts - 900L,
+      },
+      ClipRecord::{
+        ..empty_clip_record(),
+        id: 906,
+        text: "https://bucket.s3.amazonaws.com/export.png?X-Amz-Signature=9a8b7c6d5e4f",
+        source: if mac { "终端" } else { "Windows 终端" },
+        copied_at: ts - 1200L,
+        og_state: OG_STATE_SKIPPED,
+        og_fetched_at: ts - 1200L,
+      },
+    ])
+    k.shown.set(true)
+    k.open_page(Page::Clips)
+    k.select(if page == "23-clip-link-og-generic" { 3 } else { 0 })
+    return k
   }
   let (k, _w) = demo_kite(Calls::new(clips), mac=mac)
   k.shown.set(true)

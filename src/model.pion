@@ -137,6 +137,7 @@ struct CachedClipEntry {
   og_type : String
   og_img_w : Int
   og_img_h : Int
+  link_preview : Bool
   pinned : Bool
   item : engine::Item
   row : Row
@@ -211,10 +212,11 @@ pub struct Kite {
   /// Sequential background OG fetch queue for link clips: `(clip_id, manual)`.
   og_queue : signals::Ref[Array[(Int, Bool)]]
   og_busy : signals::Ref[Bool]
+  og_inflight : signals::Ref[Int]
   /// Per-origin favicon lookup deduplication and bounded LRU (separate from large clip thumbs).
   favicons_asked : signals::Ref[Array[String]]
   favicon_keys : signals::Ref[Array[String]]
-  favicons_dark : signals::Ref[Map[String, Bool]]
+  favicons_dark_origins : signals::Signal[Array[String]]
   favicons_ver : signals::Signal[Int]
   /// Pre-v3 image clip IDs already queried for lazy metadata backfill this session.
   meta_asked : signals::Ref[Array[Int]]
@@ -275,6 +277,7 @@ fn secondary_catalogs(
 ) -> (signals::Computed[Catalog], signals::Computed[Catalog]) {
   let settings_links = signals::computed_by(fn(_old) { settings.get().links }, same=fn(a, b) { a == b })
   let settings_pinned = signals::computed_by(fn(_old) { settings.get().pinned_clips }, same=fn(a, b) { a == b })
+  let settings_link_preview = signals::computed_by(fn(_old) { settings.get().link_preview }, same=fn(a, b) { a == b })
   let links = signals::computed_by(
     fn(_old) { link_catalog(settings_links.get(), link_type.get()) },
     same=fn(_a, _b) { false },
@@ -285,7 +288,7 @@ fn secondary_catalogs(
         Some(recs) => {
           let now = now_unix()
           let cur_year = if now > 0L { clip_datetime_year(now, format_unix) } else { "" }
-          clip_catalog_persistent(recs.get(), old, format_unix=format_unix, current_year=cur_year)
+          clip_catalog_persistent(recs.get(), old, format_unix=format_unix, current_year=cur_year, link_preview=settings_link_preview.get())
         }
         None => clip_catalog(clips.get(), settings_pinned.get())
       }
@@ -377,23 +380,27 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     fn(_old) {
       let s = settings.get()
       let cur = current_row.get()
-      let has_ocr = if persistent_clips {
+      let (has_ocr, link_og_title) = if persistent_clips {
         match cur {
           Some(r) if r.kind == "clip" && r.id.starts_with("clip:") => {
             let cid = digits(r.id.slice(5, r.id.length()))
-            let mut hit = false
+            let mut ocr_hit = false
+            let mut og_t = ""
             for rec in clip_records.get() {
-              if rec.id == cid && rec.image && rec.ocr != "" {
-                hit = true
+              if rec.id == cid {
+                ocr_hit = rec.image && rec.ocr != ""
+                if s.link_preview && !rec.image && !rec.file && rec.og_state != OG_STATE_GENERIC && rec.og_title != "" {
+                  og_t = rec.og_title
+                }
                 break
               }
             }
-            hit
+            (ocr_hit, og_t)
           }
-          _ => false
+          _ => (false, "")
         }
       } else {
-        false
+        (false, "")
       }
       let can_admin = match cur {
         Some(r) if r.kind == "app" && r.id.starts_with("app:") =>
@@ -410,7 +417,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
         clips.get().length() > 0
       }
       acts_matching(
-        row_actions_of(mac, cur, page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips, has_ocr=has_ocr, can_admin=can_admin, has_unpinned=has_unpinned),
+        row_actions_of(mac, cur, page.get(), s.clip_on, s.favorites, watching.get(), delete_ok, persistent_clips=persistent_clips, has_ocr=has_ocr, can_admin=can_admin, has_unpinned=has_unpinned, link_og_title=link_og_title),
         action_query.get(),
       )
     },
@@ -513,9 +520,10 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     ocr_busy: signals::ref_new(false),
     og_queue: signals::ref_new([]),
     og_busy: signals::ref_new(false),
+    og_inflight: signals::ref_new(0),
     favicons_asked: signals::ref_new([]),
     favicon_keys: signals::ref_new([]),
-    favicons_dark: signals::ref_new(Map::new()),
+    favicons_dark_origins: signals::signal_by([], same=fn(a, b) { a == b }),
     favicons_ver: signals::signal(0),
     meta_asked: signals::ref_new([]),
     paste_wake: signals::ref_new(None),
@@ -1298,6 +1306,7 @@ fn clip_catalog_persistent(
   old : Option[Catalog],
   format_unix~ : (Int64) -> String = format_unix_utc,
   current_year~ : String = "",
+  link_preview~ : Bool = true,
 ) -> Catalog {
   let prev = match old {
     Some(c) => c.clip_cache
@@ -1317,7 +1326,7 @@ fn clip_catalog_persistent(
                    hit.og_title == r.og_title && hit.og_desc == r.og_desc &&
                    hit.og_site == r.og_site && hit.og_type == r.og_type &&
                    hit.og_img_w == r.og_img_w && hit.og_img_h == r.og_img_h &&
-                   hit.pinned == r.pinned => {
+                   hit.link_preview == link_preview && hit.pinned == r.pinned => {
         next.set(r.id, hit)
         items.push(hit.item)
         rows.push(hit.row)
@@ -1342,7 +1351,11 @@ fn clip_catalog_persistent(
           if r.og_title != "" { kw.push(r.og_title) }
           if r.og_desc != "" { kw.push(r.og_desc) }
           if r.og_site != "" { kw.push(r.og_site) }
-          (clip_title(r.text), "link", "", kw)
+          let og_has_title = link_preview && r.og_title != "" && r.og_state != OG_STATE_GENERIC
+          let ltitle = if og_has_title { r.og_title } else { link_compact_url(r.text) }
+          let origin = if link_preview { link_origin_of(r.text) } else { "" }
+          let fav_key = if origin != "" { "fav:" + origin } else { "" }
+          (ltitle, "link", fav_key, kw)
         } else {
           (clip_title(r.text), "file-text", "", [r.text])
         }
@@ -1379,6 +1392,7 @@ fn clip_catalog_persistent(
           og_type: r.og_type,
           og_img_w: r.og_img_w,
           og_img_h: r.og_img_h,
+          link_preview,
           pinned: r.pinned,
           item: it,
           row,
@@ -1792,6 +1806,20 @@ fn remove_word(xs : Array[String], x : String) -> Array[String] {
   out
 }
 
+fn Kite::set_favicon_dark_origin(self : Kite, origin : String, dark_glyph : Bool) -> Unit {
+  if origin == "" { return }
+  let prev = signals::untracked(fn() { self.favicons_dark_origins.get() })
+  let has = prev.contains(origin)
+  if dark_glyph && !has {
+    let next : Array[String] = []
+    for x in prev { next.push(x) }
+    next.push(origin)
+    self.favicons_dark_origins.set(next)
+  } else if !dark_glyph && has {
+    self.favicons_dark_origins.set(remove_word(prev, origin))
+  }
+}
+
 fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bool) -> Unit {
   if origin == "" || png.length() == 0 {
     return
@@ -1805,7 +1833,7 @@ fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bo
     kept.remove(0) |> ignore
   }
   self.favicon_keys.v = kept
-  self.favicons_dark.v.set(origin, dark_glyph)
+  self.set_favicon_dark_origin(origin, dark_glyph)
   self.favicons_ver.set(self.favicons_ver.get() + 1)
 }
 
@@ -1828,8 +1856,13 @@ pub fn Kite::want_favicon(self : Kite, origin : String) -> Unit {
 }
 
 pub fn Kite::favicon_is_dark_glyph(self : Kite, origin : String) -> Bool {
-  let _ = self.favicons_ver.get()
-  self.favicons_dark.v.get(origin).unwrap_or(false)
+  self.favicons_dark_origins.get().contains(origin)
+}
+
+pub fn Kite::seed_favicon_meta(self : Kite, origin : String, dark_glyph : Bool) -> Unit {
+  if origin == "" { return }
+  self.set_favicon_dark_origin(origin, dark_glyph)
+  self.favicons_ver.set(self.favicons_ver.get() + 1)
 }
 
 fn Kite::keep_picture(self : Kite, key : String, png : Bytes) -> Unit {
@@ -1851,6 +1884,10 @@ fn Kite::keep_picture(self : Kite, key : String, png : Bytes) -> Unit {
 /// desktop package's memory), and marked as wanted lately.
 pub fn Kite::want_picture(self : Kite, key : String) -> Unit {
   if key == "" {
+    return
+  }
+  if key.starts_with("fav:") {
+    self.want_favicon(key.slice(4, key.length()))
     return
   }
   if ui::has_image(key) {
@@ -2395,6 +2432,9 @@ pub fn Kite::enqueue_link_og(self : Kite, id : Int, front~ : Bool = false, manua
   if !self.sys.persistent_clips || id <= 0 {
     return
   }
+  if !manual && self.og_inflight.v == id {
+    return
+  }
   if !manual && !signals::untracked(fn() { self.settings.get().link_preview }) {
     return
   }
@@ -2456,10 +2496,25 @@ fn Kite::pump_link_og(self : Kite) -> Unit {
     }
     if eligible {
       self.og_busy.v = true
+      self.og_inflight.v = id
       (self.send)(Cmd::PrepareLinkOg(id, manual))
       return
     }
   }
+}
+
+pub fn Kite::open_clip_url_key(self : Kite, key : String) -> Unit {
+  if key.starts_with("pin:") {
+    self.pinned_act(key.slice(4, key.length()), "open-url")
+  } else if key.starts_with("clip:") {
+    let id = digits(key.slice(5, key.length()))
+    self.clip_act(id, "open-url")
+  }
+}
+
+fn format_markdown_link(title : String, url : String) -> String {
+  let safe = title.replace("[", "\\[").replace("]", "\\]")
+  "[" + safe + "](" + url.trim() + ")"
 }
 
 fn Kite::open_clip_url_text(self : Kite, text : String) -> Unit {
@@ -2526,6 +2581,26 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
           }
         }
       }
+    "copy-md" if self.sys.persistent_clips => {
+      for r in self.clip_records.get() {
+        if r.id == id && r.og_title != "" {
+          self.copy_text(format_markdown_link(r.og_title, r.text), "已复制 Markdown 链接")
+          break
+        }
+      }
+    }
+    "copy-title" if self.sys.persistent_clips => {
+      for r in self.clip_records.get() {
+        if r.id == id && r.og_title != "" {
+          self.copy_text(r.og_title, "已复制页面标题")
+          break
+        }
+      }
+    }
+    "refresh-og" if self.sys.persistent_clips => {
+      self.enqueue_link_og(id, front=true, manual=true)
+      self.notice.set("正在刷新链接预览…")
+    }
     "copy-ocr" if self.sys.persistent_clips => {
       let ocr = self.clip_ocr_text(id)
       if ocr != "" {
@@ -3055,14 +3130,27 @@ fn Kite::retry_after(self : Kite, tag : String) -> Unit {
 fn Kite::row_actions(self : Kite) -> Array[Act] {
   let s = self.settings.get()
   let cur = self.current()
-  let has_ocr = if self.sys.persistent_clips {
+  let (has_ocr, link_og_title) = if self.sys.persistent_clips {
     match cur {
-      Some(r) if r.kind == "clip" && r.id.starts_with("clip:") =>
-        self.clip_ocr_text(digits(r.id.slice(5, r.id.length()))) != ""
-      _ => false
+      Some(r) if r.kind == "clip" && r.id.starts_with("clip:") => {
+        let cid = digits(r.id.slice(5, r.id.length()))
+        let mut ocr_hit = false
+        let mut og_t = ""
+        for rec in self.clip_records.get() {
+          if rec.id == cid {
+            ocr_hit = rec.image && rec.ocr != ""
+            if s.link_preview && !rec.image && !rec.file && rec.og_state != OG_STATE_GENERIC && rec.og_title != "" {
+              og_t = rec.og_title
+            }
+            break
+          }
+        }
+        (ocr_hit, og_t)
+      }
+      _ => (false, "")
     }
   } else {
-    false
+    (false, "")
   }
   let can_admin = match cur {
     Some(r) if r.kind == "app" && r.id.starts_with("app:") =>
@@ -3071,7 +3159,7 @@ fn Kite::row_actions(self : Kite) -> Array[Act] {
   }
   row_actions_of(self.sys.mac, cur, self.page.get(), s.clip_on, s.favorites, self.watching.get(),
     fn() { self.clip_delete_enabled() }, persistent_clips=self.sys.persistent_clips, has_ocr=has_ocr,
-    can_admin=can_admin, has_unpinned=self.has_unpinned_clips())
+    can_admin=can_admin, has_unpinned=self.has_unpinned_clips(), link_og_title=link_og_title)
 }
 
 pub fn Kite::has_unpinned_clips(self : Kite) -> Bool {
@@ -3173,6 +3261,7 @@ fn row_actions_of(
   has_ocr~ : Bool = false,
   can_admin~ : Bool = false,
   has_unpinned~ : Bool = false,
+  link_og_title~ : String = "",
 ) -> Array[Act] {
   let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
   let shift = ui::mod_shift_key
@@ -3265,7 +3354,20 @@ fn row_actions_of(
           } else {
             out.push(make_act("plain", "粘贴为纯文本", "file-text", keys=if mac { "⇧↵" } else { "Shift+Enter" }, code=ui::key_code_enter, mods=shift, keywords=["plain", "text"]))
             if is_link {
-              out.push(make_act("open-url", "在浏览器中打开", "external-link", keywords=["open", "browser", "url", "link"]))
+              out.push(make_act("open-url", "在浏览器中打开", "external-link",
+                keys=if mac { "⌘O" } else { "Ctrl+O" },
+                code=ui::key_of_char('o'), mods=primary,
+                keywords=["open", "browser", "url", "link"]))
+              if link_og_title != "" {
+                out.push(make_act("copy-md", "复制 Markdown 链接", "copy",
+                  keywords=["markdown", "md", "link", "copy"]))
+                out.push(make_act("copy-title", "复制页面标题", "file-text",
+                  keywords=["title", "copy", "og"]))
+              }
+              if persistent_clips && !r.id.starts_with("pin:") {
+                out.push(make_act("refresh-og", "刷新链接预览", "refresh",
+                  keywords=["refresh", "reload", "og", "preview"]))
+              }
             }
           }
           if pinned {
@@ -3872,6 +3974,7 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
         (self.send)(Cmd::FetchLinkOg(id, url, manual, need_fav))
       } else {
         self.og_busy.v = false
+        self.og_inflight.v = 0
         self.pump_link_og()
       }
     }
@@ -3887,6 +3990,7 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
         fav_tried, fav_ok, fav_png64, fav_dark,
       ))
       self.og_busy.v = false
+      self.og_inflight.v = 0
       self.pump_link_og()
     }
     Ev::ClipOgSaved(wire) => {

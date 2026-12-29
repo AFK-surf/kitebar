@@ -296,7 +296,7 @@ test "many long quick links scroll in the settings and stay in the panel" {
   k.open_page(Page::Settings)
   t.frame(ms=16.0)
   debug_assert(t.scroll_faults().length() == 0, "no scroll faults")
-  for _ in 0..<(k.settings.get().links.length() + 12) {
+  for _ in 0..<(k.settings.get().links.length() + 13) {
     t.tab()
     t.frame(ms=16.0)
   }
@@ -1590,6 +1590,9 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   }
   t.tab()
   t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "链接预览", "Tab reaches link preview switch")
+  t.tab()
+  t.frame(ms=16.0)
   debug_assert(focused_label(t) == "编辑 Google 搜索", "edit first link")
   t.key(ui::key_code_enter)
   t.frame(ms=16.0)
@@ -1597,7 +1600,7 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   t.key(ui::key_escape)
   t.key(ui::key_of_char(','), mods=ui::mod_ctrl)
   t.frame(ms=16.0)
-  for _ in 0..<16 {
+  for _ in 0..<17 {
     t.tab()
     t.frame(ms=16.0)
   }
