@@ -576,7 +576,7 @@ fn og_parse_attrs(tag_body : String) -> Map[String, String] {
     }
     let key = og_ascii_lower(tag_body.slice(ks, i))
     while i < n && og_is_ws(tag_body.code_unit_at(i)) { i += 1 }
-    let mut val = ""
+    let mut attr_val = ""
     if i < n && tag_body.code_unit_at(i) == 61 {
       i += 1
       while i < n && og_is_ws(tag_body.code_unit_at(i)) { i += 1 }
@@ -586,19 +586,19 @@ fn og_parse_attrs(tag_body : String) -> Map[String, String] {
           i += 1
           let vs = i
           while i < n && tag_body.code_unit_at(i) != q { i += 1 }
-          val = tag_body.slice(vs, i)
+          attr_val = tag_body.slice(vs, i)
           if i < n { i += 1 }
         } else {
           let vs = i
           while i < n && !og_is_ws(tag_body.code_unit_at(i)) && tag_body.code_unit_at(i) != 62 {
             i += 1
           }
-          val = tag_body.slice(vs, i)
+          attr_val = tag_body.slice(vs, i)
         }
       }
     }
     if key != "" && !out.contains(key) {
-      out.set(key, val)
+      out.set(key, attr_val)
     }
   }
   out

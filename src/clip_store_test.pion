@@ -810,8 +810,8 @@ test "clip_store: ingests KBPF v2 file/video references, stats disk sizes, store
       match seal_meta(w, key, 999, vid_path, "Explorer", ocr_done=true, has_thumb=true, file_count=1, file_bytes=huge_bytes, is_dir=false) {
         Ok(sealed) =>
           match open_meta(key, 999, sealed) {
-            Some((_, _, _, _, _, _, _, _, ht, fc, fb, dr)) =>
-              debug_assert(ht && fc == 1 && fb == huge_bytes && !dr, "64-bit file_bytes sealed_meta v4 roundtrip")
+            Some(m) =>
+              debug_assert(m.has_thumb && m.file_count == 1 && m.file_bytes == huge_bytes && !m.is_dir, "64-bit file_bytes sealed_meta v4 roundtrip")
             None => debug_assert(false, "open_meta v4 failed")
           }
         Err(_) => debug_assert(false, "seal_meta v4 failed")
