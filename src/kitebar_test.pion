@@ -296,7 +296,7 @@ test "many long quick links scroll in the settings and stay in the panel" {
   k.open_page(Page::Settings)
   t.frame(ms=16.0)
   debug_assert(t.scroll_faults().length() == 0, "no scroll faults")
-  for _ in 0..<(k.settings.get().links.length() + 13) {
+  for _ in 0..<(k.settings.get().links.length() + 14) {
     t.tab()
     t.frame(ms=16.0)
   }
@@ -1167,21 +1167,21 @@ test "Liquid Glass defaults off, persists in settings, drives macOS backdrop rec
   w.close()
   t.dispose()
 
-  // Floating popovers emit GPU Glass::liquid (kind 6) only when Liquid Glass is enabled.
+  // Floating popovers switch to translucent Liquid Glass styling only when enabled and pass craft audit.
   let (k2, w2) = demo_kite(Calls::new([]), mac=false)
   let t2 = panel_tester(k2, dark=true)
   k2.toggle_actions()
   t2.frame(ms=16.0)
-  let has_liquid_kind = fn() -> Bool {
-    for inst in t2.drawn_instances() {
-      if inst.length() > 5 && inst[5] == 6.0 { return true }
+  let has_rect_color = fn(color : Int64) -> Bool {
+    for r in t2.drawn_rect_corners() {
+      if r.4 == color { return true }
     }
     false
   }
-  debug_assert(!has_liquid_kind(), "default off submits zero Glass::liquid passes")
+  debug_assert(has_rect_color(dark_pal.menu) && !has_rect_color(0x24262CE8L), "default off renders solid menu ground")
   k2.toggle_liquid_glass()
   t2.frame(ms=16.0)
-  debug_assert(has_liquid_kind(), "Liquid Glass on renders refractive Glass::liquid popover")
+  debug_assert(has_rect_color(0x24262CE8L), "Liquid Glass on switches popover to translucent glass ground")
   t2.assert_ui_craft()
   w2.close()
   t2.dispose()

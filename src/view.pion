@@ -406,37 +406,28 @@ fn panel_ground(mac : Bool, dark : Bool, acrylic : Bool, liquid_glass~ : Bool = 
   }
 }
 
-fn menu_liquid_glass(dark : Bool) -> paint::Glass {
-  paint::Glass::liquid(
-    blur=14.0,
-    tint=if dark { 0x20202488L } else { 0xFDFCFD8CL },
-    solid=if dark { dark_pal.menu } else { light_pal.menu },
-    saturation=1.15,
-    rim=0.65,
-    bezel=18.0,
-    refraction=14.0,
-    chroma=0.04,
-  )
-}
-
 fn apply_popover_surface(m : view::View, k : Kite, blur~ : Double = 24.0, dy~ : Double = 8.0) -> Unit {
   let settings_sig = k.settings
   m.radius(r_card)
     .ground(fn() {
-      if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() { 0L } else { pal().menu }
-    })
-    .glass(fn() {
+      let p = pal()
       if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() {
-        Some(menu_liquid_glass(ui::tree_theme().dark))
+        if ui::tree_theme().dark { 0x24262CE8L } else { 0xFFFFFFE8L }
       } else {
-        None
+        p.menu
       }
     })
     .inset_shadows(fn() {
-      if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() { [] } else { top_light() }
+      let p = pal()
+      if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() {
+        [paint::inset_shadow(color=p.glass_top_light, dy=1.0)]
+      } else {
+        top_light()
+      }
     })
     .edge(fn() {
-      (1.0, if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() { pal().glass_edge } else { pal().menu_edge })
+      let p = pal()
+      (1.0, if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() { p.glass_edge } else { p.menu_edge })
     })
     .shadow(fn() { (blur, dy, pal().shadow) })
     .shadow_outside(true) |> ignore
