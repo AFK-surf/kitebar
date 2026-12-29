@@ -216,7 +216,7 @@ pub struct Kite {
   /// Per-origin favicon lookup deduplication and bounded LRU (separate from large clip thumbs).
   favicons_asked : signals::Ref[Array[String]]
   favicon_keys : signals::Ref[Array[String]]
-  favicons_dark : signals::Ref[Map[String, Bool]]
+  favicons_dark_origins : signals::Signal[Array[String]]
   favicons_ver : signals::Signal[Int]
   /// Pre-v3 image clip IDs already queried for lazy metadata backfill this session.
   meta_asked : signals::Ref[Array[Int]]
@@ -523,7 +523,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     og_inflight: signals::ref_new(0),
     favicons_asked: signals::ref_new([]),
     favicon_keys: signals::ref_new([]),
-    favicons_dark: signals::ref_new(Map::new()),
+    favicons_dark_origins: signals::signal_by([], same=fn(a, b) { a == b }),
     favicons_ver: signals::signal(0),
     meta_asked: signals::ref_new([]),
     paste_wake: signals::ref_new(None),
@@ -1806,6 +1806,20 @@ fn remove_word(xs : Array[String], x : String) -> Array[String] {
   out
 }
 
+fn Kite::set_favicon_dark_origin(self : Kite, origin : String, dark_glyph : Bool) -> Unit {
+  if origin == "" { return }
+  let prev = signals::untracked(fn() { self.favicons_dark_origins.get() })
+  let has = prev.contains(origin)
+  if dark_glyph && !has {
+    let next : Array[String] = []
+    for x in prev { next.push(x) }
+    next.push(origin)
+    self.favicons_dark_origins.set(next)
+  } else if !dark_glyph && has {
+    self.favicons_dark_origins.set(remove_word(prev, origin))
+  }
+}
+
 fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bool) -> Unit {
   if origin == "" || png.length() == 0 {
     return
@@ -1819,7 +1833,7 @@ fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bo
     kept.remove(0) |> ignore
   }
   self.favicon_keys.v = kept
-  self.favicons_dark.v.set(origin, dark_glyph)
+  self.set_favicon_dark_origin(origin, dark_glyph)
   self.favicons_ver.set(self.favicons_ver.get() + 1)
 }
 
@@ -1842,13 +1856,12 @@ pub fn Kite::want_favicon(self : Kite, origin : String) -> Unit {
 }
 
 pub fn Kite::favicon_is_dark_glyph(self : Kite, origin : String) -> Bool {
-  let _ = self.favicons_ver.get()
-  self.favicons_dark.v.get(origin).unwrap_or(false)
+  self.favicons_dark_origins.get().contains(origin)
 }
 
 pub fn Kite::seed_favicon_meta(self : Kite, origin : String, dark_glyph : Bool) -> Unit {
   if origin == "" { return }
-  self.favicons_dark.v.set(origin, dark_glyph)
+  self.set_favicon_dark_origin(origin, dark_glyph)
   self.favicons_ver.set(self.favicons_ver.get() + 1)
 }
 
@@ -2568,20 +2581,22 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
           }
         }
       }
-    "copy-md" if self.sys.persistent_clips =>
+    "copy-md" if self.sys.persistent_clips => {
       for r in self.clip_records.get() {
         if r.id == id && r.og_title != "" {
           self.copy_text(format_markdown_link(r.og_title, r.text), "已复制 Markdown 链接")
           break
         }
       }
-    "copy-title" if self.sys.persistent_clips =>
+    }
+    "copy-title" if self.sys.persistent_clips => {
       for r in self.clip_records.get() {
         if r.id == id && r.og_title != "" {
           self.copy_text(r.og_title, "已复制页面标题")
           break
         }
       }
+    }
     "refresh-og" if self.sys.persistent_clips => {
       self.enqueue_link_og(id, front=true, manual=true)
       self.notice.set("正在刷新链接预览…")

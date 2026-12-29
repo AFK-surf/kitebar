@@ -52,12 +52,14 @@ fn clip_favicon_tile(
   fallback_icon~ : String = "link",
   fallback_muted~ : Bool = false,
 ) -> Unit {
+  let fav_ver = k.favicons_ver
+  let dark_origins = k.favicons_dark_origins
   tile.pick(fn() {
-    let _ = k.favicons_ver.get()
+    let _ = fav_ver.get()
     let img = key()
     let has = img != "" && ui::has_image(img)
     let dark_g = if has && img.starts_with("fav:") {
-      k.favicon_is_dark_glyph(img.slice(4, img.length()))
+      dark_origins.get().contains(img.slice(4, img.length()))
     } else {
       false
     }

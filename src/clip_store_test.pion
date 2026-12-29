@@ -25,17 +25,6 @@ fn synthetic_png_bytes(w : Int, h : Int, total_len : Int) -> Bytes {
   png
 }
 
-fn empty_clip_record() -> ClipRecord {
-  ClipRecord::{
-    id: 0, text: "", source: "", image: false, file: false, has_thumb: false, pinned: false,
-    copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true,
-    img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
-    file_count: 0, file_bytes: 0L, is_dir: false,
-    og_state: 0, og_title: "", og_desc: "", og_site: "", og_type: "",
-    og_img_w: 0, og_img_h: 0, og_fetched_at: 0L,
-  }
-}
-
 fn synthetic_file_kbpf(paths : Array[String]) -> Bytes {
   let encoded : Array[Bytes] = []
   let mut slot_len = 0
