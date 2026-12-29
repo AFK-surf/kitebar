@@ -1125,9 +1125,12 @@ test "Liquid Glass defaults off, persists in settings, drives macOS backdrop rec
   install_window_tree(k)
   t.set_window_backdrop_supported(true)
   let wid = ui::window_open_here(panel_spec())
+  // Build panel tree while window 0 is still active (mirrors real macOS startup where first_window ticks first).
+  ui::as_window(wid, fn() { debug_assert(wid > 0 && hostapi::window_current() == 0, "built under window 0") })
   t.set_window_beside_size(wid, panel_win_w, panel_win_h)
   t.frame(ms=16.0)
   debug_assert(t.window_backdrop_rect(wid=wid) is Option::None, "macOS default off installs no backdrop rect")
+  debug_assert(t.window_backdrop_rect() is Option::None, "window 0 never receives panel backdrop")
   t.in_window(wid, fn() { assert_panel_surface(t, 0x202020FFL, false, shadow=true) })
 
   // Enable Liquid Glass via Settings switch -> mounts clipped NSGlassEffectView & translucent glass surface.

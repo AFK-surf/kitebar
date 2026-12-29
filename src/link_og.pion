@@ -429,6 +429,40 @@ pub fn link_compact_url(raw_url : String) -> String {
   s
 }
 
+/// Returns true for IP addresses allocated by local Fake-IP TUN proxies (Clash / Mihomo /
+/// Surge / sing-box / Shadowrocket): RFC 2544 `198.18.0.0/15` and RFC 4193 unassigned `fc00::/16`.
+/// Used only for DNS resolution of already-validated public hostnames; literal IP URLs in these
+/// ranges remain hard-blocked by `og_is_public_ip` / `og_is_blocked_host`.
+fn og_is_fake_ip_tun_addr(ip : String) -> Bool {
+  let s = ip.trim()
+  if s == "" {
+    return false
+  }
+  match og_parse_ipv4(s) {
+    Some((a, b, _, _)) => return a == 198 && (b == 18 || b == 19)
+    None => ()
+  }
+  match og_parse_ipv6_groups(s) {
+    Some(g) => {
+      if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFF {
+        let a = (g[6] >> 8) & 255
+        let b = g[6] & 255
+        return a == 198 && (b == 18 || b == 19)
+      }
+      g[0] == 0xFC00
+    }
+    None => false
+  }
+}
+
+/// Validates a DNS-resolved IP address for a public multi-label hostname: globally routable
+/// public IPs plus synthetic Fake-IP TUN proxy addresses (`198.18.0.0/15`, `fc00::/16`), while
+/// still hard-blocking loopback, LAN, CGNAT/Tailscale (`100.64/10`), IMDS (`169.254/16`),
+/// link-local (`fe80::/10`), and real private IPv6 ULA (`fd00::/8`).
+pub fn og_is_dns_addr_allowed(ip : String) -> Bool {
+  og_is_public_ip(ip) || og_is_fake_ip_tun_addr(ip)
+}
+
 fn og_verify_dns_public(world : World, url_str : String, u : fetch::Url) -> Bool {
   if og_is_blocked_host(u.host) {
     return false
@@ -441,7 +475,7 @@ fn og_verify_dns_public(world : World, url_str : String, u : fetch::Url) -> Bool
   match dial::resolve_host(world, u.host) {
     Ok(addrs) if addrs.length() > 0 => {
       for addr in addrs {
-        if !og_is_public_ip(addr) {
+        if !og_is_dns_addr_allowed(addr) {
           return false
         }
       }

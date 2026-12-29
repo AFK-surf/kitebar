@@ -98,70 +98,67 @@ fn panel_material(
   if wid <= 0 { return fn() { false } }
   let applied = signals::signal(false)
   let live = signals::signal(false)
-  ui::after(root, 0.0, fn() {
+  let win_checked : signals::Ref[Bool] = signals::ref_new(false)
+  let mac_on : signals::Ref[Bool] = signals::ref_new(false)
+  let mac_app : signals::Ref[String] = signals::ref_new("")
+  let hook = ui::on_before_frame(fn() {
     if ui::current_window_id() != wid || hostapi::window_current() != wid { return }
     if hostapi::platform() == 3 {
-      if !panel_acrylic_supported() { return }
-      if !hostapi::set_window_backdrop_rect(
-        panel_shadow_pad_l,
-        panel_shadow_pad_t,
-        panel_w,
-        panel_h,
-        panel_radius.to_double(),
-      ) {
+      if !win_checked.v {
+        win_checked.v = true
+        if !panel_acrylic_supported() { return }
+        if !hostapi::set_window_backdrop_rect(
+          panel_shadow_pad_l,
+          panel_shadow_pad_t,
+          panel_w,
+          panel_h,
+          panel_radius.to_double(),
+        ) {
+          return
+        }
+        applied.set(true)
+        live.set(true)
         return
       }
-      applied.set(true)
-      live.set(true)
-      let hook = ui::on_before_frame(fn() {
-        if ui::current_window_id() == wid && hostapi::window_current() == wid {
-          live.set(panel_acrylic_supported())
-        }
-      })
-      root.owns(fn() { ui::remove_before_frame(hook) }) |> ignore
+      if applied.untracked() {
+        live.set(panel_acrylic_supported())
+      }
       return
     }
     if hostapi::platform() == 0 {
-      let mac_on : signals::Ref[Bool] = signals::ref_new(false)
-      let mac_app : signals::Ref[String] = signals::ref_new("")
-      let sync_mac = fn() -> Unit {
-        if ui::current_window_id() != wid || hostapi::window_current() != wid { return }
-        let want = signals::untracked(liquid_glass) && hostapi::window_backdrop_supported() &&
-          !ui::glass_solid() && !ui::more_contrast()
-        if want {
-          if !mac_on.v {
-            if hostapi::set_window_backdrop_rect(
-              panel_shadow_pad_l,
-              panel_shadow_pad_t,
-              panel_w,
-              panel_h,
-              panel_radius.to_double(),
-            ) {
-              mac_on.v = true
-              applied.set(true)
-              live.set(true)
-            } else {
-              return
-            }
+      let want = signals::untracked(liquid_glass) && hostapi::window_backdrop_supported() &&
+        !ui::glass_solid() && !ui::more_contrast()
+      if want {
+        if !mac_on.v {
+          if hostapi::set_window_backdrop_rect(
+            panel_shadow_pad_l,
+            panel_shadow_pad_t,
+            panel_w,
+            panel_h,
+            panel_radius.to_double(),
+          ) {
+            mac_on.v = true
+            applied.set(true)
+            live.set(true)
+          } else {
+            return
           }
-          let mode = normalize_theme(signals::untracked(theme_mode))
-          if mac_app.v != mode {
-            hostapi::set_window_backdrop_appearance(backdrop_appearance_for(mode)) |> ignore
-            mac_app.v = mode
-          }
-        } else if mac_on.v {
-          hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore
-          mac_on.v = false
-          mac_app.v = ""
-          applied.set(false)
-          live.set(false)
         }
+        let mode = normalize_theme(signals::untracked(theme_mode))
+        if mac_app.v != mode {
+          hostapi::set_window_backdrop_appearance(backdrop_appearance_for(mode)) |> ignore
+          mac_app.v = mode
+        }
+      } else if mac_on.v {
+        hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore
+        mac_on.v = false
+        mac_app.v = ""
+        applied.set(false)
+        live.set(false)
       }
-      sync_mac()
-      let hook = ui::on_before_frame(sync_mac)
-      root.owns(fn() { ui::remove_before_frame(hook) }) |> ignore
     }
-  }) |> ignore
+  })
+  root.owns(fn() { ui::remove_before_frame(hook) }) |> ignore
   fn() { applied.get() && live.get() && !ui::glass_solid() && !ui::more_contrast() }
 }
 

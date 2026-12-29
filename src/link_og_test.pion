@@ -57,6 +57,7 @@ test "link_og: SSRF / private IP hard blocks and sensitive one-time URL classifi
     "http://192.168.1.1/",
     "http://169.254.169.254/latest/meta-data/",
     "http://100.64.0.1/",
+    "http://198.18.0.135/",
     "http://[::1]/",
     "http://[fc00::1]/",
     "http://[fe80::1]/",
@@ -75,8 +76,27 @@ test "link_og: SSRF / private IP hard blocks and sensitive one-time URL classifi
   debug_assert(og_is_public_ip("2606:4700:4700::1111"), "cloudflare v6 public")
   debug_assert(!og_is_public_ip("127.0.0.1"), "loopback private")
   debug_assert(!og_is_public_ip("169.254.169.254"), "imds private")
+  debug_assert(!og_is_public_ip("198.18.0.135"), "fake-ip v4 not literal public IP")
+  debug_assert(!og_is_public_ip("fc00::87"), "fake-ip v6 not literal public IP")
   debug_assert(!og_is_public_ip("::ffff:10.0.0.1"), "mapped rfc1918 private")
   debug_assert(!og_is_public_ip("fd12:3456:789a::1"), "ula private")
+
+  // DNS resolution allows Fake-IP TUN ranges (Clash/Surge/sing-box) for validated public domains
+  // while still strictly blocking loopback, LAN, CGNAT/Tailscale, IMDS, link-local, and fd00::/8 ULA.
+  debug_assert(og_is_dns_addr_allowed("8.8.8.8"), "public v4 allowed in DNS")
+  debug_assert(og_is_dns_addr_allowed("198.18.0.135"), "Fake-IP TUN v4 allowed in DNS")
+  debug_assert(og_is_dns_addr_allowed("198.19.255.1"), "Fake-IP TUN v4 upper half allowed in DNS")
+  debug_assert(og_is_dns_addr_allowed("fc00::87"), "Fake-IP TUN v6 allowed in DNS")
+  debug_assert(!og_is_dns_addr_allowed("127.0.0.1"), "loopback blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("10.0.0.5"), "rfc1918 10/8 blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("172.16.0.1"), "rfc1918 172.16/12 blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("192.168.1.1"), "rfc1918 192.168/16 blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("100.64.0.1"), "CGNAT/Tailscale blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("169.254.169.254"), "IMDS blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("::1"), "v6 loopback blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("fe80::1"), "v6 link-local blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("fd12:3456:789a::1"), "real private fd00::/8 ULA blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("fc01::1"), "non-fake-ip fc01:: blocked in DNS")
 
   // Quick link origin extraction strips {query} placeholders and hard-blocks unsafe targets.
   debug_assert(quicklink_origin_of("https://www.google.com/search?q={query}") == "https://www.google.com", "google quicklink origin")
