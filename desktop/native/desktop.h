@@ -188,6 +188,43 @@ static uint32_t get_u32_le(const unsigned char *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static uint8_t kb_detect_dark_glyph(const unsigned char *px, size_t count, int is_bgra, int premul) {
+  if (!px || !count) return 0;
+  uint64_t opaque = 0, trans = 0, luma_sum = 0, chroma_sum = 0;
+  for (size_t i = 0; i < count; ++i) {
+    unsigned a = px[i * 4 + 3];
+    if (a < 200u) ++trans;
+    if (a < 64u) continue;
+    unsigned r = is_bgra ? px[i * 4 + 2] : px[i * 4 + 0];
+    unsigned g = px[i * 4 + 1];
+    unsigned b = is_bgra ? px[i * 4 + 0] : px[i * 4 + 2];
+    if (premul && a < 255u) {
+      r = (r * 255u) / a; if (r > 255u) r = 255u;
+      g = (g * 255u) / a; if (g > 255u) g = 255u;
+      b = (b * 255u) / a; if (b > 255u) b = 255u;
+    }
+    unsigned mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    unsigned mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    luma_sum += (299u * r + 587u * g + 114u * b) / 1000u;
+    chroma_sum += mx - mn;
+    ++opaque;
+  }
+  if (!opaque) return 0;
+  return (trans * 20u >= count && (luma_sum / opaque) < 72u && (chroma_sum / opaque) < 32u) ? 1u : 0u;
+}
+
+static Blob *kb_pack_normalized_image(uint32_t w, uint32_t h, uint8_t flags, const void *bytes, size_t n) {
+  if (!bytes || !n || n > KB_MAX_PREVIEW || !w || !h) return NULL;
+  Blob *b = malloc(sizeof(*b) + 9 + n);
+  if (!b) return NULL;
+  b->size = (int)(9 + n);
+  put_u32_le(b->bytes, w);
+  put_u32_le(b->bytes + 4, h);
+  b->bytes[8] = flags;
+  memcpy(b->bytes + 9, bytes, n);
+  return b;
+}
+
 static Blob *blob_alloc(size_t n) {
   if (!n || n > (size_t)KB_MAX_HISTORY + (1u << 20)) return NULL;
   Blob *b = malloc(sizeof(*b) + n);

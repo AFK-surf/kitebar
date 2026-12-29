@@ -1,0 +1,268 @@
+// Unit & storage tests for PR 1: direct local OG engine, SSRF/sensitive URL gates,
+// streaming <head> parser, Layer-0 clipboard HTML anchor extraction, encrypted sealed_meta v5 & site_favicons.
+
+import "codec"
+import "desktop"
+import "fs"
+import "utf16"
+
+fn synthetic_link_kbpf_with_html(url : String, html : String) -> Bytes {
+  let tb = url.to_bytes()
+  let hb = html.to_bytes()
+  // KBPF v1: magic(4) + ver(4) + platform(4) + dib_bytes(4) + 6*(len(4)+bytes)
+  let total = 16 + 6 * 4 + tb.length() + hb.length()
+  let out = Bytes::new(total)
+  out[0] = 75.to_byte(); out[1] = 66.to_byte(); out[2] = 80.to_byte(); out[3] = 70.to_byte()
+  write_u32_le(out, 4, 1)
+  write_u32_le(out, 8, if fs::is_windows() { 1 } else { 0 })
+  write_u32_le(out, 12, 0)
+  let mut off = 16
+  // slot 0: text
+  write_u32_le(out, off, tb.length()); off += 4
+  for i in 0..<tb.length() { out[off + i] = tb[i] }; off += tb.length()
+  // slot 1: rtf (empty)
+  write_u32_le(out, off, 0); off += 4
+  // slot 2: html
+  write_u32_le(out, off, hb.length()); off += 4
+  for i in 0..<hb.length() { out[off + i] = hb[i] }; off += hb.length()
+  // slots 3..5: empty
+  write_u32_le(out, off, 0); off += 4
+  write_u32_le(out, off, 0); off += 4
+  write_u32_le(out, off, 0)
+  out
+}
+
+test "link_og: SSRF / private IP hard blocks and sensitive one-time URL classification" {
+  // Public routable URLs pass.
+  debug_assert(classify_link_url("https://github.com/AFK-surf/kitebar") == LinkFetchPolicy::Allow, "github allowed")
+  debug_assert(classify_link_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == LinkFetchPolicy::Allow, "youtube allowed")
+  debug_assert(classify_link_url("https://x.com/kireiplayjp/status/21398471209") == LinkFetchPolicy::Allow, "x status allowed")
+  debug_assert(classify_link_url("https://app.monoid.zone/o/01M3KMWT/chat%3Ac-e938") == LinkFetchPolicy::Allow, "monoid allowed")
+  debug_assert(classify_link_url("http://example.com/docs") == LinkFetchPolicy::Allow, "public http:80 allowed")
+
+  // Hard SSRF / local / private / credential / non-standard port blocks.
+  for bad in [
+    "http://localhost/admin",
+    "https://localhost:443/a",
+    "http://foo.localhost/",
+    "https://printer.local/status",
+    "https://service.internal/health",
+    "https://nas.lan/files",
+    "https://gitlab/repo",
+    "http://127.0.0.1/secret",
+    "http://10.0.0.5/api",
+    "http://172.16.0.1/",
+    "http://192.168.1.1/",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://100.64.0.1/",
+    "http://[::1]/",
+    "http://[fc00::1]/",
+    "http://[fe80::1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "https://user:pass@github.com/org/repo",
+    "https://example.com:8443/panel",
+    "http://example.com:8080/debug",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+  ] {
+    debug_assert(classify_link_url(bad) == LinkFetchPolicy::BlockUnsafe, "must hard-block: " + bad)
+  }
+
+  // Public IPv4/IPv6 validation.
+  debug_assert(og_is_public_ip("8.8.8.8"), "8.8.8.8 public")
+  debug_assert(og_is_public_ip("2606:4700:4700::1111"), "cloudflare v6 public")
+  debug_assert(!og_is_public_ip("127.0.0.1"), "loopback private")
+  debug_assert(!og_is_public_ip("169.254.169.254"), "imds private")
+  debug_assert(!og_is_public_ip("::ffff:10.0.0.1"), "mapped rfc1918 private")
+  debug_assert(!og_is_public_ip("fd12:3456:789a::1"), "ula private")
+
+  // Sensitive one-time-token URLs skipped automatically (can still be refreshed manually).
+  for sens in [
+    "https://example.com/reset?token=abc123",
+    "https://bucket.s3.amazonaws.com/f.png?X-Amz-Signature=deadbeef",
+    "https://app.example.com/reset-password/xyz",
+    "https://app.example.com/oauth/callback?code=999",
+    "https://news.example.com/unsubscribe/user42",
+    "https://cdn.example.com/archive/Kitebar.zip",
+    "https://example.com/" + utf16::str_repeat("a", 2100),
+  ] {
+    debug_assert(classify_link_url(sens) == LinkFetchPolicy::SkipSensitive, "must auto-skip sensitive: " + sens)
+  }
+}
+
+test "link_og: HTML entity decode, OG/Twitter/X parsing, generic-title detection, streaming <script> skip & Layer-0 anchor" {
+  debug_assert(decode_html_entities("Raycast&#x27;s &amp; &quot;Kitebar&quot; &#39;2026&#39; &mdash; ok") == "Raycast's & \"Kitebar\" '2026' — ok", "entities decoded")
+
+  // Reverse attribute order (content before property, like X), relative URLs, SVG icon skipped in favor of PNG.
+  let html = "<!doctype html><html><head>" +
+    "<title>Fallback Title</title>" +
+    "<meta content=\"GitHub - AFK-surf/kitebar\" property=\"og:title\" />" +
+    "<meta property='og:description' content='Fast &amp; local launcher &#x27;Kitebar&#x27;.' />" +
+    "<meta property=\"og:site_name\" content=\"GitHub\" />" +
+    "<meta content=\"/assets/og-card.png\" property=\"og:image\" />" +
+    "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/icon.svg\" />" +
+    "<link rel=\"icon\" type=\"image/png\" sizes=\"48x48\" href=\"/favicon-48.png\" />" +
+    "<link rel=\"shortcut icon\" href=\"/favicon.ico\" />" +
+    "</head><body>ignored</body></html>"
+  let p = parse_html_og(html, "https://github.com/AFK-surf/kitebar")
+  debug_assert(p.title == "GitHub - AFK-surf/kitebar", "og:title parsed")
+  debug_assert(p.desc == "Fast & local launcher 'Kitebar'.", "og:description entity decoded")
+  debug_assert(p.site == "GitHub", "og:site_name parsed")
+  debug_assert(p.image_url == "https://github.com/assets/og-card.png", "relative og:image resolved")
+  debug_assert(p.favicon_url == "https://github.com/favicon-48.png", "48px PNG ranked above SVG and ICO")
+  debug_assert(!p.generic_only, "specific repo title not generic")
+
+  // X tweet HTML extracts tweet text from <title> when og:description is empty.
+  let x_html = "<html><head><title>X 上的 jack：“just setting up my twttr” / X</title>" +
+    "<meta property=\"og:title\" content=\"X 上的 jack (@jack)\" />" +
+    "<meta property=\"og:description\" content=\"\" />" +
+    "<meta content=\"https://jf.x.com/images/post/20.png\" property=\"og:image\" />" +
+    "</head></html>"
+  let xp = parse_html_og(x_html, "https://x.com/jack/status/20")
+  debug_assert(xp.title == "X 上的 jack (@jack)" && xp.desc == "just setting up my twttr", "X tweet body extracted")
+  debug_assert(xp.image_url == "https://jf.x.com/images/post/20.png" && !xp.generic_only, "X image parsed")
+
+  // Generic SPA shell title detection on deep path vs root path.
+  let monoid_html = "<html><head><title>monoid.zone</title>" +
+    "<meta property=\"og:site_name\" content=\"monoid.zone\" />" +
+    "<meta property=\"og:title\" content=\"monoid.zone\" />" +
+    "<meta property=\"og:description\" content=\"monoid.zone — 把你的机器连到任何地方\" />" +
+    "<meta property=\"og:image\" content=\"https://app.monoid.build/og-image.png\" />" +
+    "</head></html>"
+  let mp_deep = parse_html_og(monoid_html, "https://app.monoid.zone/o/01M3K/chat%3Ac-e938")
+  debug_assert(mp_deep.generic_only, "deep SPA path with domain-only title flagged generic_only")
+  let mp_root = parse_html_og(monoid_html, "https://app.monoid.zone/")
+  debug_assert(!mp_root.generic_only, "root homepage title is not flagged generic")
+
+  // Bot wall / login wall titles are detected and cleared.
+  let wall = parse_html_og("<html><head><title>Just a moment...</title></head></html>", "https://example.com/post/1")
+  debug_assert(wall.generic_only && wall.title == "", "cloudflare wall title discarded")
+
+  // Streaming HeadStreamFilter skips 900 KB of inline <script> (YouTube-style) and stops at </head> with tiny RAM.
+  let filter = HeadStreamFilter::new()
+  debug_assert(filter.feed("<html><head><script>".to_bytes()), "script opened")
+  let big_js = utf16::str_repeat("var x=1234567890;", 50000).to_bytes() // ~850 KB
+  debug_assert(filter.feed(big_js), "850KB script skipped cleanly")
+  let after = "</script><meta property=\"og:title\" content=\"Late YouTube Title\" /></head><body>huge body</body>".to_bytes()
+  debug_assert(!filter.feed(after), "stopped immediately on </head>")
+  let kept = filter.buf.to_string()
+  debug_assert(kept.length() < 4096, "kept buffer tiny despite 850KB script")
+  let yt_p = parse_html_og(kept, "https://www.youtube.com/@2AM")
+  debug_assert(yt_p.title == "Late YouTube Title", "late OG tag extracted after 850KB script")
+
+  // Layer-0 clipboard HTML anchor extraction.
+  let cf_html = "Version:0.9\r\n<!--StartFragment--><a href=\"https://app.monoid.zone/o/01M3K/chat%3Ac-1\">Kitebar OG <b>设计</b></a><!--EndFragment-->"
+  debug_assert(extract_clipboard_anchor_title(cf_html, "https://app.monoid.zone/o/01M3K/chat%3Ac-1") == "Kitebar OG 设计", "anchor title extracted")
+  let same_url_html = "<a href=\"https://example.com/a\">https://example.com/a</a>"
+  debug_assert(extract_clipboard_anchor_title(same_url_html, "https://example.com/a") == "", "raw URL anchor ignored")
+}
+
+test "link_og: ClipStore sealed_meta v5 encryption, Layer-0 anchor preservation, thumb_ext reuse, site_favicons & model queue" (w : World) {
+  let root = store_root(w, "link-og-store")
+  let data = fs::join(root, "surf.afk.kitebar")
+  let now = 1800000000L
+  let store = ClipStore::new(data, file_only_key=true)
+
+  let url1 = "https://github.com/AFK-surf/kitebar"
+  let url2 = "https://app.monoid.zone/o/01M3K/chat%3Ac-e938"
+  let p1 = desktop::encode_text_payload(url1)
+  let p2 = synthetic_link_kbpf_with_html(url2, "<a href=\"" + url2 + "\">Kitebar 链接预览讨论</a>")
+
+  let r1 = match store.ingest_envelope(w, build_capture_envelope(false, url1, "Zan", Bytes::new(0), p1), now) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest url1"); empty_clip_record() }
+  }
+  let r2 = match store.ingest_envelope(w, build_capture_envelope(false, url2, "monoid.zone", Bytes::new(0), p2), now + 1L) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest url2"); empty_clip_record() }
+  }
+  debug_assert(r1.og_state == OG_STATE_PENDING && r1.og_title == "", "plain link starts pending")
+  debug_assert(r2.og_state == OG_STATE_PENDING && r2.og_title == "Kitebar 链接预览讨论", "Layer-0 HTML anchor captured on ingest")
+
+  // Save OG metadata + encrypted cover JPEG (reusing thumb_ext) + encrypted favicon.
+  let secret_title = "SECRET_OG_TITLE_KITEBAR_9911"
+  let secret_desc = "SECRET_OG_DESC_LOCAL_FIRST_8822"
+  let fake_cover = "\xFF\xD8\xFF\xE0fake-og-cover-jpeg-secret".to_bytes()
+  let fake_fav = "\x89PNG\r\n\x1a\nfake-favicon-png-secret".to_bytes()
+  match store.save_link_og(w, r1.id, OG_STATE_OK, secret_title, secret_desc, "GitHub", "website", 480, 240, fake_cover, now + 5L) {
+    Some(u) => debug_assert(u.og_state == OG_STATE_OK && u.has_thumb && u.og_img_w == 480 && u.og_img_h == 240 && u.og_title == secret_title, "save_link_og ok")
+    None => debug_assert(false, "save_link_og failed")
+  }
+  debug_assert(store.save_favicon(w, "https://github.com", true, fake_fav, true, now + 5L), "save_favicon ok")
+
+  // When remote OG returns generic SPA shell for url2, Layer-0 anchor title is preserved and promoted to OK!
+  match store.save_link_og(w, r2.id, OG_STATE_GENERIC, "monoid.zone", "把你的机器连到任何地方", "monoid.zone", "website", 0, 0, Bytes::new(0), now + 6L) {
+    Some(u2) => debug_assert(u2.og_state == OG_STATE_OK && u2.og_title == "Kitebar 链接预览讨论" && !u2.has_thumb, "Layer-0 anchor preserved over generic shell")
+    None => debug_assert(false, "save_link_og r2 failed")
+  }
+  store.close(w)
+
+  // Verify ZERO plaintext titles, descriptions, domains, or favicon bytes in kitebar.db!
+  let db_raw = file_read_all(w, fs::join(data, STORAGE_DB_FILE))
+  debug_assert(!bytes_contains(db_raw, "SECRET_OG_TITLE_KITEBAR_9911".to_bytes()), "og_title encrypted in db")
+  debug_assert(!bytes_contains(db_raw, "SECRET_OG_DESC_LOCAL_FIRST_8822".to_bytes()), "og_desc encrypted in db")
+  debug_assert(!bytes_contains(db_raw, "github.com".to_bytes()), "favicon origin hashed (zero plaintext domain in db)")
+  debug_assert(!bytes_contains(db_raw, "fake-favicon-png-secret".to_bytes()), "favicon png encrypted in db")
+
+  // Reopen & verify lossless reload + lazy read_thumb + favicon cache TTL + negative cache!
+  let store2 = ClipStore::new(data, file_only_key=true)
+  let loaded = store2.load_index(w, "3m", now + 10L)
+  debug_assert(loaded.length() == 2, "both links survived reopen")
+  let wire_rt = decode_clip_records(encode_clip_records(loaded))
+  debug_assert(wire_rt.length() == 2 && wire_rt[1].og_title == secret_title && wire_rt[1].og_desc == secret_desc && wire_rt[1].og_img_w == 480, "wire roundtrip preserves OG")
+  debug_assert(store2.read_thumb(w, r1.id) == fake_cover, "lazy read_thumb decrypts OG cover")
+
+  match store2.load_favicon(w, "https://github.com", now + 100L) {
+    FaviconCache::Fresh(b, dark) => debug_assert(b == fake_fav && dark, "favicon fresh + dark_glyph preserved")
+    _ => debug_assert(false, "expected fresh favicon")
+  }
+  match store2.load_favicon(w, "https://github.com", now + FAVICON_OK_TTL_SECS + 100L) {
+    FaviconCache::Missing => ()
+    _ => debug_assert(false, "expired favicon should return Missing")
+  }
+  debug_assert(store2.save_favicon(w, "https://no-icon.example", false, Bytes::new(0), false, now + 10L), "negative favicon saved")
+  match store2.load_favicon(w, "https://no-icon.example", now + 100L) {
+    FaviconCache::Negative => ()
+    _ => debug_assert(false, "negative cache hit")
+  }
+
+  // Deleting clip deletes its OG cover thumb file cleanly.
+  debug_assert(store2.delete_clip(w, r1.id, now + 20L), "delete link clip")
+  debug_assert(store2.read_thumb(w, r1.id).length() == 0, "deleted link cover removed")
+  store2.close(w)
+  fs::remove_all(w, root) |> ignore
+
+  // Model-level OG queue, toggle_link_preview, and full-history OG keyword search!
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), persistent_clips: true }
+  let cmds : Array[String] = []
+  let k = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::PrepareLinkOg(id, manual) => cmds.push("prep:\{id}:\{manual}")
+      Cmd::FetchLinkOg(id, url, manual, need_fav) => cmds.push("fetch:\{id}:\{url}:\{manual}:\{need_fav}")
+      Cmd::SaveLinkOg(id, state, _, title, _, _, _, _, _, _, _, _, _, _) => cmds.push("save:\{id}:\{state}:" + title)
+      _ => ()
+    }
+  })
+  k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true, link_preview: true }))
+  let link_rec = ClipRecord::{
+    ..empty_clip_record(),
+    id: 50, text: "https://github.com/AFK-surf/kitebar", source: "Zan", copied_at: now,
+  }
+  k.event(Ev::ClipUpserted(encode_clip_records([link_rec])))
+  debug_assert(cmds == ["prep:50:false"], "new link enqueued immediately on capture")
+  k.event(Ev::LinkOgPrepared(50, "https://github.com/AFK-surf/kitebar", false, true))
+  debug_assert(cmds.contains("fetch:50:https://github.com/AFK-surf/kitebar:false:true"), "prepared link dispatched to og_worker")
+  k.event(Ev::LinkOgFetched(50, OG_STATE_OK, "https://github.com", "Kitebar Launcher", "Local-first encrypted clipboard", "GitHub", "website", 480, 240, codec::base64(fake_cover), true, true, codec::base64(fake_fav), true))
+  debug_assert(cmds.contains("save:50:1:Kitebar Launcher"), "fetched OG sent to storage")
+  let saved_rec = ClipRecord::{ ..link_rec, has_thumb: true, og_state: OG_STATE_OK, og_title: "Kitebar Launcher", og_desc: "Local-first encrypted clipboard", og_site: "GitHub", og_img_w: 480, og_img_h: 240 }
+  k.event(Ev::ClipOgSaved(encode_clip_records([saved_rec])))
+  debug_assert(k.favicon_is_dark_glyph("https://github.com"), "dark_glyph flag tracked in model")
+  k.summon(Page::Clips)
+  k.set_query("Local-first")
+  debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id == "clip:50", "link clip searchable by og:description")
+  k.set_query("Launcher")
+  debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id == "clip:50", "link clip searchable by og:title")
+  k.toggle_link_preview()
+  debug_assert(!k.settings.get().link_preview, "toggle_link_preview turns off cleanly")
+}

@@ -2268,6 +2268,122 @@ int64_t kb_payload_image_dims(const unsigned char *payload, int n) {
   return packed;
 }
 
+Blob *kb_normalize_image(const unsigned char *raw, int n, int max_px, int as_jpeg) {
+  if (!raw || n <= 0 || n > (4 << 20) || max_px < 16 || max_px > 1024) return NULL;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  IWICImagingFactory *wic = factory();
+  IWICStream *in_stream = NULL;
+  IWICBitmapDecoder *decoder = NULL;
+  IWICBitmapFrameDecode *frame = NULL;
+  IWICBitmapScaler *scaler = NULL;
+  IWICFormatConverter *conv = NULL;
+  IWICBitmap *flat_bmp = NULL;
+  IWICBitmapEncoder *encoder = NULL;
+  IWICBitmapFrameEncode *out_frame = NULL;
+  IStream *out_stream = NULL;
+  unsigned char *px = NULL;
+  Blob *res = NULL;
+  if (!wic) goto done;
+  if (FAILED(IWICImagingFactory_CreateStream(wic, &in_stream)) ||
+      FAILED(IWICStream_InitializeFromMemory(in_stream, (BYTE *)raw, (DWORD)n)) ||
+      FAILED(IWICImagingFactory_CreateDecoderFromStream(wic, (IStream *)in_stream, NULL,
+                                                        WICDecodeMetadataCacheOnDemand, &decoder))) goto done;
+  UINT fcount = 0;
+  if (FAILED(IWICBitmapDecoder_GetFrameCount(decoder, &fcount)) || !fcount) goto done;
+  UINT best_idx = 0;
+  int64_t best_score = -1;
+  UINT scan = fcount > 16 ? 16 : fcount;
+  for (UINT i = 0; i < scan; ++i) {
+    IWICBitmapFrameDecode *f = NULL;
+    UINT fw = 0, fh = 0;
+    if (SUCCEEDED(IWICBitmapDecoder_GetFrame(decoder, i, &f)) && f) {
+      if (SUCCEEDED(IWICBitmapFrameDecode_GetSize(f, &fw, &fh)) && fw && fh && fw <= KB_MAX_PIXELS / fh) {
+        UINT s = fw > fh ? fw : fh;
+        int64_t score = s <= (UINT)max_px ? (1000000LL + (int64_t)s) : (1000000LL - (int64_t)s);
+        if (score > best_score) { best_score = score; best_idx = i; }
+      }
+      IWICBitmapFrameDecode_Release(f);
+    }
+  }
+  if (best_score < 0 || FAILED(IWICBitmapDecoder_GetFrame(decoder, best_idx, &frame)) || !frame) goto done;
+  UINT w = 0, h = 0;
+  if (FAILED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) || !w || !h || w > KB_MAX_PIXELS / h) goto done;
+  IWICBitmapSource *src = (IWICBitmapSource *)frame;
+  UINT side = w > h ? w : h;
+  if (side > (UINT)max_px) {
+    w = (UINT)(((uint64_t)w * (uint64_t)max_px + side / 2u) / side);
+    h = (UINT)(((uint64_t)h * (uint64_t)max_px + side / 2u) / side);
+    if (!w) w = 1;
+    if (!h) h = 1;
+    if (FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &scaler)) ||
+        FAILED(IWICBitmapScaler_Initialize(scaler, src, w, h, WICBitmapInterpolationModeFant))) goto done;
+    src = (IWICBitmapSource *)scaler;
+  }
+  uint8_t flags = 0;
+  size_t stride = (size_t)w * 4u;
+  size_t buf_sz = stride * (size_t)h;
+  if (!buf_sz || buf_sz > (16u << 20)) goto done;
+  const WICPixelFormatGUID *pix_fmt = as_jpeg ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA;
+  if (FAILED(IWICImagingFactory_CreateFormatConverter(wic, &conv)) ||
+      FAILED(IWICFormatConverter_Initialize(conv, src, pix_fmt,
+                                            WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
+  px = malloc(buf_sz);
+  if (!px || FAILED(IWICBitmapSource_CopyPixels((IWICBitmapSource *)conv, NULL, (UINT)stride, (UINT)buf_sz, px))) goto done;
+  IWICBitmapSource *enc_src = (IWICBitmapSource *)conv;
+  if (!as_jpeg) {
+    flags = kb_detect_dark_glyph(px, (size_t)w * (size_t)h, 1, 0);
+  } else {
+    for (size_t i = 0; i + 3 < buf_sz; i += 4) {
+      unsigned inv = 255u - (unsigned)px[i + 3];
+      unsigned b = (unsigned)px[i] + inv;
+      unsigned g = (unsigned)px[i + 1] + inv;
+      unsigned r = (unsigned)px[i + 2] + inv;
+      px[i] = (unsigned char)(b > 255u ? 255u : b);
+      px[i + 1] = (unsigned char)(g > 255u ? 255u : g);
+      px[i + 2] = (unsigned char)(r > 255u ? 255u : r);
+      px[i + 3] = 255u;
+    }
+    if (FAILED(IWICImagingFactory_CreateBitmapFromMemory(wic, w, h, &GUID_WICPixelFormat32bppBGR,
+                                                         (UINT)stride, (UINT)buf_sz, px, &flat_bmp)) || !flat_bmp) goto done;
+    enc_src = (IWICBitmapSource *)flat_bmp;
+  }
+  const GUID *fmt_guid = as_jpeg ? &GUID_ContainerFormatJpeg : &GUID_ContainerFormatPng;
+  if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &out_stream)) ||
+      FAILED(IWICImagingFactory_CreateEncoder(wic, fmt_guid, NULL, &encoder)) ||
+      FAILED(IWICBitmapEncoder_Initialize(encoder, out_stream, WICBitmapEncoderNoCache)) ||
+      FAILED(IWICBitmapEncoder_CreateNewFrame(encoder, &out_frame, NULL)) ||
+      FAILED(IWICBitmapFrameEncode_Initialize(out_frame, NULL)) ||
+      FAILED(IWICBitmapFrameEncode_SetSize(out_frame, w, h)) ||
+      FAILED(IWICBitmapFrameEncode_WriteSource(out_frame, enc_src, NULL)) ||
+      FAILED(IWICBitmapFrameEncode_Commit(out_frame)) ||
+      FAILED(IWICBitmapEncoder_Commit(encoder))) goto done;
+  HGLOBAL mem = NULL;
+  STATSTG info;
+  if (SUCCEEDED(IStream_Stat(out_stream, &info, STATFLAG_NONAME)) &&
+      info.cbSize.QuadPart > 0 && info.cbSize.QuadPart <= KB_MAX_PREVIEW &&
+      SUCCEEDED(GetHGlobalFromStream(out_stream, &mem))) {
+    void *bytes = GlobalLock(mem);
+    if (bytes) {
+      res = kb_pack_normalized_image((uint32_t)w, (uint32_t)h, flags, bytes, (size_t)info.cbSize.LowPart);
+      GlobalUnlock(mem);
+    }
+  }
+done:
+  free(px);
+  if (out_frame) IWICBitmapFrameEncode_Release(out_frame);
+  if (encoder) IWICBitmapEncoder_Release(encoder);
+  if (out_stream) IStream_Release(out_stream);
+  if (flat_bmp) IWICBitmap_Release(flat_bmp);
+  if (conv) IWICFormatConverter_Release(conv);
+  if (scaler) IWICBitmapScaler_Release(scaler);
+  if (frame) IWICBitmapFrameDecode_Release(frame);
+  if (decoder) IWICBitmapDecoder_Release(decoder);
+  if (in_stream) IWICStream_Release(in_stream);
+  if (wic) IWICImagingFactory_Release(wic);
+  if (SUCCEEDED(hr)) CoUninitialize();
+  return res;
+}
+
 // Kitebar 0.1.1-0.1.3 kept its own "Kitebar" Run value; the host now owns Run\<app id>.
 // Delete the old value once and say whether it named a command.
 static int take_run_value(const wchar_t *subkey) {

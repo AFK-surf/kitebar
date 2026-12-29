@@ -43,6 +43,7 @@ updater = { workspace = true }
 updater_sys = { workspace = true }
 utf16 = { workspace = true }
 view = { workspace = true }
+dial = { std = true }
 fetch = { std = true }
 fs = { std = true }
 ioerr = { std = true }

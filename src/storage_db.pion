@@ -69,7 +69,8 @@ let SCHEMA_SQL : String =
   "CREATE INDEX IF NOT EXISTS idx_clips_copied ON clips(copied_at DESC, id DESC); " +
   "CREATE INDEX IF NOT EXISTS idx_clips_fp ON clips(fingerprint); " +
   "CREATE TABLE IF NOT EXISTS clip_small_payload (clip_id INTEGER PRIMARY KEY, sealed_blob BLOB NOT NULL); " +
-  "CREATE TABLE IF NOT EXISTS pending_deletes (rel_path TEXT PRIMARY KEY, created_at INTEGER NOT NULL);"
+  "CREATE TABLE IF NOT EXISTS pending_deletes (rel_path TEXT PRIMARY KEY, created_at INTEGER NOT NULL); " +
+  "CREATE TABLE IF NOT EXISTS site_favicons (origin_fp BLOB PRIMARY KEY, fetched_at INTEGER NOT NULL, status INTEGER NOT NULL, dark_glyph INTEGER NOT NULL DEFAULT 0, sealed_png BLOB);"
 
 pub fn open_kitebar_db(world : World, data_root : String) -> Result[sqlite::Db, String] {
   if !ensure_data_dir(world, data_root) {
@@ -121,6 +122,7 @@ fn write_settings_tx(db : sqlite::Db, s : Settings, migrated : Int) -> Result[Un
     stmt_exec_text2(d, kv_sql, "clip_key", s.clip_key)?
     stmt_exec_text2(d, kv_sql, "clip_on", if s.clip_on { "true" } else { "false" })?
     stmt_exec_text2(d, kv_sql, "clip_retention", normalize_retention(s.clip_retention))?
+    stmt_exec_text2(d, kv_sql, "link_preview", if s.link_preview { "true" } else { "false" })?
     stmt_exec_text2(d, kv_sql, "auto_update", if s.auto_update { "true" } else { "false" })?
     stmt_exec_text2(d, kv_sql, "theme", normalize_theme(s.theme))?
 
@@ -206,6 +208,7 @@ fn read_settings_from_db(db : sqlite::Db, seq : Int, next_link : Int) -> Result[
   let mut clip_key = d.clip_key
   let mut clip_on = d.clip_on
   let mut clip_retention = d.clip_retention
+  let mut link_preview = d.link_preview
   let mut auto_update = d.auto_update
   let mut theme = d.theme
 
@@ -220,6 +223,7 @@ fn read_settings_from_db(db : sqlite::Db, seq : Int, next_link : Int) -> Result[
           "clip_key" => clip_key = v
           "clip_on" => clip_on = v == "true"
           "clip_retention" => clip_retention = normalize_retention(v)
+          "link_preview" => link_preview = v != "false"
           "auto_update" => auto_update = v != "false"
           "theme" => theme = normalize_theme(v)
           _ => ()
@@ -302,6 +306,7 @@ fn read_settings_from_db(db : sqlite::Db, seq : Int, next_link : Int) -> Result[
     theme,
     clip_on,
     clip_retention,
+    link_preview,
     auto_update,
     seq,
     next_link,

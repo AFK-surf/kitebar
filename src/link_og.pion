@@ -1,0 +1,1536 @@
+// Direct local Open Graph / link preview engine:
+// - Zero third-party proxy: fetches directly from the host (respecting system proxy), never sending cookies/auth.
+// - Deterministic SSRF / private-network hard block on initial URL, every redirect hop, og:image, and favicon.
+// - Sensitive one-time-token URLs are skipped on automatic background fetch (still manually refreshable).
+// - Streaming HTML <head> parser skips <script>/<style>/<!-- --> blocks so heavy pages (e.g. YouTube) stay bounded.
+// - Lightweight oEmbed shortcut for YouTube video/shorts and fallback for X/Twitter status URLs.
+
+import "codec"
+import "desktop"
+import "dial"
+import "fetch"
+
+pub let OG_STATE_PENDING : Int = 0
+pub let OG_STATE_OK : Int = 1
+pub let OG_STATE_FAILED : Int = 2
+pub let OG_STATE_SKIPPED : Int = 3
+pub let OG_STATE_GENERIC : Int = 4
+
+pub let OG_COVER_MAX_PX : Int = 480
+pub let OG_FAVICON_MAX_PX : Int = 48
+pub let OG_HTML_SCAN_MAX_BYTES : Int64 = 1572864L
+pub let OG_HEAD_BUF_MAX_BYTES : Int = 98304
+pub let OG_IMAGE_MAX_BYTES : Int64 = 4194304L
+pub let OG_FAVICON_MAX_BYTES : Int64 = 262144L
+pub let OG_MAX_URL_AUTO_BYTES : Int = 2048
+pub let OG_MAX_REDIRECTS : Int = 5
+
+let OG_USER_AGENT : String = "facebookexternalhit/1.1"
+
+#derive(Eq)
+pub enum LinkFetchPolicy {
+  Allow
+  SkipSensitive
+  BlockUnsafe
+}
+
+#derive(Eq)
+pub struct ParsedOg {
+  pub title : String
+  pub desc : String
+  pub site : String
+  pub og_type : String
+  pub image_url : String
+  pub favicon_url : String
+  pub generic_only : Bool
+}
+
+pub struct LinkOgResult {
+  pub state : Int
+  pub origin : String
+  pub title : String
+  pub desc : String
+  pub site : String
+  pub og_type : String
+  pub img_w : Int
+  pub img_h : Int
+  pub cover_bytes : Bytes
+  pub favicon_tried : Bool
+  pub favicon_ok : Bool
+  pub favicon_png : Bytes
+  pub favicon_dark_glyph : Bool
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// URL safety, SSRF & sensitive-link classification
+
+fn og_is_ascii_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn og_is_hex_digit(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn og_hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else { -1 }
+}
+
+fn og_ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn og_parse_ipv4(host : String) -> Option[(Int, Int, Int, Int)] {
+  let parts = host.split(".")
+  if parts.length() != 4 {
+    return None
+  }
+  let octets : Array[Int] = []
+  for p in parts {
+    if p.length() == 0 || p.length() > 3 {
+      return None
+    }
+    let mut v = 0
+    for i in 0..<p.length() {
+      let c = p.code_unit_at(i)
+      if !og_is_ascii_digit(c) {
+        return None
+      }
+      v = v * 10 + (c - 48)
+    }
+    if v < 0 || v > 255 {
+      return None
+    }
+    octets.push(v)
+  }
+  Some((octets[0], octets[1], octets[2], octets[3]))
+}
+
+fn og_is_public_ipv4(a : Int, b : Int, c : Int, _d : Int) -> Bool {
+  if a == 0 { return false }
+  if a == 10 { return false }
+  if a == 100 && b >= 64 && b <= 127 { return false }
+  if a == 127 { return false }
+  if a == 169 && b == 254 { return false }
+  if a == 172 && b >= 16 && b <= 31 { return false }
+  if a == 192 && b == 0 && c == 0 { return false }
+  if a == 192 && b == 0 && c == 2 { return false }
+  if a == 192 && b == 168 { return false }
+  if a == 198 && (b == 18 || b == 19) { return false }
+  if a == 198 && b == 51 && c == 100 { return false }
+  if a == 203 && b == 0 && c == 113 { return false }
+  if a >= 224 { return false }
+  true
+}
+
+fn og_parse_hex16(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 4 {
+    return None
+  }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let d = og_hex_val(s.code_unit_at(i))
+    if d < 0 {
+      return None
+    }
+    v = (v << 4) | d
+  }
+  Some(v)
+}
+
+fn og_parse_ipv6_groups(raw : String) -> Option[Array[Int]] {
+  let mut s = raw
+  let pct = s.index_of("%")
+  if pct >= 0 {
+    s = s.slice(0, pct)
+  }
+  if !s.contains(":") {
+    return None
+  }
+  let dbl = s.index_of("::")
+  let mut left_str = s
+  let mut right_str = ""
+  let mut has_dbl = false
+  if dbl >= 0 {
+    if s.slice(dbl + 2, s.length()).contains("::") {
+      return None
+    }
+    has_dbl = true
+    left_str = s.slice(0, dbl)
+    right_str = s.slice(dbl + 2, s.length())
+  }
+  let parse_side = fn(side : String) -> Option[Array[Int]] {
+    let out : Array[Int] = []
+    if side == "" {
+      return Some(out)
+    }
+    let parts = side.split(":")
+    for i, p in parts {
+      if i == parts.length() - 1 && p.contains(".") {
+        match og_parse_ipv4(p) {
+          Some((a, b, c, d)) => {
+            out.push((a << 8) | b)
+            out.push((c << 8) | d)
+          }
+          None => return None
+        }
+      } else {
+        match og_parse_hex16(p) {
+          Some(v) => out.push(v)
+          None => return None
+        }
+      }
+    }
+    Some(out)
+  }
+  let left = match parse_side(left_str) { Some(v) => v, None => return None }
+  let right = match parse_side(right_str) { Some(v) => v, None => return None }
+  if has_dbl {
+    if left.length() + right.length() >= 8 {
+      return None
+    }
+    let out : Array[Int] = []
+    for g in left { out.push(g) }
+    let zeros = 8 - left.length() - right.length()
+    for _i in 0..<zeros { out.push(0) }
+    for g in right { out.push(g) }
+    Some(out)
+  } else if left.length() == 8 {
+    Some(left)
+  } else {
+    None
+  }
+}
+
+/// Strictly validates a resolved IPv4 or IPv6 address as globally routable public IP.
+pub fn og_is_public_ip(ip : String) -> Bool {
+  let s = ip.trim()
+  if s == "" {
+    return false
+  }
+  match og_parse_ipv4(s) {
+    Some((a, b, c, d)) => return og_is_public_ipv4(a, b, c, d)
+    None => ()
+  }
+  match og_parse_ipv6_groups(s) {
+    Some(g) => {
+      let mut all_zero = true
+      for i in 0..<7 {
+        if g[i] != 0 { all_zero = false; break }
+      }
+      if all_zero && (g[7] == 0 || g[7] == 1) { return false }
+      // IPv4-mapped IPv6 ::ffff:a.b.c.d
+      if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFF {
+        let a = (g[6] >> 8) & 255
+        let b = g[6] & 255
+        let c = (g[7] >> 8) & 255
+        let d = g[7] & 255
+        return og_is_public_ipv4(a, b, c, d)
+      }
+      let hi = g[0]
+      // ULA fc00::/7, link-local fe80::/10, multicast ff00::/8, documentation 2001:db8::/32
+      if (hi & 0xFE00) == 0xFC00 { return false }
+      if (hi & 0xFFC0) == 0xFE80 { return false }
+      if (hi & 0xFF00) == 0xFF00 { return false }
+      if hi == 0x2001 && g[1] == 0x0DB8 { return false }
+      // Allow global unicast 2000::/3 only.
+      (hi & 0xE000) == 0x2000
+    }
+    None => false
+  }
+}
+
+fn og_is_blocked_host(host : String) -> Bool {
+  let h = og_ascii_lower(host.trim())
+  if h == "" || h.ends_with(".") {
+    return true
+  }
+  if h.contains(":") {
+    return !og_is_public_ip(h)
+  }
+  match og_parse_ipv4(h) {
+    Some((a, b, c, d)) => return !og_is_public_ipv4(a, b, c, d)
+    None => ()
+  }
+  // Reject integer/hex/octal single-label numeric hosts and intranet suffixes.
+  if !h.contains(".") {
+    return true
+  }
+  if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") ||
+     h.ends_with(".internal") || h.ends_with(".lan") || h.ends_with(".home.arpa") ||
+     h.ends_with(".localdomain") || h.ends_with(".intranet") || h.ends_with(".corp") {
+    return true
+  }
+  // Reject hosts whose final TLD label is all digits (e.g. non-standard numeric IP forms).
+  let parts = h.split(".")
+  let last = parts[parts.length() - 1]
+  if last.length() == 0 {
+    return true
+  }
+  let mut all_dig = true
+  for i in 0..<last.length() {
+    if !og_is_ascii_digit(last.code_unit_at(i)) { all_dig = false; break }
+  }
+  all_dig
+}
+
+fn og_has_sensitive_query(target : String) -> Bool {
+  let qpos = target.index_of("?")
+  if qpos < 0 || qpos + 1 >= target.length() {
+    return false
+  }
+  let query = target.slice(qpos + 1, target.length())
+  for pair in query.split("&") {
+    let eq = pair.index_of("=")
+    let raw_key = if eq >= 0 { pair.slice(0, eq) } else { pair }
+    let k = og_ascii_lower(raw_key.trim())
+    if k == "token" || k == "access_token" || k == "id_token" || k == "refresh_token" ||
+       k == "auth" || k == "auth_token" || k == "key" || k == "api_key" || k == "apikey" ||
+       k == "secret" || k == "password" || k == "passwd" || k == "pwd" ||
+       k == "sig" || k == "signature" || k == "x-amz-signature" || k == "x-amz-credential" ||
+       k == "x-amz-security-token" || k == "x-goog-signature" || k == "code" ||
+       k == "session" || k == "session_id" || k == "jwt" || k == "ticket" ||
+       k == "nonce" || k == "otp" || k == "verify" || k == "reset" ||
+       k == "invite" || k == "unsubscribe" || k == "magic" {
+      return true
+    }
+  }
+  false
+}
+
+fn og_has_sensitive_path(target : String) -> Bool {
+  let qpos = target.index_of("?")
+  let path = og_ascii_lower(if qpos >= 0 { target.slice(0, qpos) } else { target })
+  for seg in [
+    "/reset-password", "/reset_password", "/forgot-password", "/verify", "/confirm",
+    "/unsubscribe", "/oauth", "/callback", "/sso/", "/magic-link", "/magic_link",
+    "/webhook/", "/webhooks/",
+  ] {
+    if path.contains(seg) {
+      return true
+    }
+  }
+  false
+}
+
+fn og_is_non_preview_download_path(target : String) -> Bool {
+  let qpos = target.index_of("?")
+  let path = og_ascii_lower(if qpos >= 0 { target.slice(0, qpos) } else { target })
+  for ext in [
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz",
+    ".exe", ".msi", ".dmg", ".pkg", ".iso", ".apk", ".ipa",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".mp4", ".mov", ".mkv", ".avi", ".webm", ".mp3", ".wav", ".flac",
+  ] {
+    if path.ends_with(ext) {
+      return true
+    }
+  }
+  false
+}
+
+/// Classify a URL for link preview fetching. `BlockUnsafe` is a hard SSRF/local-network block
+/// that applies unconditionally (even on manual refresh); `SkipSensitive` skips automatic
+/// background fetching while allowing explicit user-triggered refresh.
+pub fn classify_link_url(raw_url : String) -> LinkFetchPolicy {
+  let trimmed = raw_url.trim()
+  if trimmed == "" || trimmed.contains(" ") || trimmed.contains("\n") || trimmed.contains("\r") {
+    return LinkFetchPolicy::BlockUnsafe
+  }
+  let u = match fetch::parse_url(trimmed) {
+    Ok(u) => u
+    Err(_) => return LinkFetchPolicy::BlockUnsafe
+  }
+  if u.has_userinfo {
+    return LinkFetchPolicy::BlockUnsafe
+  }
+  if u.scheme == "https" {
+    if u.port != 443 { return LinkFetchPolicy::BlockUnsafe }
+  } else if u.scheme == "http" {
+    if u.port != 80 { return LinkFetchPolicy::BlockUnsafe }
+  } else {
+    return LinkFetchPolicy::BlockUnsafe
+  }
+  if og_is_blocked_host(u.host) {
+    return LinkFetchPolicy::BlockUnsafe
+  }
+  if trimmed.length() > OG_MAX_URL_AUTO_BYTES || og_has_sensitive_query(u.target) ||
+     og_has_sensitive_path(u.target) || og_is_non_preview_download_path(u.target) {
+    return LinkFetchPolicy::SkipSensitive
+  }
+  LinkFetchPolicy::Allow
+}
+
+pub fn link_origin_of(raw_url : String) -> String {
+  match fetch::parse_url(raw_url.trim()) {
+    Ok(u) => fetch::url_origin(u)
+    Err(_) => ""
+  }
+}
+
+pub fn link_display_host(raw_url : String) -> String {
+  match fetch::parse_url(raw_url.trim()) {
+    Ok(u) =>
+      if u.host.starts_with("www.") && u.host.length() > 4 {
+        u.host.slice(4, u.host.length())
+      } else {
+        u.host
+      }
+    Err(_) => host_of(raw_url.trim())
+  }
+}
+
+pub fn link_compact_url(raw_url : String) -> String {
+  let mut s = raw_url.trim()
+  if s.starts_with("https://") {
+    s = s.slice(8, s.length())
+  } else if s.starts_with("http://") {
+    s = s.slice(7, s.length())
+  }
+  if s.starts_with("www.") && s.length() > 4 {
+    s = s.slice(4, s.length())
+  }
+  if s.ends_with("/") && s.index_of("/") == s.length() - 1 {
+    s = s.slice(0, s.length() - 1)
+  }
+  s
+}
+
+fn og_verify_dns_public(world : World, url_str : String, u : fetch::Url) -> Bool {
+  if og_is_blocked_host(u.host) {
+    return false
+  }
+  // When a system proxy handles the route, proxy owns external DNS; literal/intranet host checks still ran above.
+  match fetch::resolve_system_proxy(world, url_str) {
+    Ok(Some(_)) => return true
+    _ => ()
+  }
+  match dial::resolve_host(world, u.host) {
+    Ok(addrs) if addrs.length() > 0 => {
+      for addr in addrs {
+        if !og_is_public_ip(addr) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// HTML entity decoding & whitespace normalization
+
+fn og_write_utf8_cp(sb : StringBuilder, cp : Int) -> Unit {
+  if cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+    return
+  }
+  if cp < 0x20 && cp != 9 && cp != 10 {
+    return
+  }
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+pub fn decode_html_entities(s : String) -> String {
+  if !s.contains("&") {
+    return s
+  }
+  let sb = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c == 38 {
+      let mut semi = -1
+      let limit = if i + 12 < n { i + 12 } else { n }
+      for j in (i + 1)..<limit {
+        let ch = s.code_unit_at(j)
+        if ch == 59 { semi = j; break }
+        if ch == 38 || ch == 32 || ch == 60 { break }
+      }
+      if semi > i + 1 {
+        let ent = s.slice(i + 1, semi)
+        let mut handled = true
+        if ent.starts_with("#x") || ent.starts_with("#X") {
+          let mut v = 0
+          let mut ok = ent.length() > 2
+          for k in 2..<ent.length() {
+            let d = og_hex_val(ent.code_unit_at(k))
+            if d < 0 || v > 0x10FFFF { ok = false; break }
+            v = (v << 4) | d
+          }
+          if ok { og_write_utf8_cp(sb, v) } else { handled = false }
+        } else if ent.starts_with("#") {
+          let mut v = 0
+          let mut ok = ent.length() > 1
+          for k in 1..<ent.length() {
+            let ch = ent.code_unit_at(k)
+            if !og_is_ascii_digit(ch) || v > 0x10FFFF { ok = false; break }
+            v = v * 10 + (ch - 48)
+          }
+          if ok { og_write_utf8_cp(sb, v) } else { handled = false }
+        } else {
+          match ent {
+            "amp" => sb.write_string("&")
+            "lt" => sb.write_string("<")
+            "gt" => sb.write_string(">")
+            "quot" => sb.write_string("\"")
+            "apos" => sb.write_string("'")
+            "nbsp" => sb.write_string(" ")
+            "mdash" => sb.write_string("—")
+            "ndash" => sb.write_string("–")
+            "hellip" => sb.write_string("…")
+            "middot" => sb.write_string("·")
+            "laquo" => sb.write_string("«")
+            "raquo" => sb.write_string("»")
+            "lsquo" => sb.write_string("‘")
+            "rsquo" => sb.write_string("’")
+            "ldquo" => sb.write_string("“")
+            "rdquo" => sb.write_string("”")
+            "copy" => sb.write_string("©")
+            _ => handled = false
+          }
+        }
+        if handled {
+          i = semi + 1
+          continue
+        }
+      }
+    }
+    sb.write_byte(c.to_byte())
+    i += 1
+  }
+  sb.to_string()
+}
+
+pub fn og_clean_text(raw : String, max_bytes : Int) -> String {
+  let decoded = decode_html_entities(raw)
+  let sb = StringBuilder::new()
+  let mut last_space = true
+  let n = decoded.length()
+  let mut i = 0
+  while i < n {
+    let c = decoded.code_unit_at(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      if !last_space {
+        sb.write_byte(32.to_byte())
+        last_space = true
+      }
+    } else if c >= 32 && c != 127 {
+      sb.write_byte(c.to_byte())
+      last_space = false
+    }
+    i += 1
+  }
+  let out = sb.to_string().trim()
+  truncate_utf8(out, max_bytes)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// HTML tag / attribute scanner & Layer-0 clipboard anchor extraction
+
+fn og_is_ws(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13 || c == 12
+}
+
+fn og_parse_attrs(tag_body : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  let n = tag_body.length()
+  let mut i = 0
+  while i < n {
+    while i < n && (og_is_ws(tag_body.code_unit_at(i)) || tag_body.code_unit_at(i) == 47) {
+      i += 1
+    }
+    if i >= n { break }
+    let ks = i
+    while i < n {
+      let c = tag_body.code_unit_at(i)
+      if og_is_ws(c) || c == 61 || c == 47 || c == 62 { break }
+      i += 1
+    }
+    let key = og_ascii_lower(tag_body.slice(ks, i))
+    while i < n && og_is_ws(tag_body.code_unit_at(i)) { i += 1 }
+    let mut attr_val = ""
+    if i < n && tag_body.code_unit_at(i) == 61 {
+      i += 1
+      while i < n && og_is_ws(tag_body.code_unit_at(i)) { i += 1 }
+      if i < n {
+        let q = tag_body.code_unit_at(i)
+        if q == 34 || q == 39 {
+          i += 1
+          let vs = i
+          while i < n && tag_body.code_unit_at(i) != q { i += 1 }
+          attr_val = tag_body.slice(vs, i)
+          if i < n { i += 1 }
+        } else {
+          let vs = i
+          while i < n && !og_is_ws(tag_body.code_unit_at(i)) && tag_body.code_unit_at(i) != 62 {
+            i += 1
+          }
+          attr_val = tag_body.slice(vs, i)
+        }
+      }
+    }
+    if key != "" && !out.contains(key) {
+      out.set(key, attr_val)
+    }
+  }
+  out
+}
+
+fn og_find_tag_end(s : String, start : Int) -> Int {
+  let n = s.length()
+  let mut i = start
+  let mut quote = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if quote != 0 {
+      if c == quote { quote = 0 }
+    } else if c == 34 || c == 39 {
+      quote = c
+    } else if c == 62 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn og_strip_tags(s : String) -> String {
+  let sb = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  let mut in_tag = false
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c == 60 {
+      in_tag = true
+    } else if c == 62 {
+      in_tag = false
+    } else if !in_tag {
+      sb.write_byte(c.to_byte())
+    }
+    i += 1
+  }
+  sb.to_string()
+}
+
+/// Layer 0 (zero-network): extract anchor text from clipboard HTML (`<a href="exact_url">Title</a>`)
+/// when the user copied a rich link from a browser or app. Ignores anchor text that just repeats the URL.
+pub fn extract_clipboard_anchor_title(html : String, target_url : String) -> String {
+  let want = target_url.trim()
+  if want == "" || html.length() < 8 {
+    return ""
+  }
+  let n = html.length()
+  let mut i = 0
+  while i < n {
+    let lt = html.slice(i, n).index_of("<")
+    if lt < 0 { break }
+    let pos = i + lt
+    let gt = og_find_tag_end(html, pos + 1)
+    if gt < 0 { break }
+    let inner = html.slice(pos + 1, gt).trim()
+    let low = og_ascii_lower(inner)
+    if low == "a" || low.starts_with("a ") || low.starts_with("a\t") || low.starts_with("a\n") || low.starts_with("a\r") {
+      let attrs = og_parse_attrs(if inner.length() > 1 { inner.slice(1, inner.length()) } else { "" })
+      let href = decode_html_entities(attrs.get("href").unwrap_or("")).trim()
+      if href == want || (href.ends_with("/") && href.slice(0, href.length() - 1) == want) ||
+         (want.ends_with("/") && want.slice(0, want.length() - 1) == href) {
+        let rest = html.slice(gt + 1, n)
+        let close_idx = og_ascii_lower(rest).index_of("</a>")
+        if close_idx > 0 {
+          let label = og_clean_text(og_strip_tags(rest.slice(0, close_idx)), 256)
+          if label != "" && label != want && !label.starts_with("http://") && !label.starts_with("https://") {
+            return label
+          }
+        }
+      }
+    }
+    i = gt + 1
+  }
+  ""
+}
+
+fn og_icon_score(rel : String, typ : String, href : String, sizes : String) -> Int {
+  let rl = og_ascii_lower(rel)
+  let tl = og_ascii_lower(typ)
+  let hl = og_ascii_lower(href)
+  // Skip SVG favicons (untrusted external XML/SVG); prefer crisp raster icons.
+  if tl.contains("svg") || hl.ends_with(".svg") || hl.contains(".svg?") || hl.starts_with("data:") {
+    return -1
+  }
+  let mut score = 0
+  if rl.contains("apple-touch-icon") {
+    score = 70
+  } else if rl.contains("icon") {
+    score = 80
+  } else {
+    return -1
+  }
+  if tl.contains("png") || hl.ends_with(".png") || hl.contains(".png?") {
+    score += 30
+  } else if tl.contains("webp") || hl.ends_with(".webp") {
+    score += 20
+  } else if tl.contains("icon") || hl.ends_with(".ico") {
+    score += 10
+  }
+  let sz = og_ascii_lower(sizes)
+  if sz.contains("48x48") || sz.contains("64x64") || sz.contains("96x96") {
+    score += 25
+  } else if sz.contains("32x32") || sz.contains("128x128") || sz.contains("180x180") || sz.contains("192x192") {
+    score += 20
+  } else if sz.contains("16x16") {
+    score += 5
+  }
+  score
+}
+
+fn og_is_wall_title(low_title : String) -> Bool {
+  for pat in [
+    "just a moment", "attention required", "access denied", "403 forbidden",
+    "404 not found", "page not found", "verify you are human", "prove your humanity",
+    "checking your browser", "please wait", "security check", "are you a robot",
+    "sign in", "log in", "login", "登录", "请登录",
+  ] {
+    if low_title == pat || low_title.starts_with(pat + " ") || low_title.starts_with(pat + ".") ||
+       low_title.starts_with(pat + " |") || low_title.starts_with(pat + " -") {
+      return true
+    }
+  }
+  false
+}
+
+fn og_root_domain(host : String) -> String {
+  let parts = host.split(".")
+  if parts.length() >= 2 {
+    parts[parts.length() - 2] + "." + parts[parts.length() - 1]
+  } else {
+    host
+  }
+}
+
+/// True when the fetched title is merely the site's generic shell/domain name on a deep path
+/// (e.g. `monoid.zone` for `https://app.monoid.zone/o/.../chat:c-...`, or `X` for `https://x.com/home`).
+pub fn is_generic_link_title(title : String, site : String, raw_url : String) -> Bool {
+  let t = title.trim()
+  if t == "" {
+    return true
+  }
+  let lt = og_ascii_lower(t)
+  if og_is_wall_title(lt) {
+    return true
+  }
+  let u = match fetch::parse_url(raw_url.trim()) {
+    Ok(u) => u
+    Err(_) => return false
+  }
+  let has_deep_path = u.target.length() > 1 && u.target != "/"
+  if !has_deep_path {
+    return false
+  }
+  let host = og_ascii_lower(u.host)
+  let bare = if host.starts_with("www.") { host.slice(4, host.length()) } else { host }
+  let root = og_root_domain(bare)
+  let ls = og_ascii_lower(site.trim())
+  if lt == host || lt == bare || lt == root || (ls != "" && lt == ls) {
+    return true
+  }
+  // Single-word bare domain stem (e.g. "x", "monoid", "notion") on a deep non-root URL.
+  let dot = root.index_of(".")
+  if dot > 0 && lt == root.slice(0, dot) {
+    return true
+  }
+  false
+}
+
+fn og_extract_x_tweet_from_title(doc_title : String) -> String {
+  // X bot HTML sets <title>X 上的 user：“tweet text” / X</title> or `user on X: "tweet text" / X`
+  let pairs = [("：“", "”"), (": \"", "\"")]
+  for pair in pairs {
+    let a = doc_title.index_of(pair.0)
+    if a >= 0 {
+      let start = a + pair.0.length()
+      let rest = doc_title.slice(start, doc_title.length())
+      let b = rest.index_of(pair.1)
+      if b > 0 {
+        return og_clean_text(rest.slice(0, b), 512)
+      }
+    }
+  }
+  ""
+}
+
+fn og_resolve_asset_url(base : Option[fetch::Url], raw : String) -> String {
+  let clean = decode_html_entities(raw).trim()
+  if clean == "" {
+    return ""
+  }
+  match base {
+    Some(b) =>
+      match fetch::resolve_url(b, clean) {
+        Ok(u) => fetch::url_to_string(u)
+        Err(_) => ""
+      }
+    None =>
+      match fetch::parse_url(clean) {
+        Ok(u) => fetch::url_to_string(u)
+        Err(_) => ""
+      }
+  }
+}
+
+/// Pure HTML metadata parser (OG, Twitter Card, `<title>`, `<meta description>`, raster favicons).
+pub fn parse_html_og(html : String, page_url : String) -> ParsedOg {
+  let base = match fetch::parse_url(page_url.trim()) {
+    Ok(u) => Some(u)
+    Err(_) => None
+  }
+  let mut og_title = ""
+  let mut tw_title = ""
+  let mut doc_title = ""
+  let mut og_desc = ""
+  let mut tw_desc = ""
+  let mut meta_desc = ""
+  let mut og_site = ""
+  let mut app_name = ""
+  let mut og_type = ""
+  let mut og_img_sec = ""
+  let mut og_img = ""
+  let mut tw_img = ""
+  let mut best_fav = ""
+  let mut best_fav_score = -1
+
+  let n = html.length()
+  let mut i = 0
+  while i < n {
+    let lt = html.slice(i, n).index_of("<")
+    if lt < 0 { break }
+    let pos = i + lt
+    if pos + 4 <= n && html.slice(pos, pos + 4) == "<!--" {
+      let end_c = html.slice(pos + 4, n).index_of("-->")
+      if end_c < 0 { break }
+      i = pos + 4 + end_c + 3
+      continue
+    }
+    let gt = og_find_tag_end(html, pos + 1)
+    if gt < 0 { break }
+    let raw_tag = html.slice(pos + 1, gt).trim()
+    if raw_tag.length() == 0 {
+      i = gt + 1
+      continue
+    }
+    // Extract tag name.
+    let mut sp = 0
+    while sp < raw_tag.length() && !og_is_ws(raw_tag.code_unit_at(sp)) && raw_tag.code_unit_at(sp) != 47 {
+      sp += 1
+    }
+    let name = og_ascii_lower(raw_tag.slice(0, sp))
+    let rest_attrs = if sp < raw_tag.length() { raw_tag.slice(sp, raw_tag.length()) } else { "" }
+
+    if name == "script" || name == "style" || name == "noscript" {
+      let close_pat = "</" + name
+      let tail_low = og_ascii_lower(html.slice(gt + 1, n))
+      let ci = tail_low.index_of(close_pat)
+      if ci < 0 { break }
+      let close_gt = og_find_tag_end(html, gt + 1 + ci + close_pat.length())
+      i = if close_gt >= 0 { close_gt + 1 } else { gt + 1 + ci + close_pat.length() }
+      continue
+    }
+
+    if name == "title" && doc_title == "" {
+      let tail = html.slice(gt + 1, n)
+      let ci = og_ascii_lower(tail).index_of("</title")
+      if ci >= 0 {
+        doc_title = og_clean_text(tail.slice(0, ci), 256)
+        let close_gt = og_find_tag_end(html, gt + 1 + ci + 7)
+        i = if close_gt >= 0 { close_gt + 1 } else { gt + 1 + ci + 7 }
+        continue
+      }
+    } else if name == "meta" {
+      let attrs = og_parse_attrs(rest_attrs)
+      let key = og_ascii_lower(
+        match attrs.get("property") {
+          Some(v) if v != "" => v
+          _ =>
+            match attrs.get("name") {
+              Some(v) if v != "" => v
+              _ => attrs.get("itemprop").unwrap_or("")
+            }
+        }
+      )
+      let content = attrs.get("content").unwrap_or("")
+      if key != "" && content != "" {
+        match key {
+          "og:title" => if og_title == "" { og_title = og_clean_text(content, 256) }
+          "twitter:title" => if tw_title == "" { tw_title = og_clean_text(content, 256) }
+          "og:description" => if og_desc == "" { og_desc = og_clean_text(content, 512) }
+          "twitter:description" => if tw_desc == "" { tw_desc = og_clean_text(content, 512) }
+          "description" => if meta_desc == "" { meta_desc = og_clean_text(content, 512) }
+          "og:site_name" => if og_site == "" { og_site = og_clean_text(content, 64) }
+          "application-name" => if app_name == "" { app_name = og_clean_text(content, 64) }
+          "og:type" => if og_type == "" { og_type = og_clean_text(content, 32) }
+          "og:image:secure_url" => if og_img_sec == "" { og_img_sec = og_resolve_asset_url(base, content) }
+          "og:image" | "og:image:url" => if og_img == "" { og_img = og_resolve_asset_url(base, content) }
+          "twitter:image" | "twitter:image:src" => if tw_img == "" { tw_img = og_resolve_asset_url(base, content) }
+          _ => ()
+        }
+      }
+    } else if name == "link" {
+      let attrs = og_parse_attrs(rest_attrs)
+      let rel = attrs.get("rel").unwrap_or("")
+      let href = attrs.get("href").unwrap_or("")
+      if rel != "" && href != "" {
+        let score = og_icon_score(rel, attrs.get("type").unwrap_or(""), href, attrs.get("sizes").unwrap_or(""))
+        if score > best_fav_score {
+          let resolved = og_resolve_asset_url(base, href)
+          if resolved != "" {
+            best_fav = resolved
+            best_fav_score = score
+          }
+        }
+      }
+    }
+    i = gt + 1
+  }
+
+  let site = if og_site != "" { og_site } else if app_name != "" { app_name } else { link_display_host(page_url) }
+  let raw_title = if og_title != "" { og_title } else if tw_title != "" { tw_title } else { doc_title }
+  let mut desc = if og_desc != "" { og_desc } else if tw_desc != "" { tw_desc } else { meta_desc }
+  // X bot responses put the tweet body inside <title> when og:description is empty.
+  if desc == "" && doc_title != "" {
+    let host = og_ascii_lower(link_display_host(page_url))
+    if host == "x.com" || host == "twitter.com" {
+      desc = og_extract_x_tweet_from_title(doc_title)
+    }
+  }
+  let image_url = if og_img_sec != "" { og_img_sec } else if og_img != "" { og_img } else { tw_img }
+  let favicon_url = if best_fav != "" {
+    best_fav
+  } else {
+    let orig = link_origin_of(page_url)
+    if orig != "" { orig + "/favicon.ico" } else { "" }
+  }
+  let generic_only = is_generic_link_title(raw_title, site, page_url)
+  let clean_title = if og_is_wall_title(og_ascii_lower(raw_title)) { "" } else { raw_title }
+  ParsedOg::{
+    title: clean_title,
+    desc,
+    site,
+    og_type,
+    image_url,
+    favicon_url,
+    generic_only,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Streaming HTML <head> collector (skips inline <script>/<style> bodies so multi-MB pages use tiny RAM)
+
+struct HeadStreamFilter {
+  buf : StringBuilder
+  mut tail : String
+  mut skip_until : String
+  mut kept_bytes : Int
+  mut scanned_bytes : Int64
+  mut saw_meta : Bool
+  mut done : Bool
+}
+
+fn HeadStreamFilter::new() -> HeadStreamFilter {
+  HeadStreamFilter::{
+    buf: StringBuilder::new(),
+    tail: "",
+    skip_until: "",
+    kept_bytes: 0,
+    scanned_bytes: 0L,
+    saw_meta: false,
+    done: false,
+  }
+}
+
+fn HeadStreamFilter::feed(self : HeadStreamFilter, chunk : Bytes) -> Bool {
+  if self.done {
+    return false
+  }
+  self.scanned_bytes = self.scanned_bytes + chunk.length().to_int64()
+  let combined = self.tail + chunk.to_string()
+  self.tail = ""
+  let n = combined.length()
+  let mut i = 0
+  while i < n && !self.done {
+    if self.skip_until != "" {
+      let rest_low = og_ascii_lower(combined.slice(i, n))
+      let hit = rest_low.index_of(self.skip_until)
+      if hit < 0 {
+        let keep = if n - i > 16 { 16 } else { n - i }
+        self.tail = combined.slice(n - keep, n)
+        return self.scanned_bytes < OG_HTML_SCAN_MAX_BYTES && self.kept_bytes < OG_HEAD_BUF_MAX_BYTES
+      }
+      i = i + hit + self.skip_until.length()
+      self.skip_until = ""
+      continue
+    }
+    let lt = combined.slice(i, n).index_of("<")
+    if lt < 0 {
+      if self.kept_bytes < OG_HEAD_BUF_MAX_BYTES {
+        let piece = combined.slice(i, n)
+        self.buf.write_string(piece)
+        self.kept_bytes += piece.length()
+      }
+      break
+    }
+    if lt > 0 && self.kept_bytes < OG_HEAD_BUF_MAX_BYTES {
+      let piece = combined.slice(i, i + lt)
+      self.buf.write_string(piece)
+      self.kept_bytes += piece.length()
+    }
+    let pos = i + lt
+    if pos + 4 <= n && combined.slice(pos, pos + 4) == "<!--" {
+      self.skip_until = "-->"
+      i = pos + 4
+      continue
+    }
+    let gt = og_find_tag_end(combined, pos + 1)
+    if gt < 0 {
+      if n - pos <= 8192 {
+        self.tail = combined.slice(pos, n)
+      }
+      break
+    }
+    let tag_full = combined.slice(pos, gt + 1)
+    let inner = combined.slice(pos + 1, gt).trim()
+    let mut sp = 0
+    while sp < inner.length() && !og_is_ws(inner.code_unit_at(sp)) && inner.code_unit_at(sp) != 47 {
+      sp += 1
+    }
+    let tname = og_ascii_lower(inner.slice(0, sp))
+    if tname == "/head" || (tname == "body" && self.saw_meta) {
+      self.done = true
+      return false
+    }
+    if tname == "script" && !inner.ends_with("/") {
+      self.skip_until = "</script>"
+      i = gt + 1
+      continue
+    }
+    if tname == "style" && !inner.ends_with("/") {
+      self.skip_until = "</style>"
+      i = gt + 1
+      continue
+    }
+    if tname == "meta" || tname == "title" || tname == "link" {
+      self.saw_meta = true
+    }
+    if self.kept_bytes + tag_full.length() <= OG_HEAD_BUF_MAX_BYTES {
+      self.buf.write_string(tag_full)
+      self.kept_bytes += tag_full.length()
+    }
+    i = gt + 1
+  }
+  !self.done && self.scanned_bytes < OG_HTML_SCAN_MAX_BYTES && self.kept_bytes < OG_HEAD_BUF_MAX_BYTES
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Safe HTTP/HTTPS fetchers (validated redirect loop, zero cookies, system proxy, streaming caps)
+
+fn og_build_req(url : String, u : fetch::Url, timeout_ms : Int, max_gzip_bytes : Int64) -> Result[fetch::Request, String] {
+  let req = fetch::minimal("GET", url)
+  if u.scheme == "http" {
+    fetch::allow_http(req)
+  }
+  fetch::no_redirects(req)
+  fetch::use_system_proxy(req)
+  req.connect_timeout_ms = 3000
+  req.read_timeout_ms = 3000
+  req.timeout_ms = timeout_ms
+  req.max_body_bytes = max_gzip_bytes
+  match fetch::set_header(req, "User-Agent", OG_USER_AGENT) { Ok(_) => (), Err(e) => return Err(e.to_string()) }
+  match fetch::set_header(req, "Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8") {
+    Ok(_) => ()
+    Err(e) => return Err(e.to_string())
+  }
+  match fetch::set_header(req, "Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8") {
+    Ok(_) => ()
+    Err(e) => return Err(e.to_string())
+  }
+  match fetch::accept_gzip(req, max_gzip_bytes) {
+    Ok(_) => Ok(req)
+    Err(e) => Err(e.to_string())
+  }
+}
+
+fn og_is_redirect_status(status : Int) -> Bool {
+  status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn og_is_image_content_type(ct_low : String) -> Bool {
+  ct_low.starts_with("image/png") || ct_low.starts_with("image/jpeg") || ct_low.starts_with("image/jpg") ||
+  ct_low.starts_with("image/webp") || ct_low.starts_with("image/gif") || ct_low.starts_with("image/bmp") ||
+  ct_low.starts_with("image/x-icon") || ct_low.starts_with("image/vnd.microsoft.icon") ||
+  ct_low.starts_with("image/ico")
+}
+
+fn og_is_html_content_type(ct_low : String) -> Bool {
+  ct_low == "" || ct_low.starts_with("text/html") || ct_low.starts_with("application/xhtml")
+}
+
+fn og_concat_chunks(chunks : Array[Bytes], total : Int) -> Bytes {
+  let out = Bytes::new(total)
+  let mut off = 0
+  for ch in chunks {
+    for i in 0..<ch.length() {
+      out[off + i] = ch[i]
+    }
+    off += ch.length()
+  }
+  out
+}
+
+enum PageFetchOutcome {
+  Html(String, String)
+  DirectImage(String, Bytes)
+  Failed
+}
+
+fn og_fetch_page_stream(world : World, start_url : String) -> PageFetchOutcome {
+  let mut cur = start_url.trim()
+  let visited : Map[String, Bool] = Map::new()
+  for _hop in 0..<(OG_MAX_REDIRECTS + 1) {
+    if visited.contains(cur) {
+      return PageFetchOutcome::Failed
+    }
+    visited.set(cur, true)
+    if classify_link_url(cur) == LinkFetchPolicy::BlockUnsafe {
+      return PageFetchOutcome::Failed
+    }
+    let u = match fetch::parse_url(cur) {
+      Ok(u) => u
+      Err(_) => return PageFetchOutcome::Failed
+    }
+    if !og_verify_dns_public(world, cur, u) {
+      return PageFetchOutcome::Failed
+    }
+    let req = match og_build_req(cur, u, 5000, OG_IMAGE_MAX_BYTES) {
+      Ok(r) => r
+      Err(_) => return PageFetchOutcome::Failed
+    }
+    let mut redir_loc = ""
+    let mut mode = 0 // 1=html, 2=direct-image
+    let filter = HeadStreamFilter::new()
+    let img_chunks : Array[Bytes] = []
+    let mut img_total = 0
+
+    let res = fetch::send_stream_head(
+      world,
+      req,
+      fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+        if og_is_redirect_status(head.status) {
+          redir_loc = fetch::headers_get(head.headers, "location").unwrap_or("").trim()
+          return Err("redir")
+        }
+        if head.status < 200 || head.status > 299 {
+          return Err("status")
+        }
+        let ct = og_ascii_lower(fetch::headers_get(head.headers, "content-type").unwrap_or("").trim())
+        if og_is_html_content_type(ct) {
+          mode = 1
+          Ok(())
+        } else if og_is_image_content_type(ct) && head.content_length <= OG_IMAGE_MAX_BYTES {
+          mode = 2
+          Ok(())
+        } else {
+          Err("ctype")
+        }
+      },
+      fn(chunk : Bytes) -> Result[Unit, String] {
+        if mode == 1 {
+          if filter.feed(chunk) { Ok(()) } else { Err("head_done") }
+        } else if mode == 2 {
+          if (img_total + chunk.length()).to_int64() > OG_IMAGE_MAX_BYTES {
+            return Err("too_big")
+          }
+          img_chunks.push(chunk)
+          img_total += chunk.length()
+          Ok(())
+        } else {
+          Err("abort")
+        }
+      },
+    )
+    if redir_loc != "" {
+      match fetch::resolve_url(u, redir_loc) {
+        Ok(next_u) => {
+          cur = fetch::url_to_string(next_u)
+          continue
+        }
+        Err(_) => return PageFetchOutcome::Failed
+      }
+    }
+    if mode == 1 {
+      let body = filter.buf.to_string()
+      if body.length() > 0 {
+        return PageFetchOutcome::Html(cur, body)
+      }
+      return PageFetchOutcome::Failed
+    }
+    if mode == 2 {
+      match res {
+        Ok(_) if img_total > 0 => return PageFetchOutcome::DirectImage(cur, og_concat_chunks(img_chunks, img_total))
+        _ => return PageFetchOutcome::Failed
+      }
+    }
+    return PageFetchOutcome::Failed
+  }
+  PageFetchOutcome::Failed
+}
+
+fn og_fetch_binary(world : World, start_url : String, max_bytes : Int64) -> Option[Bytes] {
+  let mut cur = start_url.trim()
+  let visited : Map[String, Bool] = Map::new()
+  for _hop in 0..<(OG_MAX_REDIRECTS + 1) {
+    if visited.contains(cur) {
+      return None
+    }
+    visited.set(cur, true)
+    if classify_link_url(cur) == LinkFetchPolicy::BlockUnsafe {
+      return None
+    }
+    let u = match fetch::parse_url(cur) {
+      Ok(u) => u
+      Err(_) => return None
+    }
+    if !og_verify_dns_public(world, cur, u) {
+      return None
+    }
+    let req = match og_build_req(cur, u, 4000, max_bytes) {
+      Ok(r) => r
+      Err(_) => return None
+    }
+    let mut redir_loc = ""
+    let chunks : Array[Bytes] = []
+    let mut total = 0
+    let res = fetch::send_stream_head(
+      world,
+      req,
+      fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+        if og_is_redirect_status(head.status) {
+          redir_loc = fetch::headers_get(head.headers, "location").unwrap_or("").trim()
+          return Err("redir")
+        }
+        if head.status < 200 || head.status > 299 {
+          return Err("status")
+        }
+        if head.content_length > max_bytes {
+          return Err("too_big")
+        }
+        let ct = og_ascii_lower(fetch::headers_get(head.headers, "content-type").unwrap_or("").trim())
+        if ct.contains("svg") || ct.starts_with("text/html") {
+          return Err("not_raster")
+        }
+        Ok(())
+      },
+      fn(chunk : Bytes) -> Result[Unit, String] {
+        if (total + chunk.length()).to_int64() > max_bytes {
+          return Err("too_big")
+        }
+        chunks.push(chunk)
+        total += chunk.length()
+        Ok(())
+      },
+    )
+    if redir_loc != "" {
+      match fetch::resolve_url(u, redir_loc) {
+        Ok(next_u) => {
+          cur = fetch::url_to_string(next_u)
+          continue
+        }
+        Err(_) => return None
+      }
+    }
+    match res {
+      Ok(_) if total > 0 => return Some(og_concat_chunks(chunks, total))
+      _ => return None
+    }
+  }
+  None
+}
+
+fn og_percent_encode_query(s : String) -> String {
+  let sb = StringBuilder::new()
+  let hex = "0123456789ABCDEF"
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 255
+    let unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+      c == 45 || c == 95 || c == 46 || c == 126
+    if unreserved {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_byte(37.to_byte())
+      sb.write_byte(hex.code_unit_at(c >> 4).to_byte())
+      sb.write_byte(hex.code_unit_at(c & 15).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn og_is_youtube_video_url(u : fetch::Url) -> Bool {
+  let h = og_ascii_lower(u.host)
+  if h == "youtu.be" {
+    return u.target.length() > 1
+  }
+  if h == "youtube.com" || h == "www.youtube.com" || h == "m.youtube.com" {
+    return u.target.starts_with("/watch?") || u.target.starts_with("/shorts/") || u.target.starts_with("/live/")
+  }
+  false
+}
+
+fn og_is_x_status_url(u : fetch::Url) -> Bool {
+  let h = og_ascii_lower(u.host)
+  (h == "x.com" || h == "www.x.com" || h == "twitter.com" || h == "www.twitter.com") &&
+    u.target.contains("/status/")
+}
+
+fn og_try_youtube_oembed(world : World, raw_url : String) -> Option[ParsedOg] {
+  let endpoint = "https://www.youtube.com/oembed?url=" + og_percent_encode_query(raw_url) + "&format=json"
+  let raw = match og_fetch_binary(world, endpoint, 32768L) {
+    Some(b) => b.to_string()
+    None => return None
+  }
+  match codec::parse_json(raw) {
+    Ok(codec::Json::Object(o)) => {
+      let title = og_clean_text(jstr(o, "title", ""), 256)
+      if title == "" { return None }
+      let author = og_clean_text(jstr(o, "author_name", ""), 128)
+      let thumb = jstr(o, "thumbnail_url", "").trim()
+      Some(ParsedOg::{
+        title,
+        desc: if author != "" { author } else { "" },
+        site: "YouTube",
+        og_type: "video",
+        image_url: thumb,
+        favicon_url: "https://www.youtube.com/favicon.ico",
+        generic_only: false,
+      })
+    }
+    _ => None
+  }
+}
+
+fn og_try_x_oembed(world : World, raw_url : String) -> Option[ParsedOg] {
+  let endpoint = "https://publish.twitter.com/oembed?url=" + og_percent_encode_query(raw_url) + "&omit_script=true"
+  let raw = match og_fetch_binary(world, endpoint, 32768L) {
+    Some(b) => b.to_string()
+    None => return None
+  }
+  match codec::parse_json(raw) {
+    Ok(codec::Json::Object(o)) => {
+      let author = og_clean_text(jstr(o, "author_name", ""), 128)
+      let html = jstr(o, "html", "")
+      let body = og_clean_text(og_strip_tags(html), 512)
+      if author == "" && body == "" { return None }
+      Some(ParsedOg::{
+        title: if author != "" { "X 上的 " + author } else { "X" },
+        desc: body,
+        site: "X",
+        og_type: "article",
+        image_url: "",
+        favicon_url: "https://abs.twimg.com/favicons/twitter.3.ico",
+        generic_only: false,
+      })
+    }
+    _ => None
+  }
+}
+
+fn og_empty_result(state : Int, origin : String) -> LinkOgResult {
+  LinkOgResult::{
+    state,
+    origin,
+    title: "",
+    desc: "",
+    site: "",
+    og_type: "",
+    img_w: 0,
+    img_h: 0,
+    cover_bytes: Bytes::new(0),
+    favicon_tried: false,
+    favicon_ok: false,
+    favicon_png: Bytes::new(0),
+    favicon_dark_glyph: false,
+  }
+}
+
+/// Top-level worker entry: fetches OG metadata, normalized cover JPEG, and optional normalized favicon PNG.
+pub fn fetch_link_og(world : World, raw_url : String, manual : Bool, need_favicon : Bool) -> LinkOgResult {
+  let url = raw_url.trim()
+  let origin = link_origin_of(url)
+  match classify_link_url(url) {
+    LinkFetchPolicy::BlockUnsafe => return og_empty_result(OG_STATE_SKIPPED, origin)
+    LinkFetchPolicy::SkipSensitive if !manual => return og_empty_result(OG_STATE_SKIPPED, origin)
+    _ => ()
+  }
+  let parsed_u = match fetch::parse_url(url) {
+    Ok(u) => u
+    Err(_) => return og_empty_result(OG_STATE_FAILED, origin)
+  }
+
+  let mut parsed : Option[ParsedOg] = None
+  let mut direct_img : Option[Bytes] = None
+  let mut final_origin = origin
+
+  if og_is_youtube_video_url(parsed_u) {
+    parsed = og_try_youtube_oembed(world, url)
+  }
+
+  if parsed.is_none() {
+    match og_fetch_page_stream(world, url) {
+      PageFetchOutcome::Html(final_url, html) => {
+        let fo = link_origin_of(final_url)
+        if fo != "" { final_origin = fo }
+        parsed = Some(parse_html_og(html, final_url))
+      }
+      PageFetchOutcome::DirectImage(final_url, bytes) => {
+        let fo = link_origin_of(final_url)
+        if fo != "" { final_origin = fo }
+        direct_img = Some(bytes)
+      }
+      PageFetchOutcome::Failed => ()
+    }
+  }
+
+  if parsed.is_none() && direct_img.is_none() && og_is_x_status_url(parsed_u) {
+    parsed = og_try_x_oembed(world, url)
+  }
+
+  match direct_img {
+    Some(raw_img) => {
+      match desktop::normalize_image(raw_img, OG_COVER_MAX_PX, as_jpeg=true) {
+        Some(norm) =>
+          return LinkOgResult::{
+            state: OG_STATE_OK,
+            origin: if origin != "" { origin } else { final_origin },
+            title: "",
+            desc: "",
+            site: link_display_host(url),
+            og_type: "image",
+            img_w: norm.width,
+            img_h: norm.height,
+            cover_bytes: norm.bytes,
+            favicon_tried: false,
+            favicon_ok: false,
+            favicon_png: Bytes::new(0),
+            favicon_dark_glyph: false,
+          }
+        None => return og_empty_result(OG_STATE_FAILED, origin)
+      }
+    }
+    None => ()
+  }
+
+  let meta = match parsed {
+    Some(m) => m
+    None => return og_empty_result(OG_STATE_FAILED, origin)
+  }
+
+  let mut cover_bytes = Bytes::new(0)
+  let mut img_w = 0
+  let mut img_h = 0
+  // Skip downloading generic SPA marketing banners when the page only returned a generic shell title.
+  if meta.image_url != "" && !meta.generic_only {
+    match og_fetch_binary(world, meta.image_url, OG_IMAGE_MAX_BYTES) {
+      Some(raw_img) =>
+        match desktop::normalize_image(raw_img, OG_COVER_MAX_PX, as_jpeg=true) {
+          Some(norm) => {
+            cover_bytes = norm.bytes
+            img_w = norm.width
+            img_h = norm.height
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
+
+  let mut fav_tried = false
+  let mut fav_ok = false
+  let mut fav_png = Bytes::new(0)
+  let mut fav_dark = false
+  if need_favicon && origin != "" {
+    fav_tried = true
+    let candidates : Array[String] = []
+    if meta.favicon_url != "" {
+      candidates.push(meta.favicon_url)
+    }
+    let fallback_ico = (if final_origin != "" { final_origin } else { origin }) + "/favicon.ico"
+    if !candidates.contains(fallback_ico) {
+      candidates.push(fallback_ico)
+    }
+    for cand in candidates {
+      match og_fetch_binary(world, cand, OG_FAVICON_MAX_BYTES) {
+        Some(raw_fav) =>
+          match desktop::normalize_image(raw_fav, OG_FAVICON_MAX_PX, as_jpeg=false) {
+            Some(norm) => {
+              fav_ok = true
+              fav_png = norm.bytes
+              fav_dark = norm.dark_glyph
+              break
+            }
+            None => ()
+          }
+        None => ()
+      }
+    }
+  }
+
+  let state = if meta.generic_only {
+    OG_STATE_GENERIC
+  } else if meta.title != "" || meta.desc != "" || cover_bytes.length() > 0 {
+    OG_STATE_OK
+  } else {
+    OG_STATE_FAILED
+  }
+
+  LinkOgResult::{
+    state,
+    origin,
+    title: meta.title,
+    desc: meta.desc,
+    site: meta.site,
+    og_type: meta.og_type,
+    img_w,
+    img_h,
+    cover_bytes,
+    favicon_tried: fav_tried,
+    favicon_ok: fav_ok,
+    favicon_png: fav_png,
+    favicon_dark_glyph: fav_dark,
+  }
+}

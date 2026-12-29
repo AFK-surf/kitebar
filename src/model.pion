@@ -130,6 +130,13 @@ struct CachedClipEntry {
   file_count : Int
   file_bytes : Int64
   is_dir : Bool
+  og_state : Int
+  og_title : String
+  og_desc : String
+  og_site : String
+  og_type : String
+  og_img_w : Int
+  og_img_h : Int
   pinned : Bool
   item : engine::Item
   row : Row
@@ -201,6 +208,14 @@ pub struct Kite {
   /// Sequential background OCR queue for image clips (newest first; never spikes CPU).
   ocr_queue : signals::Ref[Array[Int]]
   ocr_busy : signals::Ref[Bool]
+  /// Sequential background OG fetch queue for link clips: `(clip_id, manual)`.
+  og_queue : signals::Ref[Array[(Int, Bool)]]
+  og_busy : signals::Ref[Bool]
+  /// Per-origin favicon lookup deduplication and bounded LRU (separate from large clip thumbs).
+  favicons_asked : signals::Ref[Array[String]]
+  favicon_keys : signals::Ref[Array[String]]
+  favicons_dark : signals::Ref[Map[String, Bool]]
+  favicons_ver : signals::Signal[Int]
   /// Pre-v3 image clip IDs already queried for lazy metadata backfill this session.
   meta_asked : signals::Ref[Array[Int]]
   /// Only the current wake may retry a paste. No clip data crosses the worker boundary.
@@ -496,6 +511,12 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     last_clip_click: signals::ref_new(None),
     ocr_queue: signals::ref_new([]),
     ocr_busy: signals::ref_new(false),
+    og_queue: signals::ref_new([]),
+    og_busy: signals::ref_new(false),
+    favicons_asked: signals::ref_new([]),
+    favicon_keys: signals::ref_new([]),
+    favicons_dark: signals::ref_new(Map::new()),
+    favicons_ver: signals::signal(0),
     meta_asked: signals::ref_new([]),
     paste_wake: signals::ref_new(None),
     paste_seq: signals::ref_new(0),
@@ -1292,7 +1313,11 @@ fn clip_catalog_persistent(
                    hit.img_bytes == r.img_bytes && hit.img_fmt == r.img_fmt &&
                    hit.image == r.image && hit.file == r.file && hit.has_thumb == r.has_thumb &&
                    hit.file_count == r.file_count && hit.file_bytes == r.file_bytes &&
-                   hit.is_dir == r.is_dir && hit.pinned == r.pinned => {
+                   hit.is_dir == r.is_dir && hit.og_state == r.og_state &&
+                   hit.og_title == r.og_title && hit.og_desc == r.og_desc &&
+                   hit.og_site == r.og_site && hit.og_type == r.og_type &&
+                   hit.og_img_w == r.og_img_w && hit.og_img_h == r.og_img_h &&
+                   hit.pinned == r.pinned => {
         next.set(r.id, hit)
         items.push(hit.item)
         rows.push(hit.row)
@@ -1312,8 +1337,14 @@ fn clip_catalog_persistent(
           if r.img_w > 0 && r.img_h > 0 { kw.push("\{r.img_w}x\{r.img_h}") }
           if r.img_fmt != "" { kw.push(r.img_fmt) }
           (ititle, "image", id, kw)
+        } else if kind == "link" {
+          let kw : Array[String] = [r.text]
+          if r.og_title != "" { kw.push(r.og_title) }
+          if r.og_desc != "" { kw.push(r.og_desc) }
+          if r.og_site != "" { kw.push(r.og_site) }
+          (clip_title(r.text), "link", "", kw)
         } else {
-          (clip_title(r.text), if kind == "link" { "link" } else { "file-text" }, "", [r.text])
+          (clip_title(r.text), "file-text", "", [r.text])
         }
         let it = engine::item(id, title, r.source, "clip", keywords, 0, 0)
         let row = Row::{
@@ -1341,6 +1372,13 @@ fn clip_catalog_persistent(
           file_count: r.file_count,
           file_bytes: r.file_bytes,
           is_dir: r.is_dir,
+          og_state: r.og_state,
+          og_title: r.og_title,
+          og_desc: r.og_desc,
+          og_site: r.og_site,
+          og_type: r.og_type,
+          og_img_w: r.og_img_w,
+          og_img_h: r.og_img_h,
           pinned: r.pinned,
           item: it,
           row,
@@ -1742,6 +1780,8 @@ fn Kite::forget_clip_images(self : Kite) -> Unit {
 /// Pictures kept at most: past it the least recently wanted are let go of.
 pub let pictures_cap : Int = 96
 
+pub let favicons_cap : Int = 128
+
 fn remove_word(xs : Array[String], x : String) -> Array[String] {
   let out : Array[String] = []
   for y in xs {
@@ -1750,6 +1790,46 @@ fn remove_word(xs : Array[String], x : String) -> Array[String] {
     }
   }
   out
+}
+
+fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bool) -> Unit {
+  if origin == "" || png.length() == 0 {
+    return
+  }
+  let key = "fav:" + origin
+  ui::add_image(key, png)
+  let kept = remove_word(self.favicon_keys.v, key)
+  kept.push(key)
+  while kept.length() > favicons_cap {
+    ui::forget_image(kept[0])
+    kept.remove(0) |> ignore
+  }
+  self.favicon_keys.v = kept
+  self.favicons_dark.v.set(origin, dark_glyph)
+  self.favicons_ver.set(self.favicons_ver.get() + 1)
+}
+
+pub fn Kite::want_favicon(self : Kite, origin : String) -> Unit {
+  if !self.sys.persistent_clips || origin == "" {
+    return
+  }
+  let key = "fav:" + origin
+  if ui::has_image(key) {
+    let kept = remove_word(self.favicon_keys.v, key)
+    kept.push(key)
+    self.favicon_keys.v = kept
+    return
+  }
+  if self.favicons_asked.v.contains(origin) {
+    return
+  }
+  self.favicons_asked.v.push(origin)
+  (self.send)(Cmd::LoadClipFavicon(origin))
+}
+
+pub fn Kite::favicon_is_dark_glyph(self : Kite, origin : String) -> Bool {
+  let _ = self.favicons_ver.get()
+  self.favicons_dark.v.get(origin).unwrap_or(false)
 }
 
 fn Kite::keep_picture(self : Kite, key : String, png : Bytes) -> Unit {
@@ -1803,6 +1883,7 @@ pub fn Kite::want_picture(self : Kite, key : String) -> Unit {
 pub fn Kite::refresh_clips(self : Kite) -> Unit {
   if self.sys.persistent_clips {
     (self.send)(Cmd::DrainCapturedClips)
+    self.enqueue_recent_link_ogs(15)
     let n = self.rows.get().length()
     if self.selected.get() >= n {
       self.select(if n > 0 { n - 1 } else { 0 })
@@ -2075,6 +2156,7 @@ pub fn Kite::disable_clips(self : Kite) -> Unit {
   (self.sys.clear_clips)()
   self.forget_clip_images()
   self.meta_asked.v = []
+  self.og_queue.v = []
   if self.sys.persistent_clips {
     (self.send)(Cmd::ClearStoredClips)
     let pinned_only : Array[ClipRecord] = []
@@ -2164,6 +2246,7 @@ fn Kite::clear_history_keep_pinned(self : Kite) -> Unit {
   (self.sys.clear_clips)()
   self.forget_clip_images()
   self.meta_asked.v = []
+  self.og_queue.v = []
   if self.sys.persistent_clips {
     (self.send)(Cmd::ClearStoredClips)
     let pinned_only : Array[ClipRecord] = []
@@ -2303,6 +2386,77 @@ fn Kite::pump_ocr(self : Kite) -> Unit {
     if needs {
       self.ocr_busy.v = true
       (self.send)(Cmd::StageClipOcr(id))
+      return
+    }
+  }
+}
+
+pub fn Kite::enqueue_link_og(self : Kite, id : Int, front~ : Bool = false, manual~ : Bool = false) -> Unit {
+  if !self.sys.persistent_clips || id <= 0 {
+    return
+  }
+  if !manual && !signals::untracked(fn() { self.settings.get().link_preview }) {
+    return
+  }
+  let next : Array[(Int, Bool)] = []
+  if front {
+    next.push((id, manual))
+    for item in self.og_queue.v {
+      if item.0 != id { next.push(item) }
+    }
+    self.og_queue.v = next
+  } else {
+    let mut found = false
+    for item in self.og_queue.v {
+      if item.0 == id {
+        found = true
+        next.push((id, item.1 || manual))
+      } else {
+        next.push(item)
+      }
+    }
+    if !found { next.push((id, manual)) }
+    self.og_queue.v = next
+  }
+  self.pump_link_og()
+}
+
+fn Kite::enqueue_recent_link_ogs(self : Kite, cap : Int) -> Unit {
+  if !self.sys.persistent_clips || !signals::untracked(fn() { self.settings.get().link_preview }) {
+    return
+  }
+  let mut queued = 0
+  for r in signals::untracked(fn() { self.clip_records.get() }) {
+    if !r.image && !r.file && r.og_state == OG_STATE_PENDING && clip_kind_raw(r.text, false) == "link" {
+      self.enqueue_link_og(r.id)
+      queued += 1
+      if queued >= cap { break }
+    }
+  }
+}
+
+fn Kite::pump_link_og(self : Kite) -> Unit {
+  if !self.sys.persistent_clips || self.og_busy.v {
+    return
+  }
+  while self.og_queue.v.length() > 0 {
+    let (id, manual) = self.og_queue.v[0]
+    self.og_queue.v.remove(0) |> ignore
+    if !manual && !signals::untracked(fn() { self.settings.get().link_preview }) {
+      continue
+    }
+    let mut eligible = false
+    for r in signals::untracked(fn() { self.clip_records.get() }) {
+      if r.id == id && !r.image && !r.file && clip_kind_raw(r.text, false) == "link" {
+        if manual || r.og_state == OG_STATE_PENDING {
+          eligible = true
+        }
+        break
+      }
+    }
+    if eligible {
+      self.og_busy.v = true
+      (self.send)(Cmd::PrepareLinkOg(id, manual))
       return
     }
   }
@@ -2591,6 +2745,17 @@ pub fn Kite::set_clip_retention(self : Kite, mode : String) -> Unit {
     if self.sys.persistent_clips {
       (self.send)(Cmd::PruneExpiredClips(next))
     }
+  }
+}
+
+pub fn Kite::toggle_link_preview(self : Kite) -> Unit {
+  let s = self.settings.get()
+  let next = !s.link_preview
+  self.save(Settings::{ ..s, link_preview: next })
+  if next {
+    self.enqueue_recent_link_ogs(15)
+  } else {
+    self.og_queue.v = []
   }
 }
 
@@ -3628,6 +3793,9 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
             if queued >= 200 { break }
           }
         }
+        if self.page.get() == Page::Clips {
+          self.enqueue_recent_link_ogs(15)
+        }
       }
     }
     Ev::ClipUpserted(wire) => {
@@ -3641,6 +3809,8 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
       }
       if rec.image && !rec.ocr_done {
         self.enqueue_ocr(rec.id, front=true)
+      } else if !rec.image && !rec.file && rec.og_state == OG_STATE_PENDING && clip_kind_raw(rec.text, false) == "link" {
+        self.enqueue_link_og(rec.id, front=true)
       }
     }
     Ev::ClipImageMeta(id, img_w, img_h, img_bytes, img_fmt) => {
@@ -3691,6 +3861,52 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
       let key = "clip:\{id}"
       self.asked.v = remove_word(self.asked.v, key)
       self.keep_picture(key, codec::from_base64(png64))
+    }
+    Ev::ClipFavicon(origin, status, png64, dark_glyph) => {
+      if status == 1 && png64 != "" {
+        self.keep_favicon(origin, codec::from_base64(png64), dark_glyph)
+      }
+    }
+    Ev::LinkOgPrepared(id, url, manual, need_fav) => {
+      if url != "" {
+        (self.send)(Cmd::FetchLinkOg(id, url, manual, need_fav))
+      } else {
+        self.og_busy.v = false
+        self.pump_link_og()
+      }
+    }
+    Ev::LinkOgFetched(id, state, origin, title, desc, site, og_type, img_w, img_h, cover64, fav_tried, fav_ok, fav_png64, fav_dark) => {
+      if cover64 != "" {
+        self.keep_picture("clip:\{id}", codec::from_base64(cover64))
+      }
+      if fav_ok && origin != "" && fav_png64 != "" {
+        self.keep_favicon(origin, codec::from_base64(fav_png64), fav_dark)
+      }
+      (self.send)(Cmd::SaveLinkOg(
+        id, state, origin, title, desc, site, og_type, img_w, img_h, cover64,
+        fav_tried, fav_ok, fav_png64, fav_dark,
+      ))
+      self.og_busy.v = false
+      self.pump_link_og()
+    }
+    Ev::ClipOgSaved(wire) => {
+      let recs = decode_clip_records(wire)
+      if recs.length() == 0 { return }
+      let updated = recs[0]
+      let cur = self.clip_records.get()
+      let next : Array[ClipRecord] = []
+      let mut changed = false
+      for r in cur {
+        if r.id == updated.id {
+          next.push(updated)
+          changed = true
+        } else {
+          next.push(r)
+        }
+      }
+      if changed {
+        self.clip_records.set(next)
+      }
     }
     Ev::PasteReady(req_id, ticket_id, plain, paste) => self.handle_paste_ready(req_id, ticket_id, plain, paste)
     Ev::ClipPinned(id, pinned_at) => {

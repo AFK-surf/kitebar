@@ -1024,6 +1024,65 @@ int main(void) {
         assert(ocr_diag_step == 4);
       }
     }
+    {
+      // Exercise kb_normalize_image (WIC downscale, JPEG cover, PNG favicon + dark_glyph detection).
+      IWICImagingFactory *wic = factory();
+      assert(wic);
+      // 1. 640x320 solid blue image -> JPEG 320x160, dark_glyph=0
+      size_t sz1 = 640u * 320u * 4u;
+      unsigned char *b1 = malloc(sz1);
+      assert(b1);
+      for (size_t i = 0; i < sz1; i += 4) { b1[i] = 220; b1[i + 1] = 110; b1[i + 2] = 40; b1[i + 3] = 255; }
+      IWICBitmap *bmp1 = NULL;
+      assert(SUCCEEDED(IWICImagingFactory_CreateBitmapFromMemory(wic, 640, 320, &GUID_WICPixelFormat32bppBGRA, 640 * 4, (UINT)sz1, b1, &bmp1)));
+      Blob *png1 = encode(wic, (IWICBitmapSource *)bmp1, 640);
+      IWICBitmap_Release(bmp1);
+      free(b1);
+      assert(png1);
+      Blob *n1 = kb_normalize_image(png1->bytes, png1->size, 320, 1);
+      assert(n1 && n1->size > 11);
+      assert(get_u32_le(n1->bytes) == 320u && get_u32_le(n1->bytes + 4) == 160u && n1->bytes[8] == 0u);
+      assert(n1->bytes[9] == 0xFFu && n1->bytes[10] == 0xD8u);
+      kb_free(n1); kb_free(png1);
+
+      // 2. 32x32 transparent black monochrome glyph -> PNG 32x32, dark_glyph=1
+      unsigned char b2[32 * 32 * 4] = {0};
+      for (int y = 8; y < 24; ++y)
+        for (int x = 8; x < 24; ++x) {
+          size_t o = (size_t)(y * 32 + x) * 4u;
+          b2[o] = 12; b2[o + 1] = 12; b2[o + 2] = 12; b2[o + 3] = 255;
+        }
+      IWICBitmap *bmp2 = NULL;
+      assert(SUCCEEDED(IWICImagingFactory_CreateBitmapFromMemory(wic, 32, 32, &GUID_WICPixelFormat32bppBGRA, 32 * 4, sizeof(b2), b2, &bmp2)));
+      Blob *png2 = encode(wic, (IWICBitmapSource *)bmp2, 48);
+      IWICBitmap_Release(bmp2);
+      assert(png2);
+      Blob *n2 = kb_normalize_image(png2->bytes, png2->size, 48, 0);
+      assert(n2 && n2->size > 17);
+      assert(get_u32_le(n2->bytes) == 32u && get_u32_le(n2->bytes + 4) == 32u && n2->bytes[8] == 1u);
+      assert(!memcmp(n2->bytes + 9, "\x89PNG\r\n\x1a\n", 8));
+      kb_free(n2); kb_free(png2);
+
+      // 3. 32x32 transparent red icon -> PNG 32x32, dark_glyph=0
+      unsigned char b3[32 * 32 * 4] = {0};
+      for (int y = 6; y < 26; ++y)
+        for (int x = 4; x < 28; ++x) {
+          size_t o = (size_t)(y * 32 + x) * 4u;
+          b3[o] = 35; b3[o + 1] = 30; b3[o + 2] = 240; b3[o + 3] = 255;
+        }
+      IWICBitmap *bmp3 = NULL;
+      assert(SUCCEEDED(IWICImagingFactory_CreateBitmapFromMemory(wic, 32, 32, &GUID_WICPixelFormat32bppBGRA, 32 * 4, sizeof(b3), b3, &bmp3)));
+      Blob *png3 = encode(wic, (IWICBitmapSource *)bmp3, 48);
+      IWICBitmap_Release(bmp3);
+      assert(png3);
+      Blob *n3 = kb_normalize_image(png3->bytes, png3->size, 48, 0);
+      assert(n3 && n3->size > 17 && n3->bytes[8] == 0u);
+      kb_free(n3); kb_free(png3);
+      IWICImagingFactory_Release(wic);
+
+      assert(kb_normalize_image((const unsigned char *)"not-an-image", 12, 48, 0) == NULL);
+      assert(kb_normalize_image(NULL, 0, 48, 0) == NULL);
+    }
     puts("timestamp formatter, known folder paths, put_text guard, handoff ticket, OCR and unknown system action passed");
   }
   CoUninitialize();

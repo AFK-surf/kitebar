@@ -302,16 +302,15 @@ test "image metadata formatting and Raycast-style persistent clip list and detai
   k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true }))
   k.clip_records.set([
     ClipRecord::{
-      id: 21, text: "", source: "PinShot", image: true, file: false, has_thumb: true, pinned: false,
-      copied_at: ts_2026, pinned_at: 0L, ocr: "", ocr_done: true,
+      ..empty_clip_record(),
+      id: 21, source: "PinShot", image: true, has_thumb: true,
+      copied_at: ts_2026,
       img_w: 1920, img_h: 1080, img_bytes: 462848, img_fmt: "PNG",
-      file_count: 0, file_bytes: 0L, is_dir: false,
     },
     ClipRecord::{
-      id: 22, text: "", source: "Microsoft Edge", image: true, file: false, has_thumb: true, pinned: false,
-      copied_at: ts_2026 - 6L, pinned_at: 0L, ocr: "", ocr_done: true,
-      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
-      file_count: 0, file_bytes: 0L, is_dir: false,
+      ..empty_clip_record(),
+      id: 22, source: "Microsoft Edge", image: true, has_thumb: true,
+      copied_at: ts_2026 - 6L,
     },
   ])
   k.summon(Page::Clips)
@@ -378,33 +377,27 @@ test "file and video reference clips: 64-bit byte formatting, filter pills, deta
   k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true }))
   k.clip_records.set([
     ClipRecord::{
+      ..empty_clip_record(),
       id: 31, text: "C:\\Users\\pengx\\Videos\\demo_4k.mp4", source: "文件资源管理器",
-      image: false, file: true, has_thumb: true, pinned: false,
-      copied_at: ts, pinned_at: 0L, ocr: "", ocr_done: true,
-      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
-      file_count: 1, file_bytes: 2684354560L, is_dir: false,
+      file: true, has_thumb: true, copied_at: ts,
+      file_count: 1, file_bytes: 2684354560L,
     },
     ClipRecord::{
+      ..empty_clip_record(),
       id: 32, text: "C:\\Users\\pengx\\Videos\\shot1.mp4\nC:\\Users\\pengx\\Videos\\shot2.mp4\nC:\\Users\\pengx\\Videos\\notes.pdf",
       source: "文件资源管理器",
-      image: false, file: true, has_thumb: false, pinned: false,
-      copied_at: ts - 60L, pinned_at: 0L, ocr: "", ocr_done: true,
-      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
-      file_count: 3, file_bytes: 134637158L, is_dir: false,
+      file: true, copied_at: ts - 60L,
+      file_count: 3, file_bytes: 134637158L,
     },
     ClipRecord::{
+      ..empty_clip_record(),
       id: 33, text: "C:\\Users\\pengx\\Projects\\kitebar", source: "文件资源管理器",
-      image: false, file: true, has_thumb: false, pinned: false,
-      copied_at: ts - 120L, pinned_at: 0L, ocr: "", ocr_done: true,
-      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
-      file_count: 1, file_bytes: 0L, is_dir: true,
+      file: true, copied_at: ts - 120L,
+      file_count: 1, is_dir: true,
     },
     ClipRecord::{
-      id: 34, text: "普通文本条目", source: "记事本",
-      image: false, file: false, has_thumb: false, pinned: false,
-      copied_at: ts - 180L, pinned_at: 0L, ocr: "", ocr_done: true,
-      img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
-      file_count: 0, file_bytes: 0L, is_dir: false,
+      ..empty_clip_record(),
+      id: 34, text: "普通文本条目", source: "记事本", copied_at: ts - 180L,
     },
   ])
   k.summon(Page::Clips)
