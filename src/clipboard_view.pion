@@ -1153,12 +1153,10 @@ fn clip_type_overlay(layer : view::View, k : Kite) -> Unit {
   })
   layer.box(fn(menu : view::View) {
     menu.over(true, edges=(None, Some(56.0), Some(16.0), None)).width(196.0)
-      .radius(r_card).ground(fn() { pal().menu }).inset_shadows(fn() { top_light() })
-      .edge(fn() { (1.0, pal().menu_edge) })
-      .shadow(fn() { (24.0, 8.0, pal().shadow) })
       .says(Some(view::said(view::Role::Menu, label="筛选类型")))
       // As in Invar's popover, keep presses on the card's padding off the backdrop.
       .on_drag(fn(_) { })
+    apply_popover_surface(menu, k)
     menu.box(fn(input : view::View) {
       input.height(40.0).rigid().padding((16.0, 0.0, 16.0, 0.0)).lies_along(view::Lies::Middle)
       ui::field(input, k.type_field, placeholder_by=fn() { "搜索…" }, font_size=14.0, max_lines=1,

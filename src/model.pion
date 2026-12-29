@@ -2917,6 +2917,11 @@ pub fn Kite::set_theme(self : Kite, mode : String) -> Unit {
   }
 }
 
+pub fn Kite::toggle_liquid_glass(self : Kite) -> Unit {
+  let s = self.settings.get()
+  self.save(Settings::{ ..s, liquid_glass: !s.liquid_glass })
+}
+
 pub fn Kite::set_clip_retention(self : Kite, mode : String) -> Unit {
   let next = normalize_retention(mode)
   let s = self.settings.get()

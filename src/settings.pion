@@ -40,6 +40,7 @@ pub struct Settings {
   uses : Array[Use]
   pinned_clips : Array[PinnedClip]
   theme : String
+  liquid_glass : Bool
   clip_on : Bool
   clip_retention : String
   link_preview : Bool
@@ -117,6 +118,7 @@ pub fn default_settings() -> Settings {
     uses: [],
     pinned_clips: [],
     theme: "system",
+    liquid_glass: false,
     clip_on: false,
     clip_retention: "3m",
     link_preview: true,
@@ -252,6 +254,7 @@ pub fn parse_settings(text : String) -> Settings {
     uses,
     pinned_clips,
     theme: normalize_theme(jstr(o, "theme", "system")),
+    liquid_glass: jbool(o, "liquid_glass", false),
     clip_on: jbool(o, "clip_on", false),
     clip_retention: normalize_retention(jstr(o, "clip_retention", "3m")),
     link_preview: jbool(o, "link_preview", true),
@@ -276,6 +279,7 @@ pub fn settings_text(s : Settings) -> String {
   m.set("link_preview", codec::Json::boolean(s.link_preview))
   m.set("auto_update", codec::Json::boolean(s.auto_update))
   m.set("theme", codec::Json::string(normalize_theme(s.theme)))
+  m.set("liquid_glass", codec::Json::boolean(s.liquid_glass))
   m.set("seq", num(s.seq))
   m.set("next_link", num(s.next_link))
   let links : Array[codec::Json] = []
