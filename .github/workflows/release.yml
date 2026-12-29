@@ -398,7 +398,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AFK-surf/pion-native
-          ref: 3cffac0134a2669824eec54f591eff14a90b82d2
+          ref: 643d027b190a3d4a780f11c1b3368512f9946284
           persist-credentials: false
           path: pion-release-source
 
