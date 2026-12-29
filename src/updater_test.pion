@@ -581,3 +581,23 @@ test "settings scroll to the asked section while the page is already shown" {
   t.dispose()
   w.close()
 }
+
+test "open_updates switches in-place without re-summoning when the panel is already shown" {
+  let calls = Calls::new([])
+  let (k, w) = demo_kite(calls, mac=false)
+  k.summon(Page::Search, toggle=false)
+  let shows_before = calls.log.length()
+  k.open_updates(check=false)
+  debug_assert(k.page.get() == Page::Settings && k.settings_section.get() == "自动更新", "switched to updates")
+  debug_assert(calls.log.length() == shows_before, "already-shown panel never calls show_panel again")
+
+  k.dismiss()
+  let after_dismiss = calls.log.length()
+  k.open_updates(check=false)
+  debug_assert(k.shown.get() && k.page.get() == Page::Settings && calls.log.length() > after_dismiss && calls.log.contains("show"), "hidden panel summons on open_updates")
+
+  debug_assert(!screen_work_area_differs((0.0, 0.0, 2560.0, 1400.0), (0.0, 0.0, 2560.0, 1400.0)), "same monitor skips cursor screen move")
+  debug_assert(screen_work_area_differs((0.0, 0.0, 2560.0, 1400.0), (2560.0, 0.0, 1920.0, 1040.0)), "other monitor moves before framing")
+  debug_assert(!screen_work_area_differs((0.0, 0.0, 2560.0, 1400.0), (0.0, 0.0, 0.0, 0.0)), "empty cursor bounds ignored")
+  w.close()
+}

@@ -20,12 +20,21 @@ fn show_toast(text : String) -> Unit {
   let wid = toast_wid.v
   if wid <= 0 { return }
   toast_state.set((toast_state.get().0 + 1, text))
-  ui::window_move_to_cursor_screen(wid) |> ignore
-  let (x, y, w, h) = ui::screen_work_area(wid)
-  if w > 0.0 && h > 0.0 {
-    hostapi::window_set_frame(wid, x + (w - toast_w) / 2.0, y + h * 0.8 - toast_h, toast_w, toast_h)
+  let visible = (hostapi::window_state_id(wid) & 1) != 0
+  let need_move = screen_work_area_differs(ui::screen_work_area(wid), ui::screen_work_area_at_cursor())
+  if !visible || need_move {
+    if visible {
+      hostapi::window_set_visible(wid, false)
+    }
+    if need_move {
+      ui::window_move_to_cursor_screen(wid) |> ignore
+    }
+    let (x, y, w, h) = ui::screen_work_area(wid)
+    if w > 0.0 && h > 0.0 {
+      hostapi::window_set_frame(wid, x + (w - toast_w) / 2.0, y + h * 0.8 - toast_h, toast_w, toast_h)
+    }
+    hostapi::window_set_visible(wid, true)
   }
-  hostapi::window_set_visible(wid, true)
 }
 
 fn toast_view(root : view::View, state : signals::Signal[(Int, String)], hide : () -> Unit) -> Unit {
