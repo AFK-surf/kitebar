@@ -485,6 +485,50 @@ int main(int argc, const char *argv[]) {
       assert(kb_ocr_token(tok) == NULL); // token consumed once
       puts("macOS Apple Vision image OCR passed");
     }
+    {
+      // Normalize external OG covers (downscale + JPEG) and favicons (PNG + dark_glyph detection).
+      CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+      // 1. 1024x512 colorful image -> JPEG 480x240, dark_glyph=0
+      CGContextRef c1 = CGBitmapContextCreate(NULL, 1024, 512, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+      CGContextSetRGBFillColor(c1, 0.15, 0.45, 0.90, 1.0);
+      CGContextFillRect(c1, CGRectMake(0, 0, 1024, 512));
+      CGImageRef i1 = CGBitmapContextCreateImage(c1);
+      Blob *p1 = png(i1);
+      Blob *n1 = kb_normalize_image(p1->bytes, p1->size, 480, 1);
+      assert(n1 && n1->size > 11);
+      assert(get_u32_le(n1->bytes) == 480u && get_u32_le(n1->bytes + 4) == 240u && n1->bytes[8] == 0u);
+      assert(n1->bytes[9] == 0xFFu && n1->bytes[10] == 0xD8u);
+      kb_free(n1); kb_free(p1); CGImageRelease(i1); CGContextRelease(c1);
+
+      // 2. 32x32 transparent black monochrome icon -> PNG 32x32, dark_glyph=1
+      CGContextRef c2 = CGBitmapContextCreate(NULL, 32, 32, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+      CGContextClearRect(c2, CGRectMake(0, 0, 32, 32));
+      CGContextSetRGBFillColor(c2, 0.05, 0.05, 0.05, 1.0);
+      CGContextFillRect(c2, CGRectMake(8, 8, 16, 16));
+      CGImageRef i2 = CGBitmapContextCreateImage(c2);
+      Blob *p2 = png(i2);
+      Blob *n2 = kb_normalize_image(p2->bytes, p2->size, 48, 0);
+      assert(n2 && n2->size > 17);
+      assert(get_u32_le(n2->bytes) == 32u && get_u32_le(n2->bytes + 4) == 32u && n2->bytes[8] == 1u);
+      assert(!memcmp(n2->bytes + 9, "\x89PNG\r\n\x1a\n", 8));
+      kb_free(n2); kb_free(p2); CGImageRelease(i2); CGContextRelease(c2);
+
+      // 3. 32x32 transparent red icon -> PNG 32x32, dark_glyph=0
+      CGContextRef c3 = CGBitmapContextCreate(NULL, 32, 32, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+      CGContextClearRect(c3, CGRectMake(0, 0, 32, 32));
+      CGContextSetRGBFillColor(c3, 0.95, 0.12, 0.18, 1.0);
+      CGContextFillRect(c3, CGRectMake(4, 6, 24, 20));
+      CGImageRef i3 = CGBitmapContextCreateImage(c3);
+      Blob *p3 = png(i3);
+      Blob *n3 = kb_normalize_image(p3->bytes, p3->size, 48, 0);
+      assert(n3 && n3->size > 17 && n3->bytes[8] == 0u);
+      kb_free(n3); kb_free(p3); CGImageRelease(i3); CGContextRelease(c3);
+      CGColorSpaceRelease(cs);
+
+      assert(kb_normalize_image((const unsigned char *)"not-an-image", 12, 48, 0) == NULL);
+      assert(kb_normalize_image(NULL, 0, 48, 0) == NULL);
+      puts("kb_normalize_image downscale, JPEG, PNG and dark_glyph detection passed");
+    }
     puts("no legacy launch-at-login entry, timestamp, folder paths and invalid targets passed");
   }
   return 0;

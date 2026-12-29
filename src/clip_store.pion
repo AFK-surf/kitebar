@@ -16,6 +16,16 @@ pub let CLIP_MAX_BLOB_BYTES : Int = 34603008
 
 pub let CLIPS_SUBDIR : String = "clips"
 
+pub let FAVICON_OK_TTL_SECS : Int64 = 2592000L
+
+pub let FAVICON_FAIL_TTL_SECS : Int64 = 86400L
+
+pub enum FaviconCache {
+  Fresh(Bytes, Bool)
+  Negative
+  Missing
+}
+
 pub struct ClipRecord {
   pub id : Int
   pub text : String
@@ -35,6 +45,47 @@ pub struct ClipRecord {
   pub file_count : Int
   pub file_bytes : Int64
   pub is_dir : Bool
+  pub og_state : Int
+  pub og_title : String
+  pub og_desc : String
+  pub og_site : String
+  pub og_type : String
+  pub og_img_w : Int
+  pub og_img_h : Int
+  pub og_fetched_at : Int64
+}
+
+struct ClipMeta {
+  text : String
+  source : String
+  ocr : String
+  ocr_done : Bool
+  img_w : Int
+  img_h : Int
+  img_bytes : Int
+  img_fmt : String
+  has_thumb : Bool
+  file_count : Int
+  file_bytes : Int64
+  is_dir : Bool
+  og_state : Int
+  og_title : String
+  og_desc : String
+  og_site : String
+  og_type : String
+  og_img_w : Int
+  og_img_h : Int
+  og_fetched_at : Int64
+}
+
+fn empty_clip_meta(text : String, source : String) -> ClipMeta {
+  ClipMeta::{
+    text, source, ocr: "", ocr_done: false,
+    img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
+    has_thumb: false, file_count: 0, file_bytes: 0L, is_dir: false,
+    og_state: 0, og_title: "", og_desc: "", og_site: "", og_type: "",
+    og_img_w: 0, og_img_h: 0, og_fetched_at: 0L,
+  }
 }
 
 pub struct ParsedCapture {
@@ -313,6 +364,46 @@ pub fn parse_kbpf_files(payload : Bytes) -> Array[String] {
   out
 }
 
+/// Extract UTF-8 HTML fragment from slot 2 (`KB_FMT_HTML`) of a `KBPF` v1/v2 payload (empty if absent).
+pub fn parse_kbpf_html(payload : Bytes) -> String {
+  let n = payload.length()
+  if n < 40 {
+    return ""
+  }
+  if (payload[0].to_int() & 255) != 75 || (payload[1].to_int() & 255) != 66 ||
+     (payload[2].to_int() & 255) != 80 || (payload[3].to_int() & 255) != 70 {
+    return ""
+  }
+  let ver = read_u32_le(payload, 4)
+  if ver != 1 && ver != 2 {
+    return ""
+  }
+  let slots = if ver == 2 { 7 } else { 6 }
+  let mut off = 16
+  let mut html_off = 0
+  let mut html_len = 0
+  for slot in 0..<slots {
+    if off + 4 > n {
+      return ""
+    }
+    let slen = read_u32_le(payload, off)
+    off += 4
+    if slen < 0 || slen > n - off {
+      return ""
+    }
+    if slot == 2 {
+      html_off = off
+      html_len = slen
+    }
+    off += slen
+  }
+  if off != n || html_len <= 0 {
+    return ""
+  }
+  let cap = if html_len > 32768 { 32768 } else { html_len }
+  payload.slice(html_off, html_off + cap).to_string()
+}
+
 fn count_non_empty_lines(s : String) -> Int {
   let mut n = 0
   for line in s.split("\n") {
@@ -461,11 +552,15 @@ pub fn encode_clip_records(records : Array[ClipRecord]) -> String {
     let fl = if r.file { 1 } else { 0 }
     let ht = if r.has_thumb { 1 } else { 0 }
     let dr = if r.is_dir { 1 } else { 0 }
-    sb.write_string("\{r.id}|\{r.copied_at}|\{r.pinned_at}|\{img}|\{od}|\{r.text.length()}|\{r.source.length()}|\{r.ocr.length()}|\{r.img_w}|\{r.img_h}|\{r.img_bytes}|\{r.img_fmt.length()}|\{fl}|\{ht}|\{r.file_count}|\{r.file_bytes}|\{dr}\n")
+    sb.write_string("\{r.id}|\{r.copied_at}|\{r.pinned_at}|\{img}|\{od}|\{r.text.length()}|\{r.source.length()}|\{r.ocr.length()}|\{r.img_w}|\{r.img_h}|\{r.img_bytes}|\{r.img_fmt.length()}|\{fl}|\{ht}|\{r.file_count}|\{r.file_bytes}|\{dr}|\{r.og_state}|\{r.og_title.length()}|\{r.og_desc.length()}|\{r.og_site.length()}|\{r.og_type.length()}|\{r.og_img_w}|\{r.og_img_h}|\{r.og_fetched_at}\n")
     sb.write_string(r.text)
     sb.write_string(r.source)
     sb.write_string(r.ocr)
     sb.write_string(r.img_fmt)
+    sb.write_string(r.og_title)
+    sb.write_string(r.og_desc)
+    sb.write_string(r.og_site)
+    sb.write_string(r.og_type)
     sb.write_string("\n")
   }
   sb.to_string()
@@ -486,7 +581,7 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
     let header = wire.slice(pos, nl)
     pos = nl + 1
     let parts = header.split("|")
-    if parts.length() != 17 {
+    if parts.length() != 25 {
       break
     }
     let id = parse_int64_str(parts[0]).to_int()
@@ -506,7 +601,16 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
     let file_count = parse_int64_str(parts[14]).to_int()
     let file_bytes = parse_int64_str(parts[15])
     let is_dir = parts[16] == "1"
-    if tlen < 0 || slen < 0 || olen < 0 || flen < 0 || pos + tlen + slen + olen + flen > n {
+    let og_state = parse_int64_str(parts[17]).to_int()
+    let ot_len = parse_int64_str(parts[18]).to_int()
+    let od_len = parse_int64_str(parts[19]).to_int()
+    let os_len = parse_int64_str(parts[20]).to_int()
+    let oy_len = parse_int64_str(parts[21]).to_int()
+    let og_img_w = parse_int64_str(parts[22]).to_int()
+    let og_img_h = parse_int64_str(parts[23]).to_int()
+    let og_fetched_at = parse_int64_str(parts[24])
+    if tlen < 0 || slen < 0 || olen < 0 || flen < 0 || ot_len < 0 || od_len < 0 || os_len < 0 || oy_len < 0 ||
+       pos + tlen + slen + olen + flen + ot_len + od_len + os_len + oy_len > n {
       break
     }
     let text = if tlen > 0 { wire.slice(pos, pos + tlen) } else { "" }
@@ -517,6 +621,14 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
     pos += olen
     let img_fmt = if flen > 0 { wire.slice(pos, pos + flen) } else { "" }
     pos += flen
+    let og_title = if ot_len > 0 { wire.slice(pos, pos + ot_len) } else { "" }
+    pos += ot_len
+    let og_desc = if od_len > 0 { wire.slice(pos, pos + od_len) } else { "" }
+    pos += od_len
+    let og_site = if os_len > 0 { wire.slice(pos, pos + os_len) } else { "" }
+    pos += os_len
+    let og_type = if oy_len > 0 { wire.slice(pos, pos + oy_len) } else { "" }
+    pos += oy_len
     if pos < n && wire.code_unit_at(pos) == 10 {
       pos += 1
     }
@@ -539,6 +651,14 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
       file_count,
       file_bytes,
       is_dir,
+      og_state,
+      og_title,
+      og_desc,
+      og_site,
+      og_type,
+      og_img_w,
+      og_img_h,
+      og_fetched_at,
     })
   }
   out
@@ -547,6 +667,16 @@ pub fn decode_clip_records(wire : String) -> Array[ClipRecord] {
 fn hex_nibble(v : Int) -> Byte {
   let x = v & 15
   if x < 10 { (48 + x).to_byte() } else { (87 + x).to_byte() }
+}
+
+fn bytes_to_hex(raw : Bytes) -> String {
+  let hex = Bytes::new(raw.length() * 2)
+  for i in 0..<raw.length() {
+    let v = raw[i].to_int() & 255
+    hex[i * 2] = hex_nibble(v >> 4)
+    hex[i * 2 + 1] = hex_nibble(v & 15)
+  }
+  hex.to_string()
 }
 
 fn random_hex_name(world : World, suffix : String) -> Option[String] {
@@ -659,14 +789,29 @@ fn seal_meta(
   file_count~ : Int = 0,
   file_bytes~ : Int64 = 0L,
   is_dir~ : Bool = false,
+  og_state~ : Int = 0,
+  og_title~ : String = "",
+  og_desc~ : String = "",
+  og_site~ : String = "",
+  og_type~ : String = "",
+  og_img_w~ : Int = 0,
+  og_img_h~ : Int = 0,
+  og_fetched_at~ : Int64 = 0L,
 ) -> Result[Bytes, String] {
   let tb = text.to_bytes()
   let sb = source.to_bytes()
   let ob = ocr.to_bytes()
   let fb = img_fmt.to_bytes()
-  let has_file_meta = has_thumb || file_count > 0 || file_bytes > 0L || is_dir
+  let otb = truncate_utf8(og_title, 256).to_bytes()
+  let odb = truncate_utf8(og_desc, 512).to_bytes()
+  let osb = truncate_utf8(og_site, 64).to_bytes()
+  let oyb = truncate_utf8(og_type, 32).to_bytes()
+  let has_link_meta = og_state != 0 || otb.length() > 0 || odb.length() > 0 || osb.length() > 0 ||
+    oyb.length() > 0 || og_img_w > 0 || og_img_h > 0 || og_fetched_at > 0L
+  let has_file_meta = has_link_meta || has_thumb || file_count > 0 || file_bytes > 0L || is_dir
   let has_img_meta = has_file_meta || img_w > 0 || img_h > 0 || img_bytes > 0 || fb.length() > 0
-  let extra = (if has_img_meta { 16 + fb.length() } else { 0 }) + (if has_file_meta { 13 } else { 0 })
+  let v5_len = if has_link_meta { 33 + otb.length() + odb.length() + osb.length() + oyb.length() } else { 0 }
+  let extra = (if has_img_meta { 16 + fb.length() } else { 0 }) + (if has_file_meta { 13 } else { 0 }) + v5_len
   let plain = Bytes::new(13 + tb.length() + sb.length() + ob.length() + extra)
   write_u32_le(plain, 0, tb.length())
   for i in 0..<tb.length() { plain[4 + i] = tb[i] }
@@ -689,13 +834,29 @@ fn seal_meta(
       plain[f_off] = ((if has_thumb { 1 } else { 0 }) | (if is_dir { 2 } else { 0 })).to_byte()
       write_u32_le(plain, f_off + 1, if file_count > 0 { file_count } else { 0 })
       write_u64_le(plain, f_off + 5, if file_bytes > 0L { file_bytes } else { 0L })
+      if has_link_meta {
+        let mut p = f_off + 13
+        plain[p] = (og_state & 255).to_byte(); p += 1
+        write_u64_le(plain, p, if og_fetched_at > 0L { og_fetched_at } else { 0L }); p += 8
+        write_u32_le(plain, p, if og_img_w > 0 { og_img_w } else { 0 }); p += 4
+        write_u32_le(plain, p, if og_img_h > 0 { og_img_h } else { 0 }); p += 4
+        write_u32_le(plain, p, otb.length()); p += 4
+        for i in 0..<otb.length() { plain[p + i] = otb[i] }; p += otb.length()
+        write_u32_le(plain, p, odb.length()); p += 4
+        for i in 0..<odb.length() { plain[p + i] = odb[i] }; p += odb.length()
+        write_u32_le(plain, p, osb.length()); p += 4
+        for i in 0..<osb.length() { plain[p + i] = osb[i] }; p += osb.length()
+        write_u32_le(plain, p, oyb.length()); p += 4
+        for i in 0..<oyb.length() { plain[p + i] = oyb[i] }
+      }
     }
   }
   seal_clip_data(world, key, "kitebar:meta:v1:\{id}".to_bytes(), plain)
 }
 
-/// Backward-compatible metadata reader: reads v1 (text+source), v2 (+ocr), v3 (+image meta), and v4 (+file meta).
-fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, String, Bool, Int, Int, Int, String, Bool, Int, Int64, Bool)] {
+/// Backward-compatible metadata reader: reads v1 (text+source), v2 (+ocr), v3 (+image meta),
+/// v4 (+file meta), and v5 (+link OG metadata).
+fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[ClipMeta] {
   let plain = match open_clip_data(key, "kitebar:meta:v1:\{id}".to_bytes(), sealed) {
     Ok(b) => b
     Err(_) => return None
@@ -714,9 +875,10 @@ fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, S
   }
   let text = if tlen > 0 { plain.slice(4, 4 + tlen).to_string() } else { "" }
   let source = if slen > 0 { plain.slice(8 + tlen, 8 + tlen + slen).to_string() } else { "" }
+  let base = empty_clip_meta(text, source)
   let tail = 8 + tlen + slen
   if tail == n {
-    return Some((text, source, "", false, 0, 0, 0, "", false, 0, 0L, false))
+    return Some(base)
   }
   if tail + 5 > n {
     return None
@@ -727,9 +889,11 @@ fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, S
     return None
   }
   let ocr = if olen > 0 { plain.slice(tail + 5, tail + 5 + olen).to_string() } else { "" }
+  let ocr_done = (flags & 1) != 0
+  let v2 = ClipMeta::{ ..base, ocr, ocr_done }
   let tail2 = tail + 5 + olen
   if tail2 == n {
-    return Some((text, source, ocr, (flags & 1) != 0, 0, 0, 0, "", false, 0, 0L, false))
+    return Some(v2)
   }
   if tail2 + 16 > n {
     return None
@@ -743,32 +907,67 @@ fn open_meta(key : Bytes, id : Int, sealed : Bytes) -> Option[(String, String, S
   }
   let tail3 = tail2 + 16 + flen
   let img_fmt = if flen > 0 { plain.slice(tail2 + 16, tail3).to_string() } else { "" }
-  let rw = if img_w > 0 { img_w } else { 0 }
-  let rh = if img_h > 0 { img_h } else { 0 }
-  let rb = if img_bytes > 0 { img_bytes } else { 0 }
-  if tail3 == n {
-    return Some((text, source, ocr, (flags & 1) != 0, rw, rh, rb, img_fmt, false, 0, 0L, false))
+  let v3 = ClipMeta::{
+    ..v2,
+    img_w: if img_w > 0 { img_w } else { 0 },
+    img_h: if img_h > 0 { img_h } else { 0 },
+    img_bytes: if img_bytes > 0 { img_bytes } else { 0 },
+    img_fmt,
   }
-  if tail3 + 13 != n {
+  if tail3 == n {
+    return Some(v3)
+  }
+  if tail3 + 13 > n {
     return None
   }
   let fflags = plain[tail3].to_int() & 255
   let fcount = read_u32_le(plain, tail3 + 1)
   let fbytes = read_u64_le(plain, tail3 + 5)
-  Some((
-    text,
-    source,
-    ocr,
-    (flags & 1) != 0,
-    rw,
-    rh,
-    rb,
-    img_fmt,
-    (fflags & 1) != 0,
-    if fcount > 0 { fcount } else { 0 },
-    if fbytes > 0L { fbytes } else { 0L },
-    (fflags & 2) != 0,
-  ))
+  let v4 = ClipMeta::{
+    ..v3,
+    has_thumb: (fflags & 1) != 0,
+    file_count: if fcount > 0 { fcount } else { 0 },
+    file_bytes: if fbytes > 0L { fbytes } else { 0L },
+    is_dir: (fflags & 2) != 0,
+  }
+  let tail4 = tail3 + 13
+  if tail4 == n {
+    return Some(v4)
+  }
+  if tail4 + 33 > n {
+    return None
+  }
+  let mut p = tail4
+  let og_state = plain[p].to_int() & 255; p += 1
+  let og_fetched_at = read_u64_le(plain, p); p += 8
+  let og_img_w = read_u32_le(plain, p); p += 4
+  let og_img_h = read_u32_le(plain, p); p += 4
+  let ot_len = read_u32_le(plain, p); p += 4
+  if ot_len < 0 || p + ot_len + 4 > n { return None }
+  let og_title = if ot_len > 0 { plain.slice(p, p + ot_len).to_string() } else { "" }
+  p += ot_len
+  let od_len = read_u32_le(plain, p); p += 4
+  if od_len < 0 || p + od_len + 4 > n { return None }
+  let og_desc = if od_len > 0 { plain.slice(p, p + od_len).to_string() } else { "" }
+  p += od_len
+  let os_len = read_u32_le(plain, p); p += 4
+  if os_len < 0 || p + os_len + 4 > n { return None }
+  let og_site = if os_len > 0 { plain.slice(p, p + os_len).to_string() } else { "" }
+  p += os_len
+  let oy_len = read_u32_le(plain, p); p += 4
+  if oy_len < 0 || p + oy_len != n { return None }
+  let og_type = if oy_len > 0 { plain.slice(p, p + oy_len).to_string() } else { "" }
+  Some(ClipMeta::{
+    ..v4,
+    og_state,
+    og_title,
+    og_desc,
+    og_site,
+    og_type,
+    og_img_w: if og_img_w > 0 { og_img_w } else { 0 },
+    og_img_h: if og_img_h > 0 { og_img_h } else { 0 },
+    og_fetched_at: if og_fetched_at > 0L { og_fetched_at } else { 0L },
+  })
 }
 
 fn drain_pending_deletes(world : World, db : sqlite::Db, data_root : String) -> Unit {
@@ -1184,27 +1383,35 @@ pub fn ClipStore::load_index(
             let kind = match st.column_text(3) { Ok(v) => v, Err(_) => "text" }
             let sealed = match st.column_blob(4) { Ok(v) => v, Err(_) => Bytes::new(0) }
             match open_meta(key, id, sealed) {
-              Some((text, source, ocr, ocr_done, img_w, img_h, img_bytes, img_fmt, has_thumb, file_count, file_bytes, is_dir)) => {
+              Some(m) => {
                 let is_file = kind == "file"
                 out.push(ClipRecord::{
                   id,
-                  text,
-                  source,
+                  text: m.text,
+                  source: m.source,
                   image: kind == "image",
                   file: is_file,
-                  has_thumb: kind == "image" || has_thumb,
+                  has_thumb: kind == "image" || m.has_thumb,
                   pinned: pinned_at > 0L,
                   copied_at,
                   pinned_at,
-                  ocr,
-                  ocr_done: ocr_done || kind != "image",
-                  img_w,
-                  img_h,
-                  img_bytes,
-                  img_fmt,
-                  file_count: if is_file && file_count <= 0 { count_non_empty_lines(text) } else { file_count },
-                  file_bytes,
-                  is_dir,
+                  ocr: m.ocr,
+                  ocr_done: m.ocr_done || kind != "image",
+                  img_w: m.img_w,
+                  img_h: m.img_h,
+                  img_bytes: m.img_bytes,
+                  img_fmt: m.img_fmt,
+                  file_count: if is_file && m.file_count <= 0 { count_non_empty_lines(m.text) } else { m.file_count },
+                  file_bytes: m.file_bytes,
+                  is_dir: m.is_dir,
+                  og_state: m.og_state,
+                  og_title: m.og_title,
+                  og_desc: m.og_desc,
+                  og_site: m.og_site,
+                  og_type: m.og_type,
+                  og_img_w: m.og_img_w,
+                  og_img_h: m.og_img_h,
+                  og_fetched_at: m.og_fetched_at,
                 })
               }
               None => ()
@@ -1264,6 +1471,11 @@ fn ClipStore::ingest_envelope_pinned(
     (0, 0L, false)
   }
   let new_has_thumb = cap.has_image || cap.thumb.length() > 0
+  let local_anchor_title = if kind == "link" {
+    extract_clipboard_anchor_title(parse_kbpf_html(cap.payload), cap.text)
+  } else {
+    ""
+  }
 
   // Check duplicate by keyed fingerprint (indexed via idx_clips_fp).
   let mut existing_id = 0
@@ -1287,23 +1499,28 @@ fn ClipStore::ingest_envelope_pinned(
 
   if existing_id > 0 {
     let next_pinned = if existing_pinned > 0L { existing_pinned } else { force_pinned_at }
-    let (prev_ocr, prev_ocr_done, prev_w, prev_h, prev_bytes, prev_fmt, prev_ht, prev_fc, prev_fb, prev_dir) = match open_meta(key, existing_id, existing_meta) {
-      Some((_, _, o, od, ow, oh, ob, ofmt, oht, ofc, ofb, odir)) => (o, od || !cap.has_image, ow, oh, ob, ofmt, oht, ofc, ofb, odir)
-      None => ("", !cap.has_image, 0, 0, 0, "", false, 0, 0L, false)
+    let prev = match open_meta(key, existing_id, existing_meta) {
+      Some(m) => m
+      None => ClipMeta::{ ..empty_clip_meta("", ""), ocr_done: !cap.has_image }
     }
-    let next_w = if img_w > 0 { img_w } else { prev_w }
-    let next_h = if img_h > 0 { img_h } else { prev_h }
-    let next_bytes = if img_bytes > 0 { img_bytes } else { prev_bytes }
-    let next_fmt = if img_fmt != "" { img_fmt } else { prev_fmt }
-    let next_ht = if cap.has_image { true } else { prev_ht }
-    let next_fc = if file_count > 0 { file_count } else { prev_fc }
-    let next_fb = if file_bytes > 0L { file_bytes } else { prev_fb }
-    let next_dir = if cap.is_file { is_dir } else { prev_dir }
+    let prev_ocr_done = prev.ocr_done || !cap.has_image
+    let next_w = if img_w > 0 { img_w } else { prev.img_w }
+    let next_h = if img_h > 0 { img_h } else { prev.img_h }
+    let next_bytes = if img_bytes > 0 { img_bytes } else { prev.img_bytes }
+    let next_fmt = if img_fmt != "" { img_fmt } else { prev.img_fmt }
+    let next_ht = if cap.has_image { true } else { prev.has_thumb }
+    let next_fc = if file_count > 0 { file_count } else { prev.file_count }
+    let next_fb = if file_bytes > 0L { file_bytes } else { prev.file_bytes }
+    let next_dir = if cap.is_file { is_dir } else { prev.is_dir }
+    let next_og_title = if prev.og_title != "" { prev.og_title } else { local_anchor_title }
     let sealed_m = match seal_meta(
       world, key, existing_id, cap.text, cap.source,
-      ocr=prev_ocr, ocr_done=prev_ocr_done,
+      ocr=prev.ocr, ocr_done=prev_ocr_done,
       img_w=next_w, img_h=next_h, img_bytes=next_bytes, img_fmt=next_fmt,
       has_thumb=next_ht, file_count=next_fc, file_bytes=next_fb, is_dir=next_dir,
+      og_state=prev.og_state, og_title=next_og_title, og_desc=prev.og_desc,
+      og_site=prev.og_site, og_type=prev.og_type,
+      og_img_w=prev.og_img_w, og_img_h=prev.og_img_h, og_fetched_at=prev.og_fetched_at,
     ) {
       Ok(b) => b
       Err(_) => return None
@@ -1340,7 +1557,7 @@ fn ClipStore::ingest_envelope_pinned(
         pinned: next_pinned > 0L,
         copied_at: now_sec,
         pinned_at: next_pinned,
-        ocr: prev_ocr,
+        ocr: prev.ocr,
         ocr_done: prev_ocr_done,
         img_w: next_w,
         img_h: next_h,
@@ -1349,6 +1566,14 @@ fn ClipStore::ingest_envelope_pinned(
         file_count: next_fc,
         file_bytes: next_fb,
         is_dir: next_dir,
+        og_state: prev.og_state,
+        og_title: next_og_title,
+        og_desc: prev.og_desc,
+        og_site: prev.og_site,
+        og_type: prev.og_type,
+        og_img_w: prev.og_img_w,
+        og_img_h: prev.og_img_h,
+        og_fetched_at: prev.og_fetched_at,
       })
     }
     return None
@@ -1414,6 +1639,7 @@ fn ClipStore::ingest_envelope_pinned(
     ocr="", ocr_done=init_ocr_done,
     img_w=img_w, img_h=img_h, img_bytes=img_bytes, img_fmt=img_fmt,
     has_thumb=new_has_thumb, file_count=file_count, file_bytes=file_bytes, is_dir=is_dir,
+    og_title=local_anchor_title,
   ) {
     Ok(b) => b
     Err(_) => {
@@ -1482,6 +1708,14 @@ fn ClipStore::ingest_envelope_pinned(
       file_count,
       file_bytes,
       is_dir,
+      og_state: 0,
+      og_title: local_anchor_title,
+      og_desc: "",
+      og_site: "",
+      og_type: "",
+      og_img_w: 0,
+      og_img_h: 0,
+      og_fetched_at: 0L,
     })
   } else {
     if payload_ext != "" { remove_ext_file(world, self.data_root, payload_ext) |> ignore }
@@ -1646,16 +1880,19 @@ pub fn ClipStore::save_ocr(self : ClipStore, world : World, id : Int, ocr_text :
   if !found {
     return false
   }
-  let (text, source, img_w, img_h, img_bytes, img_fmt, has_thumb, file_count, file_bytes, is_dir) = match open_meta(key, id, existing_meta) {
-    Some((t, s, _, _, w, h, bytes, fmt, ht, fc, fb, dr)) => (t, s, w, h, bytes, fmt, ht, fc, fb, dr)
+  let m = match open_meta(key, id, existing_meta) {
+    Some(meta) => meta
     None => return false
   }
   let clean_ocr = truncate_utf8(ocr_text.trim(), 4096)
   let resealed = match seal_meta(
-    world, key, id, text, source,
+    world, key, id, m.text, m.source,
     ocr=clean_ocr, ocr_done=true,
-    img_w=img_w, img_h=img_h, img_bytes=img_bytes, img_fmt=img_fmt,
-    has_thumb=has_thumb, file_count=file_count, file_bytes=file_bytes, is_dir=is_dir,
+    img_w=m.img_w, img_h=m.img_h, img_bytes=m.img_bytes, img_fmt=m.img_fmt,
+    has_thumb=m.has_thumb, file_count=m.file_count, file_bytes=m.file_bytes, is_dir=m.is_dir,
+    og_state=m.og_state, og_title=m.og_title, og_desc=m.og_desc,
+    og_site=m.og_site, og_type=m.og_type,
+    og_img_w=m.og_img_w, og_img_h=m.og_img_h, og_fetched_at=m.og_fetched_at,
   ) {
     Ok(b) => b
     Err(_) => return false
@@ -1709,12 +1946,15 @@ pub fn ClipStore::inspect_image_meta(self : ClipStore, world : World, id : Int) 
   }
   if found {
     match open_meta(key, id, existing_meta) {
-      Some((text, source, ocr, ocr_done, _, _, _, _, has_thumb, file_count, file_bytes, is_dir)) =>
+      Some(m) =>
         match seal_meta(
-          world, key, id, text, source,
-          ocr=ocr, ocr_done=ocr_done,
+          world, key, id, m.text, m.source,
+          ocr=m.ocr, ocr_done=m.ocr_done,
           img_w=img_w, img_h=img_h, img_bytes=img_bytes, img_fmt=img_fmt,
-          has_thumb=has_thumb, file_count=file_count, file_bytes=file_bytes, is_dir=is_dir,
+          has_thumb=m.has_thumb, file_count=m.file_count, file_bytes=m.file_bytes, is_dir=m.is_dir,
+          og_state=m.og_state, og_title=m.og_title, og_desc=m.og_desc,
+          og_site=m.og_site, og_type=m.og_type,
+          og_img_w=m.og_img_w, og_img_h=m.og_img_h, og_fetched_at=m.og_fetched_at,
         ) {
           Ok(resealed) =>
             db.transaction(fn(d : sqlite::Db) {
@@ -1730,6 +1970,302 @@ pub fn ClipStore::inspect_image_meta(self : ClipStore, world : World, id : Int) 
     }
   }
   Some((img_w, img_h, img_bytes, img_fmt))
+}
+
+/// Persist encrypted Open Graph metadata (inside `sealed_meta` v5) and optional cover thumbnail
+/// (reusing `clips.thumb_ext` so expiration, delete, clear, and orphan-sweeping apply automatically).
+pub fn ClipStore::save_link_og(
+  self : ClipStore,
+  world : World,
+  id : Int,
+  state : Int,
+  title : String,
+  desc : String,
+  site : String,
+  og_type : String,
+  og_img_w : Int,
+  og_img_h : Int,
+  cover_bytes : Bytes,
+  now_sec : Int64,
+) -> Option[ClipRecord] {
+  if id <= 0 {
+    return None
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return None
+  }
+  let key = match self.ensure_key(world) {
+    Some(k) => k
+    None => return None
+  }
+  let mut existing_meta = Bytes::new(0)
+  let mut old_thumb_ext = ""
+  let mut copied_at = 0L
+  let mut pinned_at = 0L
+  let mut kind = ""
+  let mut found = false
+  match db.prepare("SELECT copied_at, COALESCE(pinned_at, 0), kind, COALESCE(thumb_ext, ''), sealed_meta FROM clips WHERE id = ?1") {
+    Ok(st) => {
+      st.bind_int64(1, id.to_int64()) |> ignore
+      match st.step() {
+        Ok(sqlite::StepResult::Row) => {
+          found = true
+          copied_at = match st.column_int64(0) { Ok(v) => v, Err(_) => 0L }
+          pinned_at = match st.column_int64(1) { Ok(v) => v, Err(_) => 0L }
+          kind = match st.column_text(2) { Ok(v) => v, Err(_) => "" }
+          old_thumb_ext = match st.column_text(3) { Ok(v) => v, Err(_) => "" }
+          existing_meta = match st.column_blob(4) { Ok(v) => v, Err(_) => Bytes::new(0) }
+        }
+        _ => ()
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return None
+  }
+  if !found || kind != "link" {
+    return None
+  }
+  let m = match open_meta(key, id, existing_meta) {
+    Some(meta) => meta
+    None => return None
+  }
+  // Preserve a richer Layer-0 clipboard HTML anchor title if remote OG returned empty or generic site shell.
+  let keep_local = m.og_title != "" && (state == OG_STATE_GENERIC || state == OG_STATE_FAILED || state == OG_STATE_SKIPPED || title == "")
+  let final_title = if keep_local { m.og_title } else { truncate_utf8(title, 256) }
+  let final_state = if keep_local && (state == OG_STATE_GENERIC || state == OG_STATE_FAILED) {
+    OG_STATE_OK
+  } else {
+    state
+  }
+  let final_desc = truncate_utf8(desc, 512)
+  let final_site = truncate_utf8(site, 64)
+  let final_type = truncate_utf8(og_type, 32)
+
+  let mut new_thumb_ext = old_thumb_ext
+  let mut replaced_old_thumb = ""
+  let mut next_has_thumb = old_thumb_ext != ""
+  let mut final_w = og_img_w
+  let mut final_h = og_img_h
+  if cover_bytes.length() > 0 {
+    match random_hex_name(world, ".thumb.enc") {
+      Some(name) => {
+        match write_ext_blob(world, self.data_root, key, name, cover_bytes) {
+          Ok(_) => {
+            if old_thumb_ext != "" {
+              replaced_old_thumb = old_thumb_ext
+            }
+            new_thumb_ext = name
+            next_has_thumb = true
+          }
+          Err(_) => {
+            final_w = m.og_img_w
+            final_h = m.og_img_h
+          }
+        }
+      }
+      None => {
+        final_w = m.og_img_w
+        final_h = m.og_img_h
+      }
+    }
+  } else if final_state == OG_STATE_GENERIC || final_state == OG_STATE_SKIPPED {
+    if old_thumb_ext != "" {
+      replaced_old_thumb = old_thumb_ext
+    }
+    new_thumb_ext = ""
+    next_has_thumb = false
+    final_w = 0
+    final_h = 0
+  } else if next_has_thumb && final_w == 0 && final_h == 0 {
+    final_w = m.og_img_w
+    final_h = m.og_img_h
+  }
+
+  let resealed = match seal_meta(
+    world, key, id, m.text, m.source,
+    ocr=m.ocr, ocr_done=m.ocr_done,
+    img_w=m.img_w, img_h=m.img_h, img_bytes=m.img_bytes, img_fmt=m.img_fmt,
+    has_thumb=next_has_thumb, file_count=m.file_count, file_bytes=m.file_bytes, is_dir=m.is_dir,
+    og_state=final_state, og_title=final_title, og_desc=final_desc,
+    og_site=final_site, og_type=final_type,
+    og_img_w=final_w, og_img_h=final_h, og_fetched_at=now_sec,
+  ) {
+    Ok(b) => b
+    Err(_) => {
+      if new_thumb_ext != old_thumb_ext && new_thumb_ext != "" {
+        remove_ext_file(world, self.data_root, new_thumb_ext) |> ignore
+      }
+      return None
+    }
+  }
+
+  let tx = db.transaction(fn(d : sqlite::Db) {
+    if replaced_old_thumb != "" {
+      let ins = d.prepare("INSERT OR IGNORE INTO pending_deletes (rel_path, created_at) VALUES (?1, ?2)")?
+      ins.bind_text(1, replaced_old_thumb)?
+      ins.bind_int64(2, now_sec)?
+      let _ = ins.step()?
+      ins.finalize()?
+    }
+    let up = d.prepare("UPDATE clips SET thumb_ext = ?1, sealed_meta = ?2 WHERE id = ?3")?
+    if new_thumb_ext != "" { up.bind_text(1, new_thumb_ext)? } else { up.bind_null(1)? }
+    up.bind_blob(2, resealed)?
+    up.bind_int64(3, id.to_int64())?
+    let _ = up.step()?
+    up.finalize()
+  })
+  if tx.is_ok() {
+    if replaced_old_thumb != "" {
+      drain_pending_deletes(world, db, self.data_root)
+    }
+    Some(ClipRecord::{
+      id,
+      text: m.text,
+      source: m.source,
+      image: false,
+      file: false,
+      has_thumb: next_has_thumb,
+      pinned: pinned_at > 0L,
+      copied_at,
+      pinned_at,
+      ocr: m.ocr,
+      ocr_done: true,
+      img_w: m.img_w,
+      img_h: m.img_h,
+      img_bytes: m.img_bytes,
+      img_fmt: m.img_fmt,
+      file_count: m.file_count,
+      file_bytes: m.file_bytes,
+      is_dir: m.is_dir,
+      og_state: final_state,
+      og_title: final_title,
+      og_desc: final_desc,
+      og_site: final_site,
+      og_type: final_type,
+      og_img_w: final_w,
+      og_img_h: final_h,
+      og_fetched_at: now_sec,
+    })
+  } else {
+    if new_thumb_ext != old_thumb_ext && new_thumb_ext != "" {
+      remove_ext_file(world, self.data_root, new_thumb_ext) |> ignore
+    }
+    None
+  }
+}
+
+/// Look up an encrypted per-origin favicon (zero plaintext domains on disk; keyed by HMAC-SHA256).
+pub fn ClipStore::load_favicon(self : ClipStore, world : World, origin : String, now_sec : Int64) -> FaviconCache {
+  let clean = origin.trim()
+  if clean == "" {
+    return FaviconCache::Missing
+  }
+  if !self.db_file_exists(world) && self.db.is_none() {
+    return FaviconCache::Missing
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return FaviconCache::Missing
+  }
+  let key = match self.ensure_key(world) {
+    Some(k) => k
+    None => return FaviconCache::Missing
+  }
+  let fp = clip_fingerprint(key, ("fav:v1:" + clean).to_bytes())
+  let mut fetched_at = 0L
+  let mut status = 0
+  let mut dark_glyph = false
+  let mut sealed = Bytes::new(0)
+  let mut found = false
+  match db.prepare("SELECT fetched_at, status, dark_glyph, COALESCE(sealed_png, X'') FROM site_favicons WHERE origin_fp = ?1") {
+    Ok(st) => {
+      st.bind_blob(1, fp) |> ignore
+      match st.step() {
+        Ok(sqlite::StepResult::Row) => {
+          found = true
+          fetched_at = match st.column_int64(0) { Ok(v) => v, Err(_) => 0L }
+          status = match st.column_int64(1) { Ok(v) => v.to_int(), Err(_) => 0 }
+          dark_glyph = match st.column_int64(2) { Ok(v) => v != 0L, Err(_) => false }
+          sealed = match st.column_blob(3) { Ok(v) => v, Err(_) => Bytes::new(0) }
+        }
+        _ => ()
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return FaviconCache::Missing
+  }
+  if !found {
+    return FaviconCache::Missing
+  }
+  let age = if now_sec > fetched_at { now_sec - fetched_at } else { 0L }
+  if status == 1 && sealed.length() >= 40 {
+    if now_sec > 0L && age > FAVICON_OK_TTL_SECS {
+      return FaviconCache::Missing
+    }
+    let aad = ("kitebar:fav:v1:" + bytes_to_hex(fp)).to_bytes()
+    match open_clip_data(key, aad, sealed) {
+      Ok(png) if png.length() > 0 => return FaviconCache::Fresh(png, dark_glyph)
+      _ => return FaviconCache::Missing
+    }
+  }
+  if status == 2 {
+    if now_sec > 0L && age > FAVICON_FAIL_TTL_SECS {
+      return FaviconCache::Missing
+    }
+    return FaviconCache::Negative
+  }
+  FaviconCache::Missing
+}
+
+/// Persist an encrypted per-origin favicon (or negative-cache marker), capped at 1,000 origins.
+pub fn ClipStore::save_favicon(
+  self : ClipStore,
+  world : World,
+  origin : String,
+  ok : Bool,
+  png : Bytes,
+  dark_glyph : Bool,
+  now_sec : Int64,
+) -> Bool {
+  let clean = origin.trim()
+  if clean == "" {
+    return false
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return false
+  }
+  let key = match self.ensure_key(world) {
+    Some(k) => k
+    None => return false
+  }
+  let fp = clip_fingerprint(key, ("fav:v1:" + clean).to_bytes())
+  let status = if ok && png.length() > 0 { 1 } else { 2 }
+  let sealed = if status == 1 {
+    let aad = ("kitebar:fav:v1:" + bytes_to_hex(fp)).to_bytes()
+    match seal_clip_data(world, key, aad, png) {
+      Ok(b) => b
+      Err(_) => return false
+    }
+  } else {
+    Bytes::new(0)
+  }
+  db.transaction(fn(d : sqlite::Db) {
+    let st = d.prepare(
+      "INSERT INTO site_favicons (origin_fp, fetched_at, status, dark_glyph, sealed_png) VALUES (?1, ?2, ?3, ?4, ?5) " +
+      "ON CONFLICT(origin_fp) DO UPDATE SET fetched_at = excluded.fetched_at, status = excluded.status, dark_glyph = excluded.dark_glyph, sealed_png = excluded.sealed_png",
+    )?
+    st.bind_blob(1, fp)?
+    st.bind_int64(2, now_sec)?
+    st.bind_int64(3, status.to_int64())?
+    st.bind_int64(4, if dark_glyph { 1L } else { 0L })?
+    if status == 1 { st.bind_blob(5, sealed)? } else { st.bind_null(5)? }
+    let _ = st.step()?
+    st.finalize()?
+    d.exec("DELETE FROM site_favicons WHERE origin_fp NOT IN (SELECT origin_fp FROM site_favicons ORDER BY fetched_at DESC LIMIT 1000)")?
+    Ok(())
+  }).is_ok()
 }
 
 pub fn ClipStore::delete_clip(self : ClipStore, world : World, id : Int, now_sec : Int64) -> Bool {

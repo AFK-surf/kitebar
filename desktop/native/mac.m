@@ -1111,3 +1111,97 @@ int64_t kb_payload_image_dims(const unsigned char *payload, int n) {
     return packed;
   }
 }
+
+Blob *kb_normalize_image(const unsigned char *raw, int n, int max_px, int as_jpeg) {
+  @autoreleasepool {
+    if (!raw || n <= 0 || n > (4 << 20) || max_px < 16 || max_px > 1024) return NULL;
+    NSData *data = [NSData dataWithBytesNoCopy:(void *)raw length:(NSUInteger)n freeWhenDone:NO];
+    NSDictionary *opts = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)opts);
+    if (!src) return NULL;
+    size_t count = CGImageSourceGetCount(src);
+    if (!count) { CFRelease(src); return NULL; }
+    // For multi-resolution ICO files, pick the largest valid frame up to max_px (or largest overall).
+    size_t best_idx = 0;
+    long long best_score = -1;
+    long long bw = 0, bh = 0;
+    size_t scan_limit = count > 16 ? 16 : count;
+    for (size_t i = 0; i < scan_limit; ++i) {
+      NSDictionary *meta = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, i, NULL));
+      long long w = [meta[(__bridge NSString *)kCGImagePropertyPixelWidth] longLongValue];
+      long long h = [meta[(__bridge NSString *)kCGImagePropertyPixelHeight] longLongValue];
+      int orient = [meta[(__bridge NSString *)kCGImagePropertyOrientation] intValue];
+      if (orient >= 5 && orient <= 8) { long long t = w; w = h; h = t; }
+      if (w <= 0 || h <= 0 || w > KB_MAX_PIXELS / h) continue;
+      long long side = w > h ? w : h;
+      long long score = side <= max_px ? (1000000LL + side) : (1000000LL - side);
+      if (score > best_score) {
+        best_score = score;
+        best_idx = i;
+        bw = w;
+        bh = h;
+      }
+    }
+    if (best_score < 0 || bw <= 0 || bh <= 0) { CFRelease(src); return NULL; }
+    long long side = bw > bh ? bw : bh;
+    long long target_max = side > max_px ? max_px : side;
+    NSDictionary *scale = @{
+      (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+      (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(target_max),
+      (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+    };
+    CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, best_idx, (__bridge CFDictionaryRef)scale);
+    CFRelease(src);
+    if (!img) return NULL;
+    size_t ow = CGImageGetWidth(img);
+    size_t oh = CGImageGetHeight(img);
+    if (!ow || !oh || ow > (size_t)max_px + 1 || oh > (size_t)max_px + 1) {
+      CGImageRelease(img);
+      return NULL;
+    }
+    uint8_t flags = 0;
+    CGImageRef final_img = img;
+    CGImageRef flat_img = NULL;
+    if (!as_jpeg) {
+      CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+      unsigned char *rgba = calloc(ow * oh, 4);
+      CGContextRef ctx = rgba ? CGBitmapContextCreate(rgba, ow, oh, 8, ow * 4, cs,
+                                                      (CGBitmapInfo)kCGImageAlphaPremultipliedLast) : NULL;
+      CGColorSpaceRelease(cs);
+      if (ctx) {
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)ow, (CGFloat)oh), img);
+        flags = kb_detect_dark_glyph(rgba, ow * oh, 0, 1);
+        CGContextRelease(ctx);
+      }
+      free(rgba);
+    } else {
+      CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+      CGContextRef ctx = CGBitmapContextCreate(NULL, ow, oh, 8, 0, cs,
+                                               (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+      CGColorSpaceRelease(cs);
+      if (ctx) {
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)ow, (CGFloat)oh));
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)ow, (CGFloat)oh), img);
+        flat_img = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (flat_img) final_img = flat_img;
+      }
+    }
+    NSMutableData *out_data = [NSMutableData data];
+    CFStringRef uti = as_jpeg ? CFSTR("public.jpeg") : CFSTR("public.png");
+    CGImageDestinationRef sink = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out_data, uti, 1, NULL);
+    Blob *res = NULL;
+    if (sink) {
+      NSDictionary *enc_opts = as_jpeg ? @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.82} : nil;
+      CGImageDestinationAddImage(sink, final_img, (__bridge CFDictionaryRef)enc_opts);
+      if (CGImageDestinationFinalize(sink) && out_data.length > 0 && out_data.length <= KB_MAX_PREVIEW) {
+        res = kb_pack_normalized_image((uint32_t)ow, (uint32_t)oh, flags, out_data.bytes, out_data.length);
+      }
+      CFRelease(sink);
+    }
+    if (flat_img) CGImageRelease(flat_img);
+    CGImageRelease(img);
+    return res;
+  }
+}

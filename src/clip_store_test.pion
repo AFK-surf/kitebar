@@ -31,6 +31,8 @@ fn empty_clip_record() -> ClipRecord {
     copied_at: 0L, pinned_at: 0L, ocr: "", ocr_done: true,
     img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "",
     file_count: 0, file_bytes: 0L, is_dir: false,
+    og_state: 0, og_title: "", og_desc: "", og_site: "", og_type: "",
+    og_img_w: 0, og_img_h: 0, og_fetched_at: 0L,
   }
 }
 
@@ -307,8 +309,8 @@ test "persistent Kite UI: pins images, rejects stale paste tickets, and flushes 
   debug_assert(cmds.contains("load_clips:3m"), "startup loads clip index with default 3m retention")
 
   let records = [
-    ClipRecord::{ id: 10, text: "", source: "PinShot", image: true, file: false, has_thumb: true, pinned: false, copied_at: 1798460621L, pinned_at: 0L, ocr: "", ocr_done: false, img_w: 1920, img_h: 1080, img_bytes: 462848, img_fmt: "PNG", file_count: 0, file_bytes: 0L, is_dir: false },
-    ClipRecord::{ id: 11, text: "hello world", source: "记事本", image: false, file: false, has_thumb: false, pinned: false, copied_at: 100L, pinned_at: 0L, ocr: "", ocr_done: true, img_w: 0, img_h: 0, img_bytes: 0, img_fmt: "", file_count: 0, file_bytes: 0L, is_dir: false },
+    ClipRecord::{ ..empty_clip_record(), id: 10, source: "PinShot", image: true, has_thumb: true, copied_at: 1798460621L, ocr_done: false, img_w: 1920, img_h: 1080, img_bytes: 462848, img_fmt: "PNG" },
+    ClipRecord::{ ..empty_clip_record(), id: 11, text: "hello world", source: "记事本", copied_at: 100L },
   ]
   k.event(Ev::ClipsLoaded(encode_clip_records(records)))
   debug_assert(cmds.contains("stage_ocr:10"), "un-OCRd image clip queued automatically on load")
@@ -384,24 +386,20 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
       "clipboard history item number \{i} from daily coding workflow"
     }
     records.push(ClipRecord::{
+      ..empty_clip_record(),
       id,
       text,
       source: if is_img { "PinShot" } else { "VS Code" },
       image: is_img,
-      file: false,
       has_thumb: is_img,
       pinned: i == 0,
       copied_at: (1800000000 - i).to_int64(),
       pinned_at: if i == 0 { 1800000000L } else { 0L },
       ocr: if is_img { "发票代码 OCR_BENCH_9500" } else { "" },
-      ocr_done: true,
       img_w: if is_img { 1280 } else { 0 },
       img_h: if is_img { 720 } else { 0 },
       img_bytes: if is_img { 120000 } else { 0 },
       img_fmt: if is_img { "PNG" } else { "" },
-      file_count: 0,
-      file_bytes: 0L,
-      is_dir: false,
     })
   }
   let cat = clip_catalog_persistent(records, None)
@@ -420,24 +418,11 @@ test "clip_store benchmark: 10,000 unlimited entries browse, type filter, increm
 
   // 3. Incremental upsert of 1 new clip reuses 10,000 cached lowercased entries in O(1).
   let next_records = insert_clip_record(records, ClipRecord::{
+    ..empty_clip_record(),
     id: 10001,
     text: "freshly copied snippet",
     source: "Terminal",
-    image: false,
-    file: false,
-    has_thumb: false,
-    pinned: false,
     copied_at: 1800000001L,
-    pinned_at: 0L,
-    ocr: "",
-    ocr_done: true,
-    img_w: 0,
-    img_h: 0,
-    img_bytes: 0,
-    img_fmt: "",
-    file_count: 0,
-    file_bytes: 0L,
-    is_dir: false,
   })
   let t1 = hostapi::now()
   let cat2 = clip_catalog_persistent(next_records, Some(cat))

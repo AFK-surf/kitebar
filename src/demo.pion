@@ -214,7 +214,10 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
         calls.log.push("wait_update " + tag)
       Cmd::LoadClips(_) => emit(Ev::ClipsLoaded(""))
       Cmd::WatchClips | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) | Cmd::LoadClipImageMeta(_) | Cmd::DeleteStoredClip(_) |
-      Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::SaveClipOcr(_, _) => ()
+      Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::SaveClipOcr(_, _) |
+      Cmd::LoadClipFavicon(_) | Cmd::FetchLinkOg(_, _, _, _) |
+      Cmd::SaveLinkOg(_, _, _, _, _, _, _, _, _, _, _, _, _, _) => ()
+      Cmd::PrepareLinkOg(id, manual) => emit(Ev::LinkOgPrepared(id, "", manual, false))
       Cmd::StageClipOcr(id) => emit(Ev::ClipOcrStaged(id, 0))
       Cmd::RunClipOcr(id, _) => emit(Ev::ClipOcrDone(id, ""))
       Cmd::PreparePaste(req_id, clip_id, plain, paste) =>

@@ -39,6 +39,14 @@ pub enum Cmd {
   RunClipOcr(Int, Int)
   /// Persist encrypted OCR text into `kitebar.db` (`clip_id, ocr_text`).
   SaveClipOcr(Int, String)
+  /// Lazy-load & decrypt a cached per-origin favicon from `site_favicons` (`origin`).
+  LoadClipFavicon(String)
+  /// Storage worker: resolve full untruncated link URL and check favicon cache before OG fetch (`clip_id, manual`).
+  PrepareLinkOg(Int, Bool)
+  /// Dedicated OG worker: fetch Open Graph metadata, cover JPEG, and optional favicon PNG (`clip_id, url, manual, need_favicon`).
+  FetchLinkOg(Int, String, Bool, Bool)
+  /// Storage worker: persist encrypted OG metadata, cover thumbnail, and optional favicon (`clip_id, state, origin, title, desc, site, og_type, img_w, img_h, cover64, fav_tried, fav_ok, fav_png64, fav_dark`).
+  SaveLinkOg(Int, Int, String, String, String, String, String, Int, Int, String, Bool, Bool, String, Bool)
   /// Drain remaining captures and close `kitebar.db` cleanly before exit or auto-update restart.
   FlushClips
   LoadApps
@@ -76,6 +84,14 @@ pub enum Ev {
   ClipOcrDone(Int, String)
   /// Decrypted thumbnail PNG in base64 for `clip:<id>`.
   ClipThumb(Int, String)
+  /// Cached favicon lookup result: `(origin, status: 0=missing 1=fresh 2=negative, png64, dark_glyph)`.
+  ClipFavicon(String, Int, String, Bool)
+  /// Storage resolved full URL and favicon need for OG fetch: `(clip_id, url, manual, need_favicon)`.
+  LinkOgPrepared(Int, String, Bool, Bool)
+  /// OG worker completed fetch: `(clip_id, state, origin, title, desc, site, og_type, img_w, img_h, cover64, fav_tried, fav_ok, fav_png64, fav_dark)`.
+  LinkOgFetched(Int, Int, String, String, String, String, String, Int, Int, String, Bool, Bool, String, Bool)
+  /// Storage persisted updated OG metadata for a link clip (`encode_clip_records([rec])`).
+  ClipOgSaved(String)
   /// One-shot native restore ticket ready: `(req_id, ticket_id, plain, paste)`.
   PasteReady(Int, Int, Bool, Bool)
   /// Stored clip pin state updated: `(clip_id, pinned_at_or_0)`.
@@ -212,13 +228,37 @@ fn start_ocr_worker(s : Scope) -> ui::Worker[Cmd, Ev] {
   worker
 }
 
+/// Dedicated background worker for direct local Open Graph & favicon fetching so network IO never blocks UI or storage.
+fn start_og_worker(world : World, s : Scope) -> ui::Worker[Cmd, Ev] {
+  let (worker, ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  spawn(s, fn() -> Unit {
+    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) {
+      match cmd {
+        Cmd::FetchLinkOg(id, url, manual, need_favicon) => {
+          let r = fetch_link_og(world, url, manual, need_favicon)
+          let cover64 = if r.cover_bytes.length() > 0 { codec::base64(r.cover_bytes) } else { "" }
+          let fav64 = if r.favicon_png.length() > 0 { codec::base64(r.favicon_png) } else { "" }
+          emit(Ev::LinkOgFetched(
+            id, r.state, r.origin, r.title, r.desc, r.site, r.og_type,
+            r.img_w, r.img_h, cover64, r.favicon_tried, r.favicon_ok, fav64, r.favicon_dark_glyph,
+          ))
+        }
+        _ => ()
+      }
+    })
+  })
+  worker
+}
+
 fn is_storage_cmd(cmd : Cmd) -> Bool {
   match cmd {
     Cmd::LoadSettings | Cmd::SaveSettings(_) | Cmd::RecordUse(_, _, _, _) |
     Cmd::LoadClips(_) | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) | Cmd::LoadClipImageMeta(_) |
     Cmd::PreparePaste(_, _, _, _) | Cmd::SetClipPinned(_, _) | Cmd::DeleteStoredClip(_) |
     Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::StageClipOcr(_) |
-    Cmd::SaveClipOcr(_, _) | Cmd::FlushClips | Cmd::OpenClipImage(_) | Cmd::ResolveClipUrl(_) => true
+    Cmd::SaveClipOcr(_, _) | Cmd::LoadClipFavicon(_) | Cmd::PrepareLinkOg(_, _) |
+    Cmd::SaveLinkOg(_, _, _, _, _, _, _, _, _, _, _, _, _, _) |
+    Cmd::FlushClips | Cmd::OpenClipImage(_) | Cmd::ResolveClipUrl(_) => true
     _ => false
   }
 }
@@ -236,6 +276,7 @@ fn bind_workers(
   storage_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
   capture_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
   ocr_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
+  og_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
 ) -> Kite {
   let k = Kite::new(sys, fn(cmd : Cmd) {
     match cmd {
@@ -248,6 +289,11 @@ fn bind_workers(
         match ocr_worker {
           Some(ow) => ow.send(cmd) |> ignore
           None => worker.send(cmd) |> ignore
+        }
+      Cmd::FetchLinkOg(_, _, _, _) =>
+        match og_worker {
+          Some(gw) => gw.send(cmd) |> ignore
+          None => ()
         }
       Cmd::Wait(_, _) => timer.send(cmd) |> ignore
       Cmd::FetchUpdateFeed(_, _) => updater_worker.send(cmd) |> ignore
@@ -277,6 +323,10 @@ fn bind_workers(
   }
   match ocr_worker {
     Some(ow) => ow.bind(receive)
+    None => ()
+  }
+  match og_worker {
+    Some(gw) => gw.bind(receive)
     None => ()
   }
   updater_worker.bind(receive)
@@ -358,6 +408,46 @@ pub fn handle_storage(world : World, store : ClipStore, cmd : Cmd, emit : (Ev) -
       emit(Ev::ClipOcrStaged(id, token))
     }
     Cmd::SaveClipOcr(id, text) => store.save_ocr(world, id, text) |> ignore
+    Cmd::LoadClipFavicon(origin) => {
+      let now = updater_sys::wall_unix()
+      match store.load_favicon(world, origin, now) {
+        FaviconCache::Fresh(png, dark) => emit(Ev::ClipFavicon(origin, 1, codec::base64(png), dark))
+        FaviconCache::Negative => emit(Ev::ClipFavicon(origin, 2, "", false))
+        FaviconCache::Missing => emit(Ev::ClipFavicon(origin, 0, "", false))
+      }
+    }
+    Cmd::PrepareLinkOg(id, manual) => {
+      let url = match store.read_payload(world, id) {
+        Some((payload, _)) => desktop::decode_text_payload(payload).trim()
+        None => ""
+      }
+      let origin = link_origin_of(url)
+      let mut need_fav = origin != ""
+      if need_fav {
+        let now = updater_sys::wall_unix()
+        match store.load_favicon(world, origin, now) {
+          FaviconCache::Fresh(png, dark) => {
+            emit(Ev::ClipFavicon(origin, 1, codec::base64(png), dark))
+            need_fav = false
+          }
+          FaviconCache::Negative => need_fav = manual
+          FaviconCache::Missing => ()
+        }
+      }
+      emit(Ev::LinkOgPrepared(id, url, manual, need_fav))
+    }
+    Cmd::SaveLinkOg(id, state, origin, title, desc, site, og_type, img_w, img_h, cover64, fav_tried, fav_ok, fav_png64, fav_dark) => {
+      let now = updater_sys::wall_unix()
+      if fav_tried && origin != "" {
+        let fpng = if fav_ok && fav_png64 != "" { codec::from_base64(fav_png64) } else { Bytes::new(0) }
+        store.save_favicon(world, origin, fav_ok, fpng, fav_dark, now) |> ignore
+      }
+      let cover = if cover64 != "" { codec::from_base64(cover64) } else { Bytes::new(0) }
+      match store.save_link_og(world, id, state, title, desc, site, og_type, img_w, img_h, cover, now) {
+        Some(rec) => emit(Ev::ClipOgSaved(encode_clip_records([rec])))
+        None => ()
+      }
+    }
     Cmd::OpenClipImage(id) => {
       let ok = match store.read_payload(world, id) {
         Some((payload, thumb)) => desktop::open_clip_payload(id, payload, thumb)
