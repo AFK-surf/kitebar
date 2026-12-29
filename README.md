@@ -6,7 +6,7 @@
 
 从 [GitHub Releases](https://github.com/AFK-surf/kitebar/releases) 下载对应平台安装包。可在“设置”中开启“登录时自动启动”。
 
-- **Windows 10 / 11（x64）** 解压 `Kitebar-*-x64-win.zip`（或开发构建 `Kitebar-Windows-x64.zip`），打开 `Kitebar.exe`。单击系统托盘图标可打开启动器，右键可进入设置、检查更新或退出。
+- **Windows 10 / 11（x64）** 运行 `Kitebar-Setup-*-x64-win.exe`（或开发构建 `Kitebar-Setup-Windows-x64.exe`）完成一键安装并自动启动（默认安装到 `%LOCALAPPDATA%\Programs\Kitebar`，正式版经 Certum 代码签名）。单击系统托盘图标可打开启动器，右键可进入设置、检查更新或退出。卸载使用 `Uninstall-Kitebar.exe`，会保留 `%LOCALAPPDATA%\surf.afk.kitebar` 中的个人设置与剪贴板历史，且仅删除 Kitebar 自身文件，不会误删安装目录内的其他文件或目录。
 - **Mac（Apple 芯片，macOS 15 或更高版本）** 解压 `Kitebar-*-arm64-mac.zip`（或开发构建 `Kitebar-macOS-arm64.zip`），将 `Kitebar.app` 拖入“应用程序”后打开。正式版经 Developer ID 签名与 Apple 公证。点击菜单栏的 Kitebar 图标可打开菜单。
 
 启动后会显示固定大小的搜索面板（750 × 475 逻辑像素）。点击面板外部即可收起，Kitebar 会继续在后台运行。下表前两项是默认全局快捷键，可在设置中修改。重复按同一组快捷键可收起对应页面，按另一组可切换页面。
@@ -62,7 +62,7 @@ Kitebar 会自动跳过带有系统隐私标记的内容（Windows `ExcludeClipb
 Kitebar 通过 GitHub Releases 静态清单提供自动更新，不依赖自建服务器：
 
 - **Ed25519 签名与防降级校验**：每次更新检查均使用内置公钥验证清单的 Ed25519 签名、平台标识（`macos-arm64` / `windows-x64`）、单调递增构建号与产物 SHA-256 校验和，拒绝未签名、被篡改、跨平台或降级清单。
-- **静默下载与原子替换**：默认在后台静默下载新版本，绝不在工作过程中强行重启；可在“设置 → 自动更新”中随时点击“重启并更新”或关闭自动下载。若新版本启动健康检查未通过，内置更新助手会自动回滚至上一可用版本并隔离异常构建。
+- **静默下载与安全更新**：默认在后台静默下载新版本，绝不在工作过程中强行重启；可在“设置 → 自动更新”中随时点击“重启并更新”或关闭自动下载。macOS 通过内置更新助手执行原子替换，并在启动健康检查失败时自动回滚与隔离异常构建；Windows 通过经签名的单文件安装程序先暂存并备份原有受管文件、逐项校验归属与锁定后再覆盖写入（写入失败自动恢复备份）。
 
 ## 开源许可
 

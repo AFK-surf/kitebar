@@ -174,6 +174,12 @@ pub fn update_error_label(raw : String) -> String {
   if raw.contains("not signed") || raw.contains("signature") || raw.contains("Signature") || raw.contains("untrusted") {
     return "更新清单签名校验失败"
   }
+  if raw.contains("updater helper missing") || raw.contains("cannot copy updater helper") || raw.contains("cannot install updater helper") {
+    return "缺少更新组件，请重新下载完整安装包安装"
+  }
+  if raw.contains("the installer did not start") {
+    return "更新安装程序启动失败，请重新下载安装包"
+  }
   if raw.contains("kind mismatch") {
     return "更新包平台不匹配"
   }
