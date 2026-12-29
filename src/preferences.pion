@@ -372,6 +372,23 @@ fn settings_history(group : view::View, k : Kite) -> Unit {
       }
     })
   })
+  group.box(fn(line : view::View) { line.height(1.0).ground(fn() { pal().line }) })
+  group.box(fn(og : view::View) {
+    og.row(true).rigid().padding((0.0, 7.0, 0.0, 7.0)).gap(12.0).align_items(view::Along::Start)
+    og.box(fn(text : view::View) {
+      text.fill().min_width(0.0).gap(4.0)
+      text.box(fn(t : view::View) {
+        t.words("链接预览", look=look(13.0)).ink(fn() { pal().ink })
+      })
+      text.box(fn(t : view::View) {
+        t.words("本机直连获取网页标题、封面与站点图标，自动跳过内网及敏感参数链接。",
+          look=view::WordsLook::of(12.0, wrap=true, line=16.0)).ink(fn() { pal().faint })
+      })
+    })
+    switch(og, "链接预览", fn() { k.settings.get().link_preview }, fn() {
+      k.toggle_link_preview()
+    })
+  })
 }
 
 fn settings_links(group : view::View, k : Kite) -> Unit {

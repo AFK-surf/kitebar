@@ -12,6 +12,7 @@ fn windows_pages() -> Array[String] {
     "01-suggestions", "03-link", "05-clips", "06-new-link",
     "10-windows-simulated-keys", "11-windows-simulated-actions",
     "15-favorites", "16-vsc", "17-clip-color", "18-clip-types", "19-action-filter", "20-links", "21-color-actions",
+    "22-clip-link-og", "23-clip-link-og-generic",
   ]
 }
 
