@@ -45,7 +45,7 @@ class ReleaseProbes(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.scratch = Path(folder.name)
         self.target = "windows-x64"
-        self.file = "Kitebar-0.1.14-1014-x64-win.zip"
+        self.file = "Kitebar-Setup-0.1.14-1014-x64-win.exe"
         self.expected = {"build": 1014, "version": "0.1.14", "size": 17, "sha256": "ab" * 32,
                          "file": f"{self.target}-1014-{self.file}"}
         self.path = "/latest-windows-x64.json"

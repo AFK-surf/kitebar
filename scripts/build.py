@@ -538,8 +538,13 @@ def verify_updater_sign_roundtrip(helper, windows):
     with tempfile.TemporaryDirectory(dir=OUT) as temp:
         def sign(name, expires):
             payload = Path(temp) / f"{name}-payload.json"
+            sample_file = (
+                "Kitebar-Setup-9.8.7-9008007-x64-win.exe"
+                if windows
+                else f"Kitebar-9.8.7-9008007-{kind}.zip"
+            )
             payload.write_text(json.dumps({
-                "kind": kind, "version": "9.8.7", "build": 9008007, "file": f"Kitebar-9.8.7-9008007-{kind}.zip",
+                "kind": kind, "version": "9.8.7", "build": 9008007, "file": sample_file,
                 "sha256": "ab" * 32, "size": 4096, "expires": expires,
                 "notes_url": "https://github.com/AFK-surf/kitebar/releases/tag/v9.8.7"}), encoding="utf-8")
             feed = Path(temp) / f"{name}.json"
@@ -624,6 +629,8 @@ def main():
                         help="run the Invar audit, Pion tests and updater signing round trip before packaging")
     parser.add_argument("--release-windows", action="store_true",
                         help="use hosted VS+ccache setup on Windows without running shots/smoke")
+    parser.add_argument("--stage-win-only", action="store_true",
+                        help="stage out/windows/ (with Uninstall-Kitebar.exe) without building Setup.exe")
     parser.add_argument("--release-tools", type=Path, metavar="PION_NATIVE",
                         help="build only the publisher and manifest helper (macOS)")
     parser.add_argument("--version", default=os.environ.get("KITEBAR_VERSION", "0.1.0"),
@@ -634,6 +641,7 @@ def main():
     ci = parsed.ci
     run_tests = parsed.test
     release_windows = parsed.release_windows
+    stage_win_only = parsed.stage_win_only
     version = parsed.version.strip()
     build = parsed.build
     if not version or any(ch.isspace() for ch in version):
@@ -703,8 +711,8 @@ def main():
             shutil.rmtree(bundle)
         exe = bundle / ("Kitebar.exe" if windows else "Contents/MacOS/Kitebar")
         exe.parent.mkdir(parents=True)
-        # Keep the Windows helper basename so a portable upgrade replaces the existing file.
-        helper = bundle / ("invar-updater.exe" if windows else "Contents/Helpers/kitebar-updater")
+        # Use product-specific helper name on Windows so shared directories never collide with other apps.
+        helper = bundle / ("kitebar-updater.exe" if windows else "Contents/Helpers/kitebar-updater")
         helper.parent.mkdir(parents=True, exist_ok=True)
         if windows:
             temporary_windows_build_env(stack, build, version)
@@ -724,14 +732,31 @@ def main():
         if ccache:
             run(ccache, "--show-stats", env=env)
         if windows:
+            import win_installer
+
             verify_windows(exe, build, version)
             (bundle / ".invar-build-id").write_text(f"{build}\n", encoding="utf-8")
-            licenses(home, invar, bundle / "Licenses")
-            archive_name = os.environ.get("KITEBAR_ARCHIVE_NAME", "Kitebar-Windows-x64.zip")
-            archive_stem = archive_name[:-4] if archive_name.endswith(".zip") else archive_name
-            archive_path = OUT / f"{archive_stem}.zip"
-            write_archive(archive_path, bundle, keep_parent=False)
-            verify_windows_zip(archive_path, build)
+            licenses(home, invar, bundle / "Licenses" / "Kitebar")
+            icon = ROOT / "packaging" / "windows" / "Kitebar.ico"
+            if stage_win_only:
+                win_installer.generate_uninstaller(bundle, version, icon=icon)
+                win_installer.verify_stage_dir(bundle, require_uninstaller=True)
+                return
+            makensis = None
+            try:
+                makensis = win_installer.find_makensis()
+            except SystemExit:
+                if ci:
+                    raise
+                print("WARNING: makensis not found; skipping NSIS Setup.exe packaging.", flush=True)
+            if makensis is not None:
+                win_installer.generate_uninstaller(bundle, version, makensis=makensis, icon=icon)
+                default_name = win_installer.ci_installer_name() if ci else win_installer.release_installer_name(version, build)
+                installer_name = os.environ.get("KITEBAR_ARCHIVE_NAME", default_name)
+                if not installer_name.endswith(".exe"):
+                    installer_name = default_name
+                installer_path = OUT / installer_name
+                win_installer.build_setup_exe(bundle, installer_path, version, build=build, makensis=makensis, icon=icon)
         else:
             licenses(home, invar, bundle / "Contents/Resources/Licenses")
             mac_env = dict(os.environ, KITEBAR_VERSION=version, KITEBAR_BUILD=str(build))
@@ -740,21 +765,25 @@ def main():
             write_archive(OUT / archive_name, bundle, keep_parent=True)
         if ci:
             if windows:
-                # Both smoke and the later hosted hotkey test use this extraction.
-                check = OUT / "launcher-test"
-                check.mkdir()
-                shutil.unpack_archive(OUT / "Kitebar-Windows-x64.zip", check)
-                verify_updater_helper(check / "invar-updater.exe")
-                if (check / ".invar-build-id").read_text(encoding="utf-8").strip() != str(build):
-                    raise SystemExit("Extracted .invar-build-id mismatch")
-                app = check / "Kitebar.exe"
+                import win_installer
+
+                installer_path = OUT / win_installer.ci_installer_name()
+                # E2E silent install (quoted /D=<dir with spaces>), smoke, upgrade, and safe uninstall.
+                win_installer.verify_installer_e2e(
+                    installer_path,
+                    build,
+                    expected_version=version,
+                    stage_dir=bundle,
+                    keep_installed_dir=OUT / "launcher-test",
+                    smoke_fn=lambda installed_exe: smoke(installed_exe, True),
+                )
             else:
                 check = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))) / "unpacked"
                 run("ditto", "-x", "-k", OUT / "Kitebar-macOS-arm64.zip", check)
                 run("codesign", "--verify", "--deep", "--strict", check / "Kitebar.app")
                 verify_updater_helper(check / "Kitebar.app/Contents/Helpers/kitebar-updater")
                 app = check / "Kitebar.app/Contents/MacOS/Kitebar"
-            smoke(app, windows)
+                smoke(app, windows)
 
 
 if __name__ == "__main__":

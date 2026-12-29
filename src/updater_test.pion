@@ -601,3 +601,27 @@ test "open_updates switches in-place without re-summoning when the panel is alre
   debug_assert(!screen_work_area_differs((0.0, 0.0, 2560.0, 1400.0), (0.0, 0.0, 0.0, 0.0)), "empty cursor bounds ignored")
   w.close()
 }
+
+let test_signed_win_exe_feed : String = "{\"file\":\"windows-x64-1016-Kitebar-Setup-0.1.16-1016-x64-win.exe\",\"notes_url\":\"https://github.com/AFK-surf/kitebar/releases/tag/v0.1.16\",\"sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"signed\":{\"key\":\"21fe31dfa154a261\",\"release\":\"eyJidWlsZCI6MTAxNiwiY2hhbm5lbCI6InN0YWJsZSIsImZpbGUiOiJ3aW5kb3dzLXg2NC0xMDE2LUtpdGViYXItU2V0dXAtMC4xLjE2LTEwMTYteDY0LXdpbi5leGUiLCJraW5kIjoid2luZG93cy14NjQiLCJub3Rlc191cmwiOiJodHRwczovL2dpdGh1Yi5jb20vQUZLLXN1cmYva2l0ZWJhci9yZWxlYXNlcy90YWcvdjAuMS4xNiIsInNoYTI1NiI6ImNjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2MiLCJzaXplIjo1NzMwOTc2LCJ2ZXJzaW9uIjoiMC4xLjE2In0=\",\"signature\":\"QvSABGP7BgU4JGb+40QOiP0e4dB8OhBToYsdfYZYVGT9oxD4S/c79VIYxNNqMuPyAcbUiVZXVb1g90bUimHnBw==\"},\"size\":5730976,\"version\":\"0.1.16\",\"versionCode\":1016}"
+
+test "update_error_label maps missing helper and installer failures to Chinese" {
+  debug_assert(update_error_label("updater helper missing") == "缺少更新组件，请重新下载完整安装包安装", "missing helper Chinese guidance")
+  debug_assert(update_error_label("cannot copy updater helper (2)") == "缺少更新组件，请重新下载完整安装包安装", "cannot copy helper Chinese guidance")
+  debug_assert(update_error_label("cannot install updater helper (5)") == "缺少更新组件，请重新下载完整安装包安装", "cannot install helper Chinese guidance")
+  debug_assert(update_error_label("the installer did not start (2)") == "更新安装程序启动失败，请重新下载安装包", "installer launch failure Chinese guidance")
+}
+
+test "updater verifies signed Windows Setup.exe stable manifest and resolves download URL" {
+  match verify_kitebar_feed(test_signed_win_exe_feed, 1002, false, pubkeys=[test_pubkey_b64]) {
+    Ok(Some(u)) => {
+      debug_assert(u.version == "0.1.16" && u.build == 1016, "signed exe version and build")
+      debug_assert(u.file == "windows-x64-1016-Kitebar-Setup-0.1.16-1016-x64-win.exe", "signed exe filename")
+      debug_assert(u.file.ends_with("-1016-x64-win.exe"), "signed exe build suffix")
+      debug_assert(u.url == "https://github.com/AFK-surf/kitebar/releases/download/latest-stable/windows-x64-1016-Kitebar-Setup-0.1.16-1016-x64-win.exe", "signed exe download URL")
+      debug_assert(u.size == 5730976L, "signed exe size")
+      debug_assert(u.sha256 == "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "signed exe sha256")
+    }
+    Ok(None) => debug_assert(false, "expected available signed exe update")
+    Err(e) => debug_assert(false, "expected valid signed exe feed, got: \{e}")
+  }
+}
