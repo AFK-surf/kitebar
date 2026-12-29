@@ -793,11 +793,14 @@ fn link_og_preview(
       })
     })
   }
-  preview.scroll_column(fn(content : view::View) {
-    content.padding((16.0, if link_preview && og_state == OG_STATE_SKIPPED { 10.0 } else { 16.0 }, 16.0, 16.0))
-    content.box(fn(w : view::View) {
-      w.words_runs([text::span(url, mono=true)], look=view::WordsLook::of(12.0, line=16.5))
-        .ink(fn() { pal().ink })
+  preview.box(fn(url_wrap : view::View) {
+    url_wrap.fill().clips(true)
+    url_wrap.scroll_column(fn(content : view::View) {
+      content.padding((16.0, if link_preview && og_state == OG_STATE_SKIPPED { 10.0 } else { 16.0 }, 16.0, 16.0))
+      content.box(fn(w : view::View) {
+        w.words_runs([text::span(url, mono=true)], look=view::WordsLook::of(12.0, line=16.5))
+          .ink(fn() { pal().ink })
+      })
     })
   })
 }
