@@ -213,9 +213,16 @@ pub struct Kite {
   og_queue : signals::Ref[Array[(Int, Bool)]]
   og_busy : signals::Ref[Bool]
   og_inflight : signals::Ref[Int]
-  /// Per-origin favicon lookup deduplication and bounded LRU (separate from large clip thumbs).
+  og_revalidated_at : signals::Ref[Map[Int, Int64]]
+  /// Sequential standalone favicon fetch/SWR queue for quick links and stale origins.
+  favicon_queue : signals::Ref[Array[String]]
+  favicon_busy : signals::Ref[Bool]
+  favicon_inflight : signals::Ref[String]
+  /// Per-origin favicon lookup deduplication, timestamps for in-memory SWR, and bounded LRU.
   favicons_asked : signals::Ref[Array[String]]
   favicon_keys : signals::Ref[Array[String]]
+  favicons_fetched_at : signals::Ref[Map[String, Int64]]
+  favicons_revalidated_at : signals::Ref[Map[String, Int64]]
   favicons_dark_origins : signals::Signal[Array[String]]
   favicons_ver : signals::Signal[Int]
   /// Pre-v3 image clip IDs already queried for lazy metadata backfill this session.
@@ -279,7 +286,7 @@ fn secondary_catalogs(
   let settings_pinned = signals::computed_by(fn(_old) { settings.get().pinned_clips }, same=fn(a, b) { a == b })
   let settings_link_preview = signals::computed_by(fn(_old) { settings.get().link_preview }, same=fn(a, b) { a == b })
   let links = signals::computed_by(
-    fn(_old) { link_catalog(settings_links.get(), link_type.get()) },
+    fn(_old) { link_catalog(settings_links.get(), link_type.get(), link_preview=settings_link_preview.get()) },
     same=fn(_a, _b) { false },
   )
   let clip_index = signals::computed_by(
@@ -521,8 +528,14 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     og_queue: signals::ref_new([]),
     og_busy: signals::ref_new(false),
     og_inflight: signals::ref_new(0),
+    og_revalidated_at: signals::ref_new(Map::new()),
+    favicon_queue: signals::ref_new([]),
+    favicon_busy: signals::ref_new(false),
+    favicon_inflight: signals::ref_new(""),
     favicons_asked: signals::ref_new([]),
     favicon_keys: signals::ref_new([]),
+    favicons_fetched_at: signals::ref_new(Map::new()),
+    favicons_revalidated_at: signals::ref_new(Map::new()),
     favicons_dark_origins: signals::signal_by([], same=fn(a, b) { a == b }),
     favicons_ver: signals::signal(0),
     meta_asked: signals::ref_new([]),
@@ -839,7 +852,7 @@ fn make_catalog(apps : Array[(String, String)], s : Settings, mac : Bool, home :
     let keys : Array[String] = if l.trigger != "" { [l.trigger] } else { [] }
     let host = host_of(l.url)
     items.push(engine::item(id, l.name, host, "link", keys, count, last))
-    rows.push(link_row(l, host))
+    rows.push(link_row(l, host, link_preview=s.link_preview))
   }
 
   // Registration order breaks ties for unused entries. Start with familiar
@@ -1055,14 +1068,14 @@ pub fn link_typed(s : Settings, q : String) -> Option[(Link, String)] {
   None
 }
 
-fn go_row(l : Link, words : String) -> Row {
+fn go_row(l : Link, words : String, link_preview~ : Bool = true) -> Row {
   Row::{
     id: "go:" + l.id,
     title: if words == "" { l.name } else { words },
     subtitle: if words == "" { "输入要搜索的内容" } else { l.name },
     kind: "link",
     icon: "search",
-    image: "",
+    image: quicklink_favicon_key(l.url, link_preview),
     tag: "搜索",
     hint: l.trigger,
   }
@@ -1204,7 +1217,7 @@ fn search_rows(c : Catalog, s : Settings, q : String, home : String, format_unix
   }
   let skip = match link_typed(s, q) {
     Some((l, words)) => {
-      out.push(go_row(l, words))
+      out.push(go_row(l, words, link_preview=s.link_preview))
       "link:" + l.id
     }
     None => ""
@@ -1353,7 +1366,11 @@ fn clip_catalog_persistent(
           if r.og_site != "" { kw.push(r.og_site) }
           let og_has_title = link_preview && r.og_title != "" && r.og_state != OG_STATE_GENERIC
           let ltitle = if og_has_title { r.og_title } else { link_compact_url(r.text) }
-          let origin = if link_preview { link_origin_of(r.text) } else { "" }
+          let can_fav = link_preview && (
+            (r.og_state != OG_STATE_SKIPPED && classify_link_url(r.text) == LinkFetchPolicy::Allow) ||
+            ((r.og_state == OG_STATE_OK || r.og_state == OG_STATE_GENERIC) && classify_link_url(r.text) != LinkFetchPolicy::BlockUnsafe)
+          )
+          let origin = if can_fav { link_origin_of(r.text) } else { "" }
           let fav_key = if origin != "" { "fav:" + origin } else { "" }
           (ltitle, "link", fav_key, kw)
         } else {
@@ -1820,7 +1837,7 @@ fn Kite::set_favicon_dark_origin(self : Kite, origin : String, dark_glyph : Bool
   }
 }
 
-fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bool) -> Unit {
+fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bool, fetched_at~ : Int64 = 0L) -> Unit {
   if origin == "" || png.length() == 0 {
     return
   }
@@ -1829,10 +1846,19 @@ fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bo
   let kept = remove_word(self.favicon_keys.v, key)
   kept.push(key)
   while kept.length() > favicons_cap {
-    ui::forget_image(kept[0])
+    let evicted = kept[0]
+    ui::forget_image(evicted)
+    if evicted.starts_with("fav:") {
+      let ev_orig = evicted.slice(4, evicted.length())
+      self.favicons_asked.v = remove_word(self.favicons_asked.v, ev_orig)
+      self.favicons_fetched_at.v.remove(ev_orig)
+    }
     kept.remove(0) |> ignore
   }
   self.favicon_keys.v = kept
+  if fetched_at > 0L {
+    self.favicons_fetched_at.v.set(origin, fetched_at)
+  }
   self.set_favicon_dark_origin(origin, dark_glyph)
   self.favicons_ver.set(self.favicons_ver.get() + 1)
 }
@@ -1841,11 +1867,20 @@ pub fn Kite::want_favicon(self : Kite, origin : String) -> Unit {
   if !self.sys.persistent_clips || origin == "" {
     return
   }
+  if !signals::untracked(fn() { self.settings.get().link_preview }) {
+    return
+  }
   let key = "fav:" + origin
   if ui::has_image(key) {
     let kept = remove_word(self.favicon_keys.v, key)
     kept.push(key)
     self.favicon_keys.v = kept
+    let now = (self.sys.now_unix)()
+    match self.favicons_fetched_at.v.get(origin) {
+      Some(ts) if now > 0L && ts > 0L && now - ts > FAVICON_FRESH_TTL_SECS =>
+        self.enqueue_site_favicon(origin)
+      _ => ()
+    }
     return
   }
   if self.favicons_asked.v.contains(origin) {
@@ -1853,6 +1888,56 @@ pub fn Kite::want_favicon(self : Kite, origin : String) -> Unit {
   }
   self.favicons_asked.v.push(origin)
   (self.send)(Cmd::LoadClipFavicon(origin))
+}
+
+pub fn Kite::enqueue_site_favicon(self : Kite, origin : String, front~ : Bool = false, force~ : Bool = false) -> Unit {
+  if !self.sys.persistent_clips || origin == "" {
+    return
+  }
+  if !force && !signals::untracked(fn() { self.settings.get().link_preview }) {
+    return
+  }
+  if !force && self.favicon_inflight.v == origin {
+    return
+  }
+  if !force {
+    let now = (self.sys.now_unix)()
+    match self.favicons_revalidated_at.v.get(origin) {
+      Some(at) if now <= 0L || (now - at < FAVICON_FAIL_TTL_SECS) => return
+      _ => ()
+    }
+  }
+  let next : Array[String] = []
+  if front {
+    next.push(origin)
+    for o in self.favicon_queue.v {
+      if o != origin { next.push(o) }
+    }
+    self.favicon_queue.v = next
+  } else {
+    if !self.favicon_queue.v.contains(origin) {
+      self.favicon_queue.v.push(origin)
+    }
+  }
+  self.pump_site_favicon()
+}
+
+fn Kite::pump_site_favicon(self : Kite) -> Unit {
+  if !self.sys.persistent_clips || self.favicon_busy.v {
+    return
+  }
+  while self.favicon_queue.v.length() > 0 {
+    let origin = self.favicon_queue.v[0]
+    self.favicon_queue.v.remove(0) |> ignore
+    if !signals::untracked(fn() { self.settings.get().link_preview }) {
+      continue
+    }
+    self.favicons_revalidated_at.v.set(origin, (self.sys.now_unix)())
+    self.favicon_busy.v = true
+    self.favicon_inflight.v = origin
+    (self.send)(Cmd::FetchSiteFavicon(origin))
+    return
+  }
 }
 
 pub fn Kite::favicon_is_dark_glyph(self : Kite, origin : String) -> Bool {
@@ -2438,6 +2523,13 @@ pub fn Kite::enqueue_link_og(self : Kite, id : Int, front~ : Bool = false, manua
   if !manual && !signals::untracked(fn() { self.settings.get().link_preview }) {
     return
   }
+  if !manual {
+    let now = (self.sys.now_unix)()
+    match self.og_revalidated_at.v.get(id) {
+      Some(at) if now <= 0L || (now - at < OG_FAIL_RETRY_SECS) => return
+      _ => ()
+    }
+  }
   let next : Array[(Int, Bool)] = []
   if front {
     next.push((id, manual))
@@ -2465,9 +2557,20 @@ fn Kite::enqueue_recent_link_ogs(self : Kite, cap : Int) -> Unit {
   if !self.sys.persistent_clips || !signals::untracked(fn() { self.settings.get().link_preview }) {
     return
   }
+  let now = (self.sys.now_unix)()
+  let recs = signals::untracked(fn() { self.clip_records.get() })
   let mut queued = 0
-  for r in signals::untracked(fn() { self.clip_records.get() }) {
+  // Prioritize cold pending links first, then stale SWR refreshes.
+  for r in recs {
     if !r.image && !r.file && r.og_state == OG_STATE_PENDING && clip_kind_raw(r.text, false) == "link" {
+      self.enqueue_link_og(r.id)
+      queued += 1
+      if queued >= cap { return }
+    }
+  }
+  for r in recs {
+    if !r.image && !r.file && r.og_state != OG_STATE_PENDING && clip_record_needs_og_fetch(r, now) &&
+       clip_kind_raw(r.text, false) == "link" {
       self.enqueue_link_og(r.id)
       queued += 1
       if queued >= cap { break }
@@ -2479,6 +2582,7 @@ fn Kite::pump_link_og(self : Kite) -> Unit {
   if !self.sys.persistent_clips || self.og_busy.v {
     return
   }
+  let now = (self.sys.now_unix)()
   while self.og_queue.v.length() > 0 {
     let (id, manual) = self.og_queue.v[0]
     self.og_queue.v.remove(0) |> ignore
@@ -2488,13 +2592,14 @@ fn Kite::pump_link_og(self : Kite) -> Unit {
     let mut eligible = false
     for r in signals::untracked(fn() { self.clip_records.get() }) {
       if r.id == id && !r.image && !r.file && clip_kind_raw(r.text, false) == "link" {
-        if manual || r.og_state == OG_STATE_PENDING {
+        if manual || clip_record_needs_og_fetch(r, now) {
           eligible = true
         }
         break
       }
     }
     if eligible {
+      self.og_revalidated_at.v.set(id, now)
       self.og_busy.v = true
       self.og_inflight.v = id
       (self.send)(Cmd::PrepareLinkOg(id, manual))
@@ -2828,9 +2933,13 @@ pub fn Kite::toggle_link_preview(self : Kite) -> Unit {
   let next = !s.link_preview
   self.save(Settings::{ ..s, link_preview: next })
   if next {
+    self.favicons_asked.v = []
+    self.favicons_revalidated_at.v = Map::new()
+    self.og_revalidated_at.v = Map::new()
     self.enqueue_recent_link_ogs(15)
   } else {
     self.og_queue.v = []
+    self.favicon_queue.v = []
   }
 }
 
@@ -3968,13 +4077,42 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
       self.asked.v = remove_word(self.asked.v, key)
       self.keep_picture(key, codec::from_base64(png64))
     }
-    Ev::ClipFavicon(origin, status, png64, dark_glyph) => {
-      if status == 1 && png64 != "" {
-        self.keep_favicon(origin, codec::from_base64(png64), dark_glyph)
+    Ev::ClipFavicon(origin, status, png64, dark_glyph, fetched_at) => {
+      if (status == 1 || status == 3) && png64 != "" {
+        self.keep_favicon(origin, codec::from_base64(png64), dark_glyph, fetched_at=fetched_at)
       }
+      if status == 0 || status == 3 {
+        self.enqueue_site_favicon(origin)
+      }
+    }
+    Ev::SiteFaviconFetched(origin, ok, png64, dark_glyph) => {
+      let now = (self.sys.now_unix)()
+      if ok && origin != "" && png64 != "" {
+        self.keep_favicon(origin, codec::from_base64(png64), dark_glyph, fetched_at=now)
+      } else if origin != "" && now > 0L && self.favicons_fetched_at.v.contains(origin) {
+        let backoff_at = if now > FAVICON_FRESH_TTL_SECS - FAVICON_FAIL_TTL_SECS {
+          now - FAVICON_FRESH_TTL_SECS + FAVICON_FAIL_TTL_SECS
+        } else {
+          now
+        }
+        self.favicons_fetched_at.v.set(origin, backoff_at)
+      }
+      if origin != "" {
+        (self.send)(Cmd::SaveSiteFavicon(origin, ok, png64, dark_glyph))
+      }
+      self.favicon_busy.v = false
+      self.favicon_inflight.v = ""
+      self.pump_site_favicon()
     }
     Ev::LinkOgPrepared(id, url, manual, need_fav) => {
       if url != "" {
+        if need_fav {
+          let orig = link_origin_of(url)
+          if orig != "" {
+            self.favicons_revalidated_at.v.set(orig, (self.sys.now_unix)())
+            self.favicon_queue.v = remove_word(self.favicon_queue.v, orig)
+          }
+        }
         (self.send)(Cmd::FetchLinkOg(id, url, manual, need_fav))
       } else {
         self.og_busy.v = false
@@ -3983,11 +4121,13 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
       }
     }
     Ev::LinkOgFetched(id, state, origin, title, desc, site, og_type, img_w, img_h, cover64, fav_tried, fav_ok, fav_png64, fav_dark) => {
+      let now = (self.sys.now_unix)()
       if cover64 != "" {
         self.keep_picture("clip:\{id}", codec::from_base64(cover64))
       }
       if fav_ok && origin != "" && fav_png64 != "" {
-        self.keep_favicon(origin, codec::from_base64(fav_png64), fav_dark)
+        self.keep_favicon(origin, codec::from_base64(fav_png64), fav_dark, fetched_at=now)
+        self.favicon_queue.v = remove_word(self.favicon_queue.v, origin)
       }
       (self.send)(Cmd::SaveLinkOg(
         id, state, origin, title, desc, site, og_type, img_w, img_h, cover64,

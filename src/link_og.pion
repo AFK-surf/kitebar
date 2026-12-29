@@ -26,6 +26,7 @@ pub let OG_MAX_URL_AUTO_BYTES : Int = 2048
 pub let OG_MAX_REDIRECTS : Int = 5
 
 let OG_USER_AGENT : String = "facebookexternalhit/1.1"
+let OG_FALLBACK_UA : String = "Kitebar/0.1 (+https://github.com/AFK-surf/kitebar)"
 
 #derive(Eq)
 pub enum LinkFetchPolicy {
@@ -59,6 +60,13 @@ pub struct LinkOgResult {
   pub favicon_ok : Bool
   pub favicon_png : Bytes
   pub favicon_dark_glyph : Bool
+}
+
+pub struct SiteFaviconResult {
+  pub origin : String
+  pub ok : Bool
+  pub png : Bytes
+  pub dark_glyph : Bool
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -380,6 +388,19 @@ pub fn link_origin_of(raw_url : String) -> String {
   }
 }
 
+/// Extract a safe public origin from a quick-link URL template (replacing `{query}` before parsing).
+pub fn quicklink_origin_of(raw_url : String) -> String {
+  let clean = raw_url.trim().replace("{query}", "x")
+  let origin = link_origin_of(clean)
+  if origin == "" {
+    return ""
+  }
+  if classify_link_url(origin + "/") == LinkFetchPolicy::BlockUnsafe {
+    return ""
+  }
+  origin
+}
+
 pub fn link_display_host(raw_url : String) -> String {
   match fetch::parse_url(raw_url.trim()) {
     Ok(u) =>
@@ -678,19 +699,36 @@ pub fn extract_clipboard_anchor_title(html : String, target_url : String) -> Str
   ""
 }
 
+fn og_rel_has_token(rel_low : String, token : String) -> Bool {
+  let n = rel_low.length()
+  let mut i = 0
+  while i < n {
+    while i < n && og_is_ws(rel_low.code_unit_at(i)) { i += 1 }
+    let start = i
+    while i < n && !og_is_ws(rel_low.code_unit_at(i)) { i += 1 }
+    if i > start && rel_low.slice(start, i) == token {
+      return true
+    }
+  }
+  false
+}
+
 fn og_icon_score(rel : String, typ : String, href : String, sizes : String) -> Int {
   let rl = og_ascii_lower(rel)
   let tl = og_ascii_lower(typ)
   let hl = og_ascii_lower(href)
-  // Skip SVG favicons (untrusted external XML/SVG); prefer crisp raster icons.
-  if tl.contains("svg") || hl.ends_with(".svg") || hl.contains(".svg?") || hl.starts_with("data:") {
+  // Skip SVG favicons (untrusted external XML/SVG) and monochrome Safari mask-icons.
+  if tl.contains("svg") || hl.ends_with(".svg") || hl.contains(".svg?") || hl.starts_with("data:") ||
+     og_rel_has_token(rl, "mask-icon") {
     return -1
   }
   let mut score = 0
-  if rl.contains("apple-touch-icon") {
-    score = 70
-  } else if rl.contains("icon") {
-    score = 80
+  if og_rel_has_token(rl, "icon") {
+    score = 90
+  } else if og_rel_has_token(rl, "apple-touch-icon") || og_rel_has_token(rl, "apple-touch-icon-precomposed") {
+    score = 75
+  } else if og_rel_has_token(rl, "fluid-icon") {
+    score = 50
   } else {
     return -1
   }
@@ -1060,7 +1098,7 @@ fn HeadStreamFilter::feed(self : HeadStreamFilter, chunk : Bytes) -> Bool {
 // ---------------------------------------------------------------------------------------------------------------
 // Safe HTTP/HTTPS fetchers (validated redirect loop, zero cookies, system proxy, streaming caps)
 
-fn og_build_req(url : String, u : fetch::Url, timeout_ms : Int, max_gzip_bytes : Int64) -> Result[fetch::Request, String] {
+fn og_build_req(url : String, u : fetch::Url, timeout_ms : Int, max_gzip_bytes : Int64, ua : String) -> Result[fetch::Request, String] {
   let req = fetch::minimal("GET", url)
   if u.scheme == "http" {
     fetch::allow_http(req)
@@ -1071,7 +1109,7 @@ fn og_build_req(url : String, u : fetch::Url, timeout_ms : Int, max_gzip_bytes :
   req.read_timeout_ms = 3000
   req.timeout_ms = timeout_ms
   req.max_body_bytes = max_gzip_bytes
-  match fetch::set_header(req, "User-Agent", OG_USER_AGENT) { Ok(_) => (), Err(e) => return Err(e.to_string()) }
+  match fetch::set_header(req, "User-Agent", ua) { Ok(_) => (), Err(e) => return Err(e.to_string()) }
   match fetch::set_header(req, "Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8") {
     Ok(_) => ()
     Err(e) => return Err(e.to_string())
@@ -1084,6 +1122,10 @@ fn og_build_req(url : String, u : fetch::Url, timeout_ms : Int, max_gzip_bytes :
     Ok(_) => Ok(req)
     Err(e) => Err(e.to_string())
   }
+}
+
+fn og_should_retry_alt_ua(status : Int) -> Bool {
+  status == 403 || status == 406 || status == 429
 }
 
 fn og_is_redirect_status(status : Int) -> Bool {
@@ -1119,29 +1161,30 @@ enum PageFetchOutcome {
   Failed
 }
 
-fn og_fetch_page_stream(world : World, start_url : String) -> PageFetchOutcome {
+fn og_fetch_page_stream_ua(world : World, start_url : String, ua : String) -> (PageFetchOutcome, Int) {
   let mut cur = start_url.trim()
   let visited : Map[String, Bool] = Map::new()
   for _hop in 0..<(OG_MAX_REDIRECTS + 1) {
     if visited.contains(cur) {
-      return PageFetchOutcome::Failed
+      return (PageFetchOutcome::Failed, 0)
     }
     visited.set(cur, true)
     if classify_link_url(cur) == LinkFetchPolicy::BlockUnsafe {
-      return PageFetchOutcome::Failed
+      return (PageFetchOutcome::Failed, 0)
     }
     let u = match fetch::parse_url(cur) {
       Ok(u) => u
-      Err(_) => return PageFetchOutcome::Failed
+      Err(_) => return (PageFetchOutcome::Failed, 0)
     }
     if !og_verify_dns_public(world, cur, u) {
-      return PageFetchOutcome::Failed
+      return (PageFetchOutcome::Failed, 0)
     }
-    let req = match og_build_req(cur, u, 5000, OG_IMAGE_MAX_BYTES) {
+    let req = match og_build_req(cur, u, 5000, OG_IMAGE_MAX_BYTES, ua) {
       Ok(r) => r
-      Err(_) => return PageFetchOutcome::Failed
+      Err(_) => return (PageFetchOutcome::Failed, 0)
     }
     let mut redir_loc = ""
+    let mut last_status = 0
     let mut mode = 0 // 1=html, 2=direct-image
     let filter = HeadStreamFilter::new()
     let img_chunks : Array[Bytes] = []
@@ -1151,6 +1194,7 @@ fn og_fetch_page_stream(world : World, start_url : String) -> PageFetchOutcome {
       world,
       req,
       fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+        last_status = head.status
         if og_is_redirect_status(head.status) {
           redir_loc = fetch::headers_get(head.headers, "location").unwrap_or("").trim()
           return Err("redir")
@@ -1190,56 +1234,68 @@ fn og_fetch_page_stream(world : World, start_url : String) -> PageFetchOutcome {
           cur = fetch::url_to_string(next_u)
           continue
         }
-        Err(_) => return PageFetchOutcome::Failed
+        Err(_) => return (PageFetchOutcome::Failed, last_status)
       }
     }
     if mode == 1 {
       let body = filter.buf.to_string()
       if body.length() > 0 {
-        return PageFetchOutcome::Html(cur, body)
+        return (PageFetchOutcome::Html(cur, body), last_status)
       }
-      return PageFetchOutcome::Failed
+      return (PageFetchOutcome::Failed, last_status)
     }
     if mode == 2 {
       match res {
-        Ok(_) if img_total > 0 => return PageFetchOutcome::DirectImage(cur, og_concat_chunks(img_chunks, img_total))
-        _ => return PageFetchOutcome::Failed
+        Ok(_) if img_total > 0 => return (PageFetchOutcome::DirectImage(cur, og_concat_chunks(img_chunks, img_total)), last_status)
+        _ => return (PageFetchOutcome::Failed, last_status)
       }
     }
-    return PageFetchOutcome::Failed
+    return (PageFetchOutcome::Failed, last_status)
   }
-  PageFetchOutcome::Failed
+  (PageFetchOutcome::Failed, 0)
 }
 
-fn og_fetch_binary(world : World, start_url : String, max_bytes : Int64) -> Option[Bytes] {
+fn og_fetch_page_stream(world : World, start_url : String, prefer_fallback_ua~ : Bool = false) -> PageFetchOutcome {
+  let primary = if prefer_fallback_ua { OG_FALLBACK_UA } else { OG_USER_AGENT }
+  let secondary = if prefer_fallback_ua { OG_USER_AGENT } else { OG_FALLBACK_UA }
+  let (out, status) = og_fetch_page_stream_ua(world, start_url, primary)
+  match out {
+    PageFetchOutcome::Failed if og_should_retry_alt_ua(status) => og_fetch_page_stream_ua(world, start_url, secondary).0
+    _ => out
+  }
+}
+
+fn og_fetch_binary_ua(world : World, start_url : String, max_bytes : Int64, ua : String) -> (Option[Bytes], Int) {
   let mut cur = start_url.trim()
   let visited : Map[String, Bool] = Map::new()
   for _hop in 0..<(OG_MAX_REDIRECTS + 1) {
     if visited.contains(cur) {
-      return None
+      return (None, 0)
     }
     visited.set(cur, true)
     if classify_link_url(cur) == LinkFetchPolicy::BlockUnsafe {
-      return None
+      return (None, 0)
     }
     let u = match fetch::parse_url(cur) {
       Ok(u) => u
-      Err(_) => return None
+      Err(_) => return (None, 0)
     }
     if !og_verify_dns_public(world, cur, u) {
-      return None
+      return (None, 0)
     }
-    let req = match og_build_req(cur, u, 4000, max_bytes) {
+    let req = match og_build_req(cur, u, 4000, max_bytes, ua) {
       Ok(r) => r
-      Err(_) => return None
+      Err(_) => return (None, 0)
     }
     let mut redir_loc = ""
+    let mut last_status = 0
     let chunks : Array[Bytes] = []
     let mut total = 0
     let res = fetch::send_stream_head(
       world,
       req,
       fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+        last_status = head.status
         if og_is_redirect_status(head.status) {
           redir_loc = fetch::headers_get(head.headers, "location").unwrap_or("").trim()
           return Err("redir")
@@ -1271,15 +1327,23 @@ fn og_fetch_binary(world : World, start_url : String, max_bytes : Int64) -> Opti
           cur = fetch::url_to_string(next_u)
           continue
         }
-        Err(_) => return None
+        Err(_) => return (None, last_status)
       }
     }
     match res {
-      Ok(_) if total > 0 => return Some(og_concat_chunks(chunks, total))
-      _ => return None
+      Ok(_) if total > 0 => return (Some(og_concat_chunks(chunks, total)), last_status)
+      _ => return (None, last_status)
     }
   }
-  None
+  (None, 0)
+}
+
+fn og_fetch_binary(world : World, start_url : String, max_bytes : Int64) -> Option[Bytes] {
+  let (res, status) = og_fetch_binary_ua(world, start_url, max_bytes, OG_FALLBACK_UA)
+  if res.is_none() && og_should_retry_alt_ua(status) {
+    return og_fetch_binary_ua(world, start_url, max_bytes, OG_USER_AGENT).0
+  }
+  res
 }
 
 fn og_percent_encode_query(s : String) -> String {
@@ -1493,20 +1557,17 @@ pub fn fetch_link_og(world : World, raw_url : String, manual : Bool, need_favico
     if !candidates.contains(fallback_ico) {
       candidates.push(fallback_ico)
     }
-    for cand in candidates {
-      match og_fetch_binary(world, cand, OG_FAVICON_MAX_BYTES) {
-        Some(raw_fav) =>
-          match desktop::normalize_image(raw_fav, OG_FAVICON_MAX_PX, as_jpeg=false) {
-            Some(norm) => {
-              fav_ok = true
-              fav_png = norm.bytes
-              fav_dark = norm.dark_glyph
-              break
-            }
-            None => ()
-          }
-        None => ()
+    let orig_ico = origin + "/favicon.ico"
+    if !candidates.contains(orig_ico) {
+      candidates.push(orig_ico)
+    }
+    match og_download_favicon_candidates(world, candidates) {
+      Some((png, dark_glyph)) => {
+        fav_ok = true
+        fav_png = png
+        fav_dark = dark_glyph
       }
+      None => ()
     }
   }
 
@@ -1532,5 +1593,56 @@ pub fn fetch_link_og(world : World, raw_url : String, manual : Bool, need_favico
     favicon_ok: fav_ok,
     favicon_png: fav_png,
     favicon_dark_glyph: fav_dark,
+  }
+}
+
+fn og_download_favicon_candidates(world : World, candidates : Array[String]) -> Option[(Bytes, Bool)] {
+  for cand in candidates {
+    match og_fetch_binary(world, cand, OG_FAVICON_MAX_BYTES) {
+      Some(raw_fav) =>
+        match desktop::normalize_image(raw_fav, OG_FAVICON_MAX_PX, as_jpeg=false) {
+          Some(norm) => return Some((norm.bytes, norm.dark_glyph))
+          None => ()
+        }
+      None => ()
+    }
+  }
+  None
+}
+
+/// Standalone per-origin favicon fetcher for quick links and SWR background revalidation.
+pub fn fetch_site_favicon(world : World, raw_origin : String) -> SiteFaviconResult {
+  let origin = link_origin_of(raw_origin)
+  if origin == "" {
+    return SiteFaviconResult::{ origin: "", ok: false, png: Bytes::new(0), dark_glyph: false }
+  }
+  let home_url = origin + "/"
+  if classify_link_url(home_url) == LinkFetchPolicy::BlockUnsafe {
+    return SiteFaviconResult::{ origin, ok: false, png: Bytes::new(0), dark_glyph: false }
+  }
+  let candidates : Array[String] = []
+  let mut final_origin = origin
+  match og_fetch_page_stream(world, home_url, prefer_fallback_ua=true) {
+    PageFetchOutcome::Html(final_url, html) => {
+      let fo = link_origin_of(final_url)
+      if fo != "" { final_origin = fo }
+      let meta = parse_html_og(html, final_url)
+      if meta.favicon_url != "" {
+        candidates.push(meta.favicon_url)
+      }
+    }
+    _ => ()
+  }
+  let final_ico = final_origin + "/favicon.ico"
+  if !candidates.contains(final_ico) {
+    candidates.push(final_ico)
+  }
+  let orig_ico = origin + "/favicon.ico"
+  if !candidates.contains(orig_ico) {
+    candidates.push(orig_ico)
+  }
+  match og_download_favicon_candidates(world, candidates) {
+    Some((png, dark_glyph)) => SiteFaviconResult::{ origin, ok: true, png, dark_glyph }
+    None => SiteFaviconResult::{ origin, ok: false, png: Bytes::new(0), dark_glyph: false }
   }
 }

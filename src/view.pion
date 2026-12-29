@@ -694,19 +694,26 @@ fn row_content(rv : view::View, k : Kite, r : () -> Row) -> Unit {
   }
 }
 
-/// A row's icon: the app's own picture where it is there, else its kind's symbol on a quiet tile.
+/// A row's icon: the app's own picture or site favicon where it is there, else its kind's symbol on a quiet tile.
 fn item_icon(parent : view::View, k : Kite, r : () -> Row) -> Unit {
+  let icons_sig = k.icons
   parent.box(fn(slot : view::View) {
     slot.width(22.0).height(22.0).rigid()
     slot.pick(
       fn() {
-        let _ = k.icons.get()
         let item = r()
-        (item.image != "" && ui::has_image(item.image), item.kind, item.icon)
+        if item.image.starts_with("fav:") {
+          return (2, item.kind, item.icon)
+        }
+        let _ = icons_sig.get()
+        let has = item.image != "" && ui::has_image(item.image)
+        (if has { 1 } else { 0 }, item.kind, item.icon)
       },
-      fn(v : view::View, state : (Bool, String, String)) {
-        let (has, kind, icon) = state
-        if has {
+      fn(v : view::View, state : (Int, String, String)) {
+        let (mode, kind, icon) = state
+        if mode == 2 {
+          clip_favicon_tile(v, k, fn() { r().image }, 22.0, 16.0, fallback_icon=icon, fallback_glyph=15.0, bordered=true)
+        } else if mode == 1 {
           v.box(fn(img : view::View) {
             img.width(22.0).height(22.0)
               .image(fn() { Some((r().image, "", 104)) })

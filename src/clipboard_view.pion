@@ -50,10 +50,13 @@ fn clip_favicon_tile(
   size : Double,
   icon_size : Double,
   fallback_icon~ : String = "link",
+  fallback_glyph~ : Double = 0.0,
   fallback_muted~ : Bool = false,
+  bordered~ : Bool = false,
 ) -> Unit {
   let fav_ver = k.favicons_ver
   let dark_origins = k.favicons_dark_origins
+  let glyph_size = if fallback_glyph > 0.0 { fallback_glyph } else { icon_size }
   tile.pick(fn() {
     let _ = fav_ver.get()
     let img = key()
@@ -68,6 +71,9 @@ fn clip_favicon_tile(
     let (has, dark_g) = state
     body.fixed(size, size).radius(r_badge).clips(true)
       .align_items(view::Along::Middle).lies_along(view::Lies::Middle)
+    if bordered {
+      body.edge(fn() { (1.0, pal().cap_edge) }) |> ignore
+    }
     if has {
       body.ground(fn() {
         if dark_g && ui::tree_theme().dark { pal().icon_plate } else { pal().cap }
@@ -78,7 +84,7 @@ fn clip_favicon_tile(
       })
     } else {
       body.ground(fn() { pal().cap })
-      glyph_node(body, fallback_icon, size=icon_size, ink=fn() {
+      glyph_node(body, fallback_icon, size=glyph_size, ink=fn() {
         if fallback_muted { pal().faint } else { pal().ink }
       }) |> ignore
     }
@@ -459,13 +465,27 @@ fn clip_preview_missing_meta_id(sel : Option[Row], records : Array[ClipRecord]) 
   }
 }
 
-fn clip_preview_pending_og_id(sel : Option[Row], records : Array[ClipRecord], enabled : Bool) -> Int {
+pub fn clip_record_needs_og_fetch(r : ClipRecord, now_sec : Int64) -> Bool {
+  if r.image || r.file { return false }
+  if r.og_state == OG_STATE_PENDING { return true }
+  if now_sec <= 0L || r.og_fetched_at <= 0L { return false }
+  let age = now_sec - r.og_fetched_at
+  if r.og_state == OG_STATE_OK || r.og_state == OG_STATE_GENERIC {
+    return age > OG_FRESH_TTL_SECS
+  }
+  if r.og_state == OG_STATE_FAILED {
+    return age > OG_FAIL_RETRY_SECS
+  }
+  false
+}
+
+fn clip_preview_og_fetch_id(sel : Option[Row], records : Array[ClipRecord], enabled : Bool, now_sec : Int64) -> Int {
   if !enabled { return 0 }
   match sel {
     Some(row) if row.id.starts_with("clip:") && (row.hint == "link" || row.tag == clip_type_label("link")) => {
       let id = digits(row.id.slice(5, row.id.length()))
       for r in records {
-        if r.id == id && !r.image && !r.file && r.og_state == OG_STATE_PENDING {
+        if r.id == id && clip_record_needs_og_fetch(r, now_sec) {
           return id
         }
       }
@@ -498,7 +518,8 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
     v.reacts(fn() { clip_preview_missing_meta_id(k.preview.get(), k.clip_records.get()) }, fn(id : Int) {
       if id > 0 { k.want_clip_image_meta(id) }
     })
-    v.reacts(fn() { clip_preview_pending_og_id(k.preview.get(), k.clip_records.get(), k.settings.get().link_preview) }, fn(id : Int) {
+    let now_unix = k.sys.now_unix
+    v.reacts(fn() { clip_preview_og_fetch_id(k.preview.get(), k.clip_records.get(), k.settings.get().link_preview, (now_unix)()) }, fn(id : Int) {
       if id > 0 { k.enqueue_link_og(id, front=true) }
     })
     v.reacts(fn() { clip_preview_link_thumb_key(k.preview.get(), k.clip_records.get(), k.settings.get().link_preview) }, fn(tkey : String) {

@@ -398,16 +398,30 @@ fn settings_links(group : view::View, k : Kite) -> Unit {
   })
   group.box(fn(links : view::View) {
     links.pad(4.0).radius(r_card).ground(fn() { pal().tile })
+    let settings_sig = k.settings
     links.each(
-      fn() { k.settings.get().links },
+      fn() { settings_sig.get().links },
       fn(l : Link) { l.id },
       fn(c : view::View, l : signals::Signal[Link]) {
-        c.row(true).height(28.0).rigid().gap(12.0)
+        c.row(true).height(28.0).rigid().gap(10.0)
           .padding((8.0, 0.0, 8.0, 0.0)).radius(r_badge).align_items(view::Along::Middle)
           .ground(fn() { if c.pressed() { pal().pressed } else if c.pointed() { pal().hover } else { 0L } })
           .says(fn() { Some(view::said(view::Role::Button, label="编辑 " + l.get().name)) })
           .focusable(true).focus_ring_theme()
           .on_press(fn() { k.edit_link(l.get()) })
+        c.reacts(fn() {
+          if settings_sig.get().link_preview { quicklink_origin_of(l.get().url) } else { "" }
+        }, fn(origin : String) {
+          if origin != "" { k.want_favicon(origin) }
+        })
+        c.box(fn(ic : view::View) {
+          ic.fixed(18.0, 18.0).rigid()
+          clip_favicon_tile(
+            ic, k,
+            fn() { quicklink_favicon_key(l.get().url, settings_sig.get().link_preview) },
+            18.0, 13.0, fallback_icon="globe", fallback_glyph=12.0, bordered=true,
+          )
+        })
         c.box(fn(w : view::View) {
           w.fill().min_width(0.0).words(fn() { l.get().name }, look=look(13.0))
             .ellipsis_past(true).ink(fn() { pal().ink })
@@ -630,23 +644,64 @@ fn link_split(v : view::View, k : Kite) -> Unit {
     list(left, k)
   })
   v.box(fn(line : view::View) { line.width(1.0).rigid().ground(fn() { pal().line }) })
+  let settings_sig = k.settings
+  v.reacts(fn() {
+    let s = settings_sig.get()
+    if !s.link_preview { return "" }
+    match k.preview.get() {
+      Some(r) if r.id.starts_with("link:") =>
+        match find_link(s.links, r.id.slice(5, r.id.length())) {
+          Some(l) => quicklink_origin_of(l.url)
+          None => ""
+        }
+      _ => ""
+    }
+  }, fn(origin : String) {
+    if origin != "" { k.want_favicon(origin) }
+  })
   // Recreate the preview's scroll position when the previewed link changes.
   v.pick(fn() {
+    let lp = settings_sig.get().link_preview
     match k.preview.get() {
-      Some(r) if r.id.starts_with("link:") => find_link(k.settings.get().links, r.id.slice(5, r.id.length()))
-      _ => None
+      Some(r) if r.id.starts_with("link:") => (find_link(settings_sig.get().links, r.id.slice(5, r.id.length())), lp)
+      _ => (None, lp)
     }
-  }, fn(right : view::View, selection : Option[Link]) {
+  }, fn(right : view::View, state : (Option[Link], Bool)) {
+    let (selection, lp) = state
     right.fill().min_width(0.0).clips(true)
     match selection {
       None => ()
       Some(link) => {
-        ui::scroll_box(right, fn(preview : view::View) {
-          preview.padding((12.0, 10.0, 12.0, 10.0))
-          preview.box(fn(url : view::View) {
-            url.words(link.url, look=view::WordsLook::of(14.0, wrap=true, line=20.0)).ink(fn() { pal().ink })
+        let fav_key = quicklink_favicon_key(link.url, lp)
+        right.box(fn(head : view::View) {
+          head.row(true).height(44.0).rigid().padding((12.0, 0.0, 12.0, 0.0)).gap(10.0)
+            .align_items(view::Along::Middle)
+          head.box(fn(ft : view::View) {
+            ft.fixed(22.0, 22.0).rigid()
+            clip_favicon_tile(ft, k, fn() { fav_key }, 22.0, 16.0, fallback_icon="globe", fallback_glyph=15.0, bordered=true)
           })
-        }) |> ignore
+          head.box(fn(title : view::View) {
+            title.fill().min_width(0.0).words(link.name, look=look(14.0, weight=500))
+              .ellipsis_past(true).ink(fn() { pal().ink })
+          })
+          let host = host_of(link.url)
+          if host != "" {
+            head.box(fn(h : view::View) {
+              h.rigid().max_width(160.0).words(host, look=look(12.0))
+                .ellipsis_past(true).ink(fn() { pal().faint })
+            })
+          }
+        })
+        right.box(fn(sep : view::View) { sep.height(1.0).rigid().ground(fn() { pal().line }) })
+        right.box(fn(body : view::View) {
+          body.fill().clips(true)
+          ui::scroll_box(body, fn(preview : view::View) {
+            preview.padding((12.0, 10.0, 12.0, 10.0))
+            preview.box(fn(url : view::View) {
+              url.words(link.url, look=view::WordsLook::of(14.0, wrap=true, line=20.0)).ink(fn() { pal().ink })
+            })
+          }) |> ignore
+        })
         detail_info(right, [
           ("名称", link.name),
           ("关键词", if link.trigger == "" { "未设置" } else { link.trigger }),

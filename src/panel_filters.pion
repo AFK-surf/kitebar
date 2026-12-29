@@ -151,19 +151,34 @@ fn acts_matching(acts : Array[Act], query : String) -> Array[Act] {
   safe
 }
 
-fn link_row(l : Link, host : String) -> Row {
-  Row::{ id: "link:" + l.id, title: l.name, subtitle: host, kind: "link", icon: "globe", image: "", tag: "链接", hint: l.trigger }
+fn quicklink_favicon_key(url : String, link_preview : Bool) -> String {
+  if !link_preview { return "" }
+  let origin = quicklink_origin_of(url)
+  if origin != "" { "fav:" + origin } else { "" }
+}
+
+fn link_row(l : Link, host : String, link_preview~ : Bool = true) -> Row {
+  Row::{
+    id: "link:" + l.id,
+    title: l.name,
+    subtitle: host,
+    kind: "link",
+    icon: "globe",
+    image: quicklink_favicon_key(l.url, link_preview),
+    tag: "链接",
+    hint: l.trigger,
+  }
 }
 
 // Keep this index separate from the launcher. In the browser a path or trigger
 // is always a local filter, never an instruction to open a file or send a query.
-fn link_catalog(links : Array[Link], kind : String) -> Catalog {
+fn link_catalog(links : Array[Link], kind : String, link_preview~ : Bool = true) -> Catalog {
   let items : Array[engine::Item] = []
   let rows : Array[Row] = []
   for l in links {
     let category = if l.url.contains("{query}") { "search" } else { "site" }
     if kind == "all" || kind == category {
-      let row = link_row(l, host_of(l.url))
+      let row = link_row(l, host_of(l.url), link_preview=link_preview)
       rows.push(row)
       items.push(engine::item(row.id, l.name, l.url, "link", [l.trigger], 0, 0))
     }
