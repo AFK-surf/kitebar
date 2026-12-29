@@ -2835,7 +2835,11 @@ pub fn Kite::toggle_link_preview(self : Kite) -> Unit {
 }
 
 pub fn Kite::open_updates(self : Kite, check~ : Bool = true) -> Unit {
-  self.summon(Page::Settings, toggle=false, section="自动更新")
+  if self.shown.get() {
+    self.open_page(Page::Settings, section="自动更新")
+  } else {
+    self.summon(Page::Settings, toggle=false, section="自动更新")
+  }
   if check {
     match self.update.get() {
       UpdateUiState::Checking | UpdateUiState::Downloading(_, _) | UpdateUiState::Ready(_) | UpdateUiState::Installing(_) => ()

@@ -194,6 +194,26 @@ fn panel_top(y : Double, height : Double) -> Double {
   y + (if height * 0.2 < space { height * 0.2 } else { space })
 }
 
+fn screen_work_area_differs(cur : (Double, Double, Double, Double), target : (Double, Double, Double, Double)) -> Bool {
+  target.2 > 0.0 && target.3 > 0.0 && cur != target
+}
+
+fn place_panel_on_cursor_screen(wid : Int) -> Unit {
+  if screen_work_area_differs(ui::screen_work_area(wid), ui::screen_work_area_at_cursor()) {
+    ui::window_move_to_cursor_screen(wid) |> ignore
+  }
+  let (x, y, w, h) = ui::screen_work_area(wid)
+  if w > 0.0 && h > 0.0 {
+    hostapi::window_set_frame(
+      wid,
+      x + (w - panel_w) / 2.0 - panel_shadow_pad_l,
+      panel_top(y, h) - panel_shadow_pad_t,
+      panel_win_w,
+      panel_win_h,
+    )
+  }
+}
+
 /// The panel put on the screen the pointer is on, a fifth of the way down, and given the keys: whether it took them
 /// (Windows may refuse the foreground: then brought in front as an app's window is, once).
 fn show_panel() -> Bool {
@@ -205,19 +225,12 @@ fn show_panel() -> Bool {
     hostapi::log("kitebar: the panel window could not be opened")
     return false
   }
-  ui::window_set_hit_rects(wid, panel_hit_rects())
-  ui::window_move_to_cursor_screen(wid) |> ignore
-  let (x, y, w, h) = ui::screen_work_area(wid)
-  if w > 0.0 && h > 0.0 {
-    hostapi::window_set_frame(
-      wid,
-      x + (w - panel_w) / 2.0 - panel_shadow_pad_l,
-      panel_top(y, h) - panel_shadow_pad_t,
-      panel_win_w,
-      panel_win_h,
-    )
+  let visible = (hostapi::window_state_id(wid) & 1) != 0
+  if !visible {
+    ui::window_set_hit_rects(wid, panel_hit_rects())
+    place_panel_on_cursor_screen(wid)
+    hostapi::window_set_visible(wid, true)
   }
-  hostapi::window_set_visible(wid, true)
   ui::window_focus_no_activate(wid) || ui::window_front_here(wid)
 }
 
