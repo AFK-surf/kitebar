@@ -160,8 +160,11 @@ def publish(repo, sha, version, build, archives, helper, publisher, seed, pubkey
         metadata = write_json(scratch / f"build-{target}.json", {
             "version": version, "build": build, "file": archive.name, "notes_url": notes_url,
         })
+        delta_flags = (["--delta-mode", "mac-zip", "--delta-deadline-sec", "15"]
+                       if target == "macos-arm64" and "--initial" not in flags else [])
         print(run(publisher, "publish", config, os_name, arch, metadata, "--expected-pubkey", pubkey,
-                  "--archive", archive, *flags, env=dict(clean_env, PION_RELEASE_ED25519_SEED=seed)), end="")
+                  "--archive", archive, *flags, *delta_flags,
+                  env=dict(clean_env, PION_RELEASE_ED25519_SEED=seed)), end="")
 
     # The publisher verifies each public readback before returning. A skipped platform was
     # verified above. Only now may the versioned release expose the legacy updater feeds.

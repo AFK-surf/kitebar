@@ -178,3 +178,71 @@ class ReleaseProbes(unittest.TestCase):
         upload, = [args for args in commands if args[:3] == ("gh", "release", "upload")]
         self.assertEqual([path.name for path in upload[-2:]], [self.file, "latest-windows-x64.json"])
         self.assertEqual(commands[-1][:4], ("gh", "release", "edit", "v0.1.14"))
+
+    def test_delta_flags_only_for_non_initial_macos_publish(self):
+        mac = self.scratch / "Kitebar-0.1.14-1014-arm64-mac.zip"
+        win = self.scratch / self.file
+        mac.write_bytes(b"mac")
+        win.write_bytes(b"windows")
+        prefix = "/example/kitebar/releases/download/latest-stable"
+
+        def run_case(mac_live_build, win_live_build):
+            self.server.responses = {}
+            self.server.requests = []
+            live_manifests = {}
+            for target, archive, live_build in [
+                ("macos-arm64", mac, mac_live_build),
+                ("windows-x64", win, win_live_build),
+            ]:
+                if live_build is None:
+                    continue
+                self.server.responses[f"{prefix}/latest-{target}.json"] = 200, target.encode()
+                live_manifests[target] = dict(
+                    release.file_metadata(archive),
+                    version="0.1.13",
+                    build=live_build,
+                    file=f"{target}-{live_build}-prev.zip",
+                    deltas=[{"from_build": live_build - 1, "file": "delta.bin"}],
+                )
+            commands = []
+
+            def command(*args, **kwargs):
+                commands.append(args)
+                if "--print-pubkey" in args:
+                    return '{"public_key":"public"}'
+                if "--out" in args:
+                    output = args[args.index("--out") + 1]
+                    output.write_text('{"build":1014}', encoding="utf-8")
+                return ""
+
+            def verify(helper, path, pubkey, target, channel=""):
+                if channel:
+                    return live_manifests[target], {"raw": {}, "deltas": live_manifests[target]["deltas"]}
+                payload = json.loads((path.parent / f"legacy-{target}.json").read_text())
+                return payload, payload
+
+            with patch.object(release, "PUBLIC_BASE", self.base), \
+                 patch.object(release, "run", side_effect=command), \
+                 patch.object(release, "gh_release", return_value=None), \
+                 patch.object(release, "verified_manifest", side_effect=verify):
+                release.publish("example/kitebar", "sha", "0.1.14", 1014,
+                                {"macos-arm64": mac, "windows-x64": win},
+                                "helper", "publisher", "seed", "public", self.scratch)
+            return {args[3] + "-" + args[4]: args for args in commands if Path(args[0]).name == "publisher"}
+
+        with self.subTest(case="incremental"):
+            pub = run_case(1013, 1013)
+            self.assertNotIn("--initial", pub["macos-arm64"])
+            self.assertEqual(pub["macos-arm64"][-4:], ("--delta-mode", "mac-zip", "--delta-deadline-sec", "15"))
+            self.assertNotIn("--initial", pub["windows-x64"])
+            self.assertNotIn("--delta-mode", pub["windows-x64"])
+            self.assertNotIn("--delta-deadline-sec", pub["windows-x64"])
+
+        with self.subTest(case="initial"):
+            pub = run_case(None, None)
+            self.assertIn("--initial", pub["macos-arm64"])
+            self.assertNotIn("--delta-mode", pub["macos-arm64"])
+            self.assertNotIn("--delta-deadline-sec", pub["macos-arm64"])
+            self.assertIn("--initial", pub["windows-x64"])
+            self.assertNotIn("--delta-mode", pub["windows-x64"])
+            self.assertNotIn("--delta-deadline-sec", pub["windows-x64"])
