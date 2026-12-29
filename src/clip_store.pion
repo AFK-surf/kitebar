@@ -16,12 +16,17 @@ pub let CLIP_MAX_BLOB_BYTES : Int = 34603008
 
 pub let CLIPS_SUBDIR : String = "clips"
 
-pub let FAVICON_OK_TTL_SECS : Int64 = 2592000L
+pub let FAVICON_FRESH_TTL_SECS : Int64 = 604800L
 
-pub let FAVICON_FAIL_TTL_SECS : Int64 = 86400L
+pub let FAVICON_FAIL_TTL_SECS : Int64 = 21600L
+
+pub let OG_FRESH_TTL_SECS : Int64 = 604800L
+
+pub let OG_FAIL_RETRY_SECS : Int64 = 86400L
 
 pub enum FaviconCache {
-  Fresh(Bytes, Bool)
+  Fresh(Bytes, Bool, Int64)
+  Stale(Bytes, Bool, Int64)
   Negative
   Missing
 }
@@ -2041,6 +2046,64 @@ pub fn ClipStore::save_link_og(
     Some(meta) => meta
     None => return None
   }
+  // SWR failure preservation: never blank out an already-valid OG card when background or offline refresh fails.
+  if state == OG_STATE_FAILED && (m.og_state == OG_STATE_OK || m.og_state == OG_STATE_GENERIC) {
+    let backoff_at = if now_sec > OG_FRESH_TTL_SECS - OG_FAIL_RETRY_SECS {
+      now_sec - OG_FRESH_TTL_SECS + OG_FAIL_RETRY_SECS
+    } else {
+      now_sec
+    }
+    let resealed = match seal_meta(
+      world, key, id, m.text, m.source,
+      ocr=m.ocr, ocr_done=m.ocr_done,
+      img_w=m.img_w, img_h=m.img_h, img_bytes=m.img_bytes, img_fmt=m.img_fmt,
+      has_thumb=old_thumb_ext != "", file_count=m.file_count, file_bytes=m.file_bytes, is_dir=m.is_dir,
+      og_state=m.og_state, og_title=m.og_title, og_desc=m.og_desc,
+      og_site=m.og_site, og_type=m.og_type,
+      og_img_w=m.og_img_w, og_img_h=m.og_img_h, og_fetched_at=backoff_at,
+    ) {
+      Ok(b) => b
+      Err(_) => return None
+    }
+    let tx = db.transaction(fn(d : sqlite::Db) {
+      let up = d.prepare("UPDATE clips SET sealed_meta = ?1 WHERE id = ?2")?
+      up.bind_blob(1, resealed)?
+      up.bind_int64(2, id.to_int64())?
+      let _ = up.step()?
+      up.finalize()
+    })
+    if tx.is_ok() {
+      return Some(ClipRecord::{
+        id,
+        text: m.text,
+        source: m.source,
+        image: false,
+        file: false,
+        has_thumb: old_thumb_ext != "",
+        pinned: pinned_at > 0L,
+        copied_at,
+        pinned_at,
+        ocr: m.ocr,
+        ocr_done: true,
+        img_w: m.img_w,
+        img_h: m.img_h,
+        img_bytes: m.img_bytes,
+        img_fmt: m.img_fmt,
+        file_count: m.file_count,
+        file_bytes: m.file_bytes,
+        is_dir: m.is_dir,
+        og_state: m.og_state,
+        og_title: m.og_title,
+        og_desc: m.og_desc,
+        og_site: m.og_site,
+        og_type: m.og_type,
+        og_img_w: m.og_img_w,
+        og_img_h: m.og_img_h,
+        og_fetched_at: backoff_at,
+      })
+    }
+    return None
+  }
   // Preserve a richer Layer-0 clipboard HTML anchor title if remote OG returned empty or generic site shell.
   let keep_local = m.og_title != "" && (state == OG_STATE_GENERIC || state == OG_STATE_FAILED || state == OG_STATE_SKIPPED || title == "")
   let final_title = if keep_local { m.og_title } else { truncate_utf8(title, 256) }
@@ -2211,12 +2274,14 @@ pub fn ClipStore::load_favicon(self : ClipStore, world : World, origin : String,
   }
   let age = if now_sec > fetched_at { now_sec - fetched_at } else { 0L }
   if status == 1 && sealed.length() >= 40 {
-    if now_sec > 0L && age > FAVICON_OK_TTL_SECS {
-      return FaviconCache::Missing
-    }
     let aad = ("kitebar:fav:v1:" + bytes_to_hex(fp)).to_bytes()
     match open_clip_data(key, aad, sealed) {
-      Ok(png) if png.length() > 0 => return FaviconCache::Fresh(png, dark_glyph)
+      Ok(png) if png.length() > 0 => {
+        if now_sec > 0L && fetched_at > 0L && age > FAVICON_FRESH_TTL_SECS {
+          return FaviconCache::Stale(png, dark_glyph, fetched_at)
+        }
+        return FaviconCache::Fresh(png, dark_glyph, fetched_at)
+      }
       _ => return FaviconCache::Missing
     }
   }
@@ -2263,17 +2328,36 @@ pub fn ClipStore::save_favicon(
     Bytes::new(0)
   }
   db.transaction(fn(d : sqlite::Db) {
-    let st = d.prepare(
-      "INSERT INTO site_favicons (origin_fp, fetched_at, status, dark_glyph, sealed_png) VALUES (?1, ?2, ?3, ?4, ?5) " +
-      "ON CONFLICT(origin_fp) DO UPDATE SET fetched_at = excluded.fetched_at, status = excluded.status, dark_glyph = excluded.dark_glyph, sealed_png = excluded.sealed_png",
-    )?
-    st.bind_blob(1, fp)?
-    st.bind_int64(2, now_sec)?
-    st.bind_int64(3, status.to_int64())?
-    st.bind_int64(4, if dark_glyph { 1L } else { 0L })?
-    if status == 1 { st.bind_blob(5, sealed)? } else { st.bind_null(5)? }
-    let _ = st.step()?
-    st.finalize()?
+    if status == 1 {
+      let st = d.prepare(
+        "INSERT INTO site_favicons (origin_fp, fetched_at, status, dark_glyph, sealed_png) VALUES (?1, ?2, 1, ?3, ?4) " +
+        "ON CONFLICT(origin_fp) DO UPDATE SET fetched_at = excluded.fetched_at, status = 1, dark_glyph = excluded.dark_glyph, sealed_png = excluded.sealed_png",
+      )?
+      st.bind_blob(1, fp)?
+      st.bind_int64(2, now_sec)?
+      st.bind_int64(3, if dark_glyph { 1L } else { 0L })?
+      st.bind_blob(4, sealed)?
+      let _ = st.step()?
+      st.finalize()?
+    } else {
+      let backoff_at = if now_sec > FAVICON_FRESH_TTL_SECS - FAVICON_FAIL_TTL_SECS {
+        now_sec - FAVICON_FRESH_TTL_SECS + FAVICON_FAIL_TTL_SECS
+      } else {
+        now_sec
+      }
+      // SWR failure preservation: never overwrite a previously cached valid PNG with a negative marker.
+      let st = d.prepare(
+        "INSERT INTO site_favicons (origin_fp, fetched_at, status, dark_glyph, sealed_png) VALUES (?1, ?2, 2, 0, NULL) " +
+        "ON CONFLICT(origin_fp) DO UPDATE SET " +
+        "fetched_at = CASE WHEN site_favicons.status = 1 THEN ?3 ELSE excluded.fetched_at END, " +
+        "status = CASE WHEN site_favicons.status = 1 THEN 1 ELSE 2 END",
+      )?
+      st.bind_blob(1, fp)?
+      st.bind_int64(2, now_sec)?
+      st.bind_int64(3, backoff_at)?
+      let _ = st.step()?
+      st.finalize()?
+    }
     d.exec("DELETE FROM site_favicons WHERE origin_fp NOT IN (SELECT origin_fp FROM site_favicons ORDER BY fetched_at DESC LIMIT 1000)")?
     Ok(())
   }).is_ok()

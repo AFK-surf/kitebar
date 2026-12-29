@@ -4,6 +4,8 @@
 import "codec"
 import "desktop"
 import "fs"
+import "signals"
+import "ui"
 import "utf16"
 
 fn synthetic_link_kbpf_with_html(url : String, html : String) -> Bytes {
@@ -55,6 +57,7 @@ test "link_og: SSRF / private IP hard blocks and sensitive one-time URL classifi
     "http://192.168.1.1/",
     "http://169.254.169.254/latest/meta-data/",
     "http://100.64.0.1/",
+    "http://198.18.0.135/",
     "http://[::1]/",
     "http://[fc00::1]/",
     "http://[fe80::1]/",
@@ -73,8 +76,34 @@ test "link_og: SSRF / private IP hard blocks and sensitive one-time URL classifi
   debug_assert(og_is_public_ip("2606:4700:4700::1111"), "cloudflare v6 public")
   debug_assert(!og_is_public_ip("127.0.0.1"), "loopback private")
   debug_assert(!og_is_public_ip("169.254.169.254"), "imds private")
+  debug_assert(!og_is_public_ip("198.18.0.135"), "fake-ip v4 not literal public IP")
+  debug_assert(!og_is_public_ip("fc00::87"), "fake-ip v6 not literal public IP")
   debug_assert(!og_is_public_ip("::ffff:10.0.0.1"), "mapped rfc1918 private")
   debug_assert(!og_is_public_ip("fd12:3456:789a::1"), "ula private")
+
+  // DNS resolution allows Fake-IP TUN ranges (Clash/Surge/sing-box) for validated public domains
+  // while still strictly blocking loopback, LAN, CGNAT/Tailscale, IMDS, link-local, and fd00::/8 ULA.
+  debug_assert(og_is_dns_addr_allowed("8.8.8.8"), "public v4 allowed in DNS")
+  debug_assert(og_is_dns_addr_allowed("198.18.0.135"), "Fake-IP TUN v4 allowed in DNS")
+  debug_assert(og_is_dns_addr_allowed("198.19.255.1"), "Fake-IP TUN v4 upper half allowed in DNS")
+  debug_assert(og_is_dns_addr_allowed("fc00::87"), "Fake-IP TUN v6 allowed in DNS")
+  debug_assert(!og_is_dns_addr_allowed("127.0.0.1"), "loopback blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("10.0.0.5"), "rfc1918 10/8 blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("172.16.0.1"), "rfc1918 172.16/12 blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("192.168.1.1"), "rfc1918 192.168/16 blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("100.64.0.1"), "CGNAT/Tailscale blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("169.254.169.254"), "IMDS blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("::1"), "v6 loopback blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("fe80::1"), "v6 link-local blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("fd12:3456:789a::1"), "real private fd00::/8 ULA blocked in DNS")
+  debug_assert(!og_is_dns_addr_allowed("fc01::1"), "non-fake-ip fc01:: blocked in DNS")
+
+  // Quick link origin extraction strips {query} placeholders and hard-blocks unsafe targets.
+  debug_assert(quicklink_origin_of("https://www.google.com/search?q={query}") == "https://www.google.com", "google quicklink origin")
+  debug_assert(quicklink_origin_of("https://github.com/search?q={query}") == "https://github.com", "github quicklink origin")
+  debug_assert(quicklink_origin_of("https://zh.wikipedia.org/w/index.php?search={query}") == "https://zh.wikipedia.org", "wikipedia quicklink origin")
+  debug_assert(quicklink_origin_of("http://localhost:3000/search?q={query}") == "", "localhost quicklink blocked")
+  debug_assert(quicklink_origin_of("http://192.168.1.10/q={query}") == "", "private IP quicklink blocked")
 
   // Sensitive one-time-token URLs skipped automatically (can still be refreshed manually).
   for sens in [
@@ -111,6 +140,16 @@ test "link_og: HTML entity decode, OG/Twitter/X parsing, generic-title detection
   debug_assert(p.image_url == "https://github.com/assets/og-card.png", "relative og:image resolved")
   debug_assert(p.favicon_url == "https://github.com/favicon-48.png", "48px PNG ranked above SVG and ICO")
   debug_assert(!p.generic_only, "specific repo title not generic")
+
+  // Exact rel="icon" (including "alternate icon") outranks fluid-icon & mask-icon (GitHub real HTML).
+  let gh_html = "<html><head>" +
+    "<link rel=\"fluid-icon\" href=\"https://github.com/fluidicon.png\" title=\"GitHub\">" +
+    "<link rel=\"mask-icon\" href=\"https://github.githubassets.com/assets/pinned-octocat.svg\" color=\"#000000\">" +
+    "<link rel=\"alternate icon\" type=\"image/png\" href=\"https://github.githubassets.com/favicons/favicon.png\">" +
+    "<link rel=\"icon\" type=\"image/svg+xml\" href=\"https://github.githubassets.com/favicons/favicon.svg\">" +
+    "</head></html>"
+  let ghp = parse_html_og(gh_html, "https://github.com/")
+  debug_assert(ghp.favicon_url == "https://github.githubassets.com/favicons/favicon.png", "alternate icon PNG outranks fluid-icon & mask-icon")
 
   // X tweet HTML extracts tweet text from <title> when og:description is empty.
   let x_html = "<html><head><title>X 上的 jack：“just setting up my twttr” / X</title>" +
@@ -213,17 +252,52 @@ test "link_og: ClipStore sealed_meta v5 encryption, Layer-0 anchor preservation,
   debug_assert(store2.read_thumb(w, r1.id) == fake_cover, "lazy read_thumb decrypts OG cover")
 
   match store2.load_favicon(w, "https://github.com", now + 100L) {
-    FaviconCache::Fresh(b, dark) => debug_assert(b == fake_fav && dark, "favicon fresh + dark_glyph preserved")
+    FaviconCache::Fresh(b, dark, ts) => debug_assert(b == fake_fav && dark && ts == now + 5L, "favicon fresh + dark_glyph + ts preserved")
     _ => debug_assert(false, "expected fresh favicon")
   }
-  match store2.load_favicon(w, "https://github.com", now + FAVICON_OK_TTL_SECS + 100L) {
-    FaviconCache::Missing => ()
-    _ => debug_assert(false, "expired favicon should return Missing")
+  // SWR: after FAVICON_FRESH_TTL_SECS (7d), load_favicon returns Stale WITH the cached PNG (never discards it!).
+  let stale_now = now + FAVICON_FRESH_TTL_SECS + 100L
+  match store2.load_favicon(w, "https://github.com", stale_now) {
+    FaviconCache::Stale(b, dark, ts) => debug_assert(b == fake_fav && dark && ts == now + 5L, "expired favicon returns Stale with cached bytes")
+    _ => debug_assert(false, "expected Stale favicon for SWR")
   }
+  // SWR failure preservation: an offline/failed background refresh MUST NOT clobber an existing valid PNG!
+  debug_assert(store2.save_favicon(w, "https://github.com", false, Bytes::new(0), false, stale_now), "failed SWR save ok")
+  match store2.load_favicon(w, "https://github.com", stale_now + 60L) {
+    FaviconCache::Fresh(b, dark, _) => debug_assert(b == fake_fav && dark, "failed SWR preserves old valid PNG & backs off")
+    _ => debug_assert(false, "expected preserved Fresh favicon during failure backoff")
+  }
+  match store2.load_favicon(w, "https://github.com", stale_now + FAVICON_FAIL_TTL_SECS + 60L) {
+    FaviconCache::Stale(b, dark, _) => debug_assert(b == fake_fav && dark, "becomes Stale again after 6h backoff")
+    _ => debug_assert(false, "expected Stale after 6h backoff")
+  }
+  // Successful SWR refresh replaces the PNG and updates dark_glyph cleanly.
+  let new_fav = "\x89PNG\r\n\x1a\nupdated-favicon-png-v2".to_bytes()
+  debug_assert(store2.save_favicon(w, "https://github.com", true, new_fav, false, stale_now + FAVICON_FAIL_TTL_SECS + 70L), "SWR replacement ok")
+  match store2.load_favicon(w, "https://github.com", stale_now + FAVICON_FAIL_TTL_SECS + 80L) {
+    FaviconCache::Fresh(b, dark, _) => debug_assert(b == new_fav && !dark, "SWR replacement updated PNG & dark_glyph")
+    _ => debug_assert(false, "expected Fresh updated favicon")
+  }
+  // Negative cache when NO valid PNG exists expires after FAVICON_FAIL_TTL_SECS (6h).
   debug_assert(store2.save_favicon(w, "https://no-icon.example", false, Bytes::new(0), false, now + 10L), "negative favicon saved")
   match store2.load_favicon(w, "https://no-icon.example", now + 100L) {
     FaviconCache::Negative => ()
     _ => debug_assert(false, "negative cache hit")
+  }
+  match store2.load_favicon(w, "https://no-icon.example", now + FAVICON_FAIL_TTL_SECS + 100L) {
+    FaviconCache::Missing => ()
+    _ => debug_assert(false, "negative cache expires after 6h")
+  }
+
+  // OG SWR failure preservation: offline refresh failure MUST NOT blank out an already-valid OG_STATE_OK card!
+  let og_stale_now = now + OG_FRESH_TTL_SECS + 100L
+  match store2.save_link_og(w, r1.id, OG_STATE_FAILED, "", "", "", "", 0, 0, Bytes::new(0), og_stale_now) {
+    Some(kept) => {
+      debug_assert(kept.og_state == OG_STATE_OK && kept.og_title == secret_title && kept.og_desc == secret_desc && kept.has_thumb, "failed OG SWR preserves valid card & cover")
+      debug_assert(!clip_record_needs_og_fetch(kept, og_stale_now + 60L), "OG failure backoff avoids immediate retry")
+      debug_assert(clip_record_needs_og_fetch(kept, og_stale_now + OG_FAIL_RETRY_SECS + 60L), "OG retries again after 24h backoff")
+    }
+    None => debug_assert(false, "failed OG SWR save returned None")
   }
 
   // Deleting clip deletes its OG cover thumb file cleanly.
@@ -265,4 +339,124 @@ test "link_og: ClipStore sealed_meta v5 encryption, Layer-0 anchor preservation,
   debug_assert(k.rows.get().length() == 1 && k.rows.get()[0].id == "clip:50", "link clip searchable by og:title")
   k.toggle_link_preview()
   debug_assert(!k.settings.get().link_preview, "toggle_link_preview turns off cleanly")
+}
+
+test "quick links favicons & full SWR lifecycle across Search, trigger go-row, Links split, Settings & Clips" {
+  for orig in ["https://www.google.com", "https://www.baidu.com", "https://github.com", "https://zh.wikipedia.org"] {
+    ui::forget_image("fav:" + orig)
+  }
+  let clock = signals::ref_new(1800000000L)
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), persistent_clips: true, now_unix: fn() { clock.v } }
+  let cmds : Array[String] = []
+  let k = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::LoadClipFavicon(orig) => cmds.push("load_fav:" + orig)
+      Cmd::FetchSiteFavicon(orig) => cmds.push("fetch_fav:" + orig)
+      Cmd::SaveSiteFavicon(orig, ok, _, dark) => cmds.push("save_fav:" + orig + ":\{ok}:\{dark}")
+      Cmd::PrepareLinkOg(id, manual) => cmds.push("prep_og:\{id}:\{manual}")
+      _ => ()
+    }
+  })
+  k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true, link_preview: true }))
+  k.event(Ev::Apps(demo_apps_text(mac=false)))
+
+  // Search page quick links expose fav:<origin> and request favicons lazily when mounted.
+  let t = panel_tester(k, dark=true)
+  k.summon(Page::Search)
+  k.top.set(4)
+  t.frame(ms=16.0)
+  let mut saw_google = false
+  let mut saw_github = false
+  let mut saw_wiki = false
+  for r in k.rows.get() {
+    if r.id == "link:l1" { saw_google = r.image == "fav:https://www.google.com" }
+    if r.id == "link:l3" { saw_github = r.image == "fav:https://github.com" }
+    if r.id == "link:l4" { saw_wiki = r.image == "fav:https://zh.wikipedia.org" }
+  }
+  debug_assert(saw_google && saw_github && saw_wiki, "default quick links carry fav:<origin>")
+  debug_assert(cmds.contains("load_fav:https://www.google.com") && cmds.contains("load_fav:https://github.com"), "mounted quick links load cached favicons")
+
+  // SWR step 1: Stale favicon serves cached bytes immediately (0ms) AND queues background FetchSiteFavicon!
+  let old_ts = clock.v - FAVICON_FRESH_TTL_SECS - 60L
+  let old_png = "\x89PNG\r\n\x1a\nold-gh-icon".to_bytes()
+  k.event(Ev::ClipFavicon("https://github.com", 3, codec::base64(old_png), true, old_ts))
+  debug_assert(ui::has_image("fav:https://github.com") && k.favicon_is_dark_glyph("https://github.com"), "stale favicon displayed immediately")
+  debug_assert(cmds.contains("fetch_fav:https://github.com"), "stale favicon triggers background SWR fetch")
+
+  // Dark mode draws soft backing plate for monochrome dark quick-link favicon on Search page.
+  t.frame(ms=16.0)
+  let mut saw_plate = false
+  for r in t.drawn_rect_corners() {
+    if r.4 == 0xDEDEE2FFL { saw_plate = true }
+  }
+  debug_assert(saw_plate, "dark-mode icon_plate drawn for dark_glyph quick link on Page::Search")
+  t.assert_ui_craft()
+
+  // SWR step 2: Offline refresh failure preserves in-memory stale icon and writes failure backoff.
+  k.event(Ev::SiteFaviconFetched("https://github.com", false, "", false))
+  debug_assert(ui::has_image("fav:https://github.com") && k.favicon_is_dark_glyph("https://github.com"), "failed SWR preserves in-memory icon")
+  debug_assert(cmds.contains("save_fav:https://github.com:false:false"), "failed SWR saved to store for backoff")
+
+  // SWR step 3: Cold miss (status=0) queues standalone FetchSiteFavicon and hot-swaps UI on success.
+  k.event(Ev::ClipFavicon("https://www.google.com", 0, "", false, 0L))
+  debug_assert(cmds.contains("fetch_fav:https://www.google.com"), "cold miss queues standalone favicon fetch")
+  let google_png = "\x89PNG\r\n\x1a\ngoogle-g".to_bytes()
+  k.event(Ev::SiteFaviconFetched("https://www.google.com", true, codec::base64(google_png), false))
+  debug_assert(ui::has_image("fav:https://www.google.com"), "fetched quick link favicon live in UI")
+  debug_assert(cmds.contains("save_fav:https://www.google.com:true:false"), "fetched quick link favicon persisted")
+
+  // SWR step 4: Long-running tray session advances 8 days while Google icon is still in RAM -> want_favicon triggers SWR!
+  clock.v = clock.v + FAVICON_FRESH_TTL_SECS + 120L
+  let before_fetch = cmds.length()
+  k.want_favicon("https://www.google.com")
+  debug_assert(cmds.length() > before_fetch && cmds[cmds.length() - 1] == "fetch_fav:https://www.google.com", "in-memory stale favicon revalidates after 7d")
+  k.event(Ev::SiteFaviconFetched("https://www.google.com", true, codec::base64(google_png), false))
+
+  // Typing a quick-link trigger (`gh invar`) carries the site favicon on the `go:` search row too!
+  k.set_query("gh invar")
+  t.frame(ms=16.0)
+  debug_assert(k.rows.get().length() > 0 && k.rows.get()[0].id == "go:l3" && k.rows.get()[0].image == "fav:https://github.com", "go_row carries quick link favicon")
+  t.assert_ui_craft()
+
+  // Links page (list + detail header) & Settings quick links pass UI craft.
+  k.open_page(Page::Links)
+  t.frame(ms=16.0)
+  debug_assert(k.rows.get()[0].image == "fav:https://www.google.com", "Page::Links row carries favicon")
+  t.assert_ui_craft()
+  k.open_page(Page::Settings, section="快捷链接")
+  t.frame(ms=16.0)
+  t.assert_ui_craft()
+
+  // Sensitive clipboard link NEVER requests a favicon automatically; stale OK clipboard link triggers OG SWR!
+  let stale_og_ts = clock.v - OG_FRESH_TTL_SECS - 300L
+  k.clip_records.set([
+    ClipRecord::{
+      ..empty_clip_record(),
+      id: 801, text: "https://github.com/AFK-surf/kitebar", source: "Zan", copied_at: stale_og_ts,
+      og_state: OG_STATE_OK, og_title: "Old Title", og_desc: "Old Desc", og_site: "GitHub", og_fetched_at: stale_og_ts,
+    },
+    ClipRecord::{
+      ..empty_clip_record(),
+      id: 802, text: "https://secret.example.com/reset?token=xyz999", source: "Mail", copied_at: clock.v,
+      og_state: OG_STATE_SKIPPED, og_fetched_at: clock.v,
+    },
+  ])
+  k.open_page(Page::Clips)
+  t.frame(ms=16.0)
+  debug_assert(cmds.contains("prep_og:801:false"), "stale OK link clip triggers background OG SWR while showing cached card")
+  debug_assert(!cmds.contains("load_fav:https://secret.example.com"), "sensitive skipped link never fetches favicon")
+  t.assert_ui_craft()
+
+  // Disabling link_preview clears favicons from quick links immediately.
+  k.toggle_link_preview()
+  k.open_page(Page::Search)
+  t.frame(ms=16.0)
+  for r in k.rows.get() {
+    if r.id == "link:l1" { debug_assert(r.image == "", "link_preview=false clears quick link favicon") }
+  }
+  for orig in ["https://www.google.com", "https://www.baidu.com", "https://github.com", "https://zh.wikipedia.org"] {
+    ui::forget_image("fav:" + orig)
+  }
+  t.dispose()
 }

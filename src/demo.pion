@@ -215,7 +215,8 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
       Cmd::LoadClips(_) => emit(Ev::ClipsLoaded(""))
       Cmd::WatchClips | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) | Cmd::LoadClipImageMeta(_) | Cmd::DeleteStoredClip(_) |
       Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::SaveClipOcr(_, _) |
-      Cmd::LoadClipFavicon(_) | Cmd::FetchLinkOg(_, _, _, _) |
+      Cmd::LoadClipFavicon(_) | Cmd::FetchSiteFavicon(_) | Cmd::SaveSiteFavicon(_, _, _, _) |
+      Cmd::FetchLinkOg(_, _, _, _) |
       Cmd::SaveLinkOg(_, _, _, _, _, _, _, _, _, _, _, _, _, _) => ()
       Cmd::PrepareLinkOg(id, manual) => emit(Ev::LinkOgPrepared(id, "", manual, false))
       Cmd::StageClipOcr(id) => emit(Ev::ClipOcrStaged(id, 0))
@@ -244,7 +245,7 @@ fn demo_icon(path : String) -> Bytes {
 
 /// The pages the pictures show (shots/: one picture each, light and dark).
 pub fn demo_pages() -> Array[String] {
-  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "05-clips-pinned", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "22-clip-link-og", "23-clip-link-og-generic", "settings-update", "settings-update-downloading"]
+  ["01-suggestions", "01-suggestions-update-ready", "02-calc", "02-search", "03-link", "04-actions", "05-clips", "05-clips-pinned", "06-new-link", "07-settings", "08-clips-off", "09-many-links", "10-windows-simulated-keys", "11-windows-simulated-actions", "13-link-actions", "14-no-match", "22-clip-link-og", "23-clip-link-og-generic", "24-quicklink-favicons", "settings-update", "settings-update-downloading"]
 }
 
 /// The panel's state for one picture, on the synthetic data (`real_icons`: the system's own icons of the apps shown,
@@ -389,6 +390,12 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
         k.field.set("vsc")
         k.set_query("vsc")
       }
+    }
+    "24-quicklink-favicons" => {
+      // Search page scrolled right onto the default quick links (Google, Baidu, GitHub, Wikipedia)
+      // with crisp site favicons and dark-mode icon_plate for monochrome dark glyphs.
+      k.select(8)
+      k.top.set(4)
     }
     "01-suggestions" | "01-suggestions-update-ready" => {
       let apps = demo_apps(mac=mac)

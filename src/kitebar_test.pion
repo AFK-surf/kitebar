@@ -296,7 +296,7 @@ test "many long quick links scroll in the settings and stay in the panel" {
   k.open_page(Page::Settings)
   t.frame(ms=16.0)
   debug_assert(t.scroll_faults().length() == 0, "no scroll faults")
-  for _ in 0..<(k.settings.get().links.length() + 13) {
+  for _ in 0..<(k.settings.get().links.length() + 14) {
     t.tab()
     t.frame(ms=16.0)
   }
@@ -948,6 +948,9 @@ test "panel backdrop keeps opaque defaults and selects a tint only for Acrylic" 
   debug_assert(hit_rects_contain(hits, panel_shadow_pad_l + panel_w / 2.0, panel_shadow_pad_t + panel_h / 2.0), "card center hits panel")
   debug_assert(panel_ground(false, false, false) == 0xFAFAFAFFL && panel_ground(false, true, false) == 0x191919FFL, "opaque fallback")
   debug_assert(panel_ground(false, true, true) == 0x171717B8L && panel_ground(false, false, true) == 0xFAFAFAD9L, "live tint")
+  debug_assert(panel_ground(true, false, true, liquid_glass=false) == 0xFAFAFAFFL && panel_ground(true, true, true, liquid_glass=false) == 0x202020FFL, "mac opaque when liquid_glass off")
+  debug_assert(panel_ground(true, false, true, liquid_glass=true) == 0xFAFAFA80L && panel_ground(true, true, true, liquid_glass=true) == 0x18181C58L, "mac liquid glass tint when active")
+  debug_assert(panel_ground(false, false, true, liquid_glass=true) == 0xFAFAFAA8L && panel_ground(false, true, true, liquid_glass=true) == 0x14141A8CL, "windows liquid glass tint when active")
   for mac in [true, false] {
     let (k, w) = demo_kite(Calls::new([]), mac=mac)
     let t = panel_tester(k, dark=true)
@@ -1104,6 +1107,87 @@ test "panel backdrop never touches a toast or a panel closed before its first fr
   restore()
   w.close()
   t.dispose()
+}
+
+test "Liquid Glass defaults off, persists in settings, drives macOS backdrop rect and refractive popovers" {
+  // Default off and JSON round-trip.
+  let def = default_settings()
+  debug_assert(!def.liquid_glass, "liquid_glass defaults off")
+  let on_rt = parse_settings(settings_text(Settings::{ ..def, liquid_glass: true }))
+  debug_assert(on_rt.liquid_glass, "liquid_glass true round-trips")
+  debug_assert(!parse_settings("{}").liquid_glass, "legacy settings default liquid_glass off")
+
+  // macOS live panel toggles NSGlassEffectView backdrop rect cleanly and respects Reduce Transparency.
+  let card_rect = (panel_shadow_pad_l, panel_shadow_pad_t, panel_w, panel_h, panel_radius.to_double())
+  let (k, w) = demo_kite(Calls::new([]), mac=true)
+  k.shown.set(true)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=0, dark=true)
+  install_window_tree(k)
+  t.set_window_backdrop_supported(true)
+  let wid = ui::window_open_here(panel_spec())
+  // Build panel tree while window 0 is still active (mirrors real macOS startup where first_window ticks first).
+  ui::as_window(wid, fn() { debug_assert(wid > 0 && hostapi::window_current() == 0, "built under window 0") })
+  t.set_window_beside_size(wid, panel_win_w, panel_win_h)
+  t.frame(ms=16.0)
+  debug_assert(t.window_backdrop_rect(wid=wid) is Option::None, "macOS default off installs no backdrop rect")
+  debug_assert(t.window_backdrop_rect() is Option::None, "window 0 never receives panel backdrop")
+  t.in_window(wid, fn() { assert_panel_surface(t, 0x202020FFL, false, shadow=true) })
+
+  // Enable Liquid Glass via Settings switch -> mounts clipped NSGlassEffectView & translucent glass surface.
+  k.open_page(Page::Settings)
+  t.frame(ms=16.0)
+  t.in_window(wid, fn() {
+    t.get(view::Role::Switch, label="Liquid Glass", checked=view::Check::Off) |> ignore
+    t.click(view::Role::Switch, label="Liquid Glass")
+  })
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(k.settings.get().liquid_glass, "Liquid Glass switch toggled on")
+  debug_assert(t.window_backdrop_rect(wid=wid) == Some(card_rect), "macOS Liquid Glass mounts clipped backdrop rect")
+  t.in_window(wid, fn() {
+    assert_panel_surface(t, 0x18181C58L, false, shadow=true)
+    t.assert_ui_craft()
+  })
+
+  // Reduce Transparency removes backdrop rect and restores opaque surface automatically.
+  t.set_reduce_transparency(true)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(t.window_backdrop_rect(wid=wid) is Option::None, "Reduce Transparency clears macOS Liquid Glass backdrop")
+  t.in_window(wid, fn() { assert_panel_surface(t, 0x202020FFL, false, shadow=true) })
+  t.set_reduce_transparency(false)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(t.window_backdrop_rect(wid=wid) == Some(card_rect), "backdrop restores once Reduce Transparency clears")
+
+  // Turning Liquid Glass off removes backdrop rect and restores opaque panel.
+  k.toggle_liquid_glass()
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(!k.settings.get().liquid_glass, "toggled off")
+  debug_assert(t.window_backdrop_rect(wid=wid) is Option::None, "toggling off clears macOS backdrop rect")
+  t.in_window(wid, fn() { assert_panel_surface(t, 0x202020FFL, false, shadow=true) })
+  w.close()
+  t.dispose()
+
+  // Floating popovers switch to translucent Liquid Glass styling only when enabled and pass craft audit.
+  let (k2, w2) = demo_kite(Calls::new([]), mac=false)
+  let t2 = panel_tester(k2, dark=true)
+  k2.toggle_actions()
+  t2.frame(ms=16.0)
+  let has_rect_color = fn(color : Int64) -> Bool {
+    for r in t2.drawn_rect_corners() {
+      if r.4 == color { return true }
+    }
+    false
+  }
+  debug_assert(has_rect_color(dark_pal.menu) && !has_rect_color(0x24262CE8L), "default off renders solid menu ground")
+  k2.toggle_liquid_glass()
+  t2.frame(ms=16.0)
+  debug_assert(has_rect_color(0x24262CE8L), "Liquid Glass on switches popover to translucent glass ground")
+  t2.assert_ui_craft()
+  w2.close()
+  t2.dispose()
 }
 
 fn button_words(t : ui::Tester, label : String) -> Array[String] {
@@ -1578,6 +1662,9 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   }
   t.tab()
   t.frame(ms=16.0)
+  debug_assert(focused_label(t) == "Liquid Glass" && !k.settings.get().liquid_glass, "Tab reaches Liquid Glass switch (default off)")
+  t.tab()
+  t.frame(ms=16.0)
   debug_assert(focused_label(t) == "记录剪贴板历史" && !k.watching.get(), "Tab alone does not opt in")
   t.key(ui::key_code_enter)
   debug_assert(k.watching.get() && calls.log.contains("monitor true"), "consent activated by Enter")
@@ -1600,7 +1687,7 @@ test "desktop settings accept Tab and Enter for recording, consent, editing and 
   t.key(ui::key_escape)
   t.key(ui::key_of_char(','), mods=ui::mod_ctrl)
   t.frame(ms=16.0)
-  for _ in 0..<17 {
+  for _ in 0..<18 {
     t.tab()
     t.frame(ms=16.0)
   }

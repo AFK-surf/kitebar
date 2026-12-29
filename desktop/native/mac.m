@@ -1121,7 +1121,7 @@ Blob *kb_normalize_image(const unsigned char *raw, int n, int max_px, int as_jpe
     if (!src) return NULL;
     size_t count = CGImageSourceGetCount(src);
     if (!count) { CFRelease(src); return NULL; }
-    // For multi-resolution ICO files, pick the largest valid frame up to max_px (or largest overall).
+    // For multi-resolution ICO files, prefer the smallest frame >= max_px (clean downscale), else largest < max_px.
     size_t best_idx = 0;
     long long best_score = -1;
     long long bw = 0, bh = 0;
@@ -1134,7 +1134,7 @@ Blob *kb_normalize_image(const unsigned char *raw, int n, int max_px, int as_jpe
       if (orient >= 5 && orient <= 8) { long long t = w; w = h; h = t; }
       if (w <= 0 || h <= 0 || w > KB_MAX_PIXELS / h) continue;
       long long side = w > h ? w : h;
-      long long score = side <= max_px ? (1000000LL + side) : (1000000LL - side);
+      long long score = side >= max_px ? (200000000LL - side) : (100000000LL + side);
       if (score > best_score) {
         best_score = score;
         best_idx = i;

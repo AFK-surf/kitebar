@@ -125,6 +125,7 @@ fn write_settings_tx(db : sqlite::Db, s : Settings, migrated : Int) -> Result[Un
     stmt_exec_text2(d, kv_sql, "link_preview", if s.link_preview { "true" } else { "false" })?
     stmt_exec_text2(d, kv_sql, "auto_update", if s.auto_update { "true" } else { "false" })?
     stmt_exec_text2(d, kv_sql, "theme", normalize_theme(s.theme))?
+    stmt_exec_text2(d, kv_sql, "liquid_glass", if s.liquid_glass { "true" } else { "false" })?
 
     d.exec("DELETE FROM links; DELETE FROM favorites; DELETE FROM uses; DELETE FROM pinned_clips_legacy;")?
 
@@ -211,6 +212,7 @@ fn read_settings_from_db(db : sqlite::Db, seq : Int, next_link : Int) -> Result[
   let mut link_preview = d.link_preview
   let mut auto_update = d.auto_update
   let mut theme = d.theme
+  let mut liquid_glass = d.liquid_glass
 
   let ks = db.prepare("SELECT key, value FROM settings")?
   while true {
@@ -226,6 +228,7 @@ fn read_settings_from_db(db : sqlite::Db, seq : Int, next_link : Int) -> Result[
           "link_preview" => link_preview = v != "false"
           "auto_update" => auto_update = v != "false"
           "theme" => theme = normalize_theme(v)
+          "liquid_glass" => liquid_glass = v == "true"
           _ => ()
         }
       }
@@ -304,6 +307,7 @@ fn read_settings_from_db(db : sqlite::Db, seq : Int, next_link : Int) -> Result[
     uses,
     pinned_clips,
     theme,
+    liquid_glass,
     clip_on,
     clip_retention,
     link_preview,

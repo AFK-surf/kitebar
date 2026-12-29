@@ -74,36 +74,91 @@ fn panel_acrylic_supported() -> Bool {
   hostapi::platform() == 3 && hostapi::window_backdrop_supported()
 }
 
+fn backdrop_appearance_for(mode : String) -> hostapi::WindowBackdropAppearance {
+  match mode {
+    "light" => hostapi::WindowBackdropAppearance::Light
+    "dark" => hostapi::WindowBackdropAppearance::Dark
+    _ => hostapi::WindowBackdropAppearance::System
+  }
+}
+
 // A clipboard check in the first window can build the panel's tree before
-// the host switches windows. Request the material once, on the panel's own
-// first frame, clipped to the rounded card rect so Acrylic never spills into
-// the shadow halo. Invar takes it off while it cannot show (transparency
-// effects off, battery saver, remote desktop, a software adapter) and puts
-// it back later, so the tint follows support on each of the panel's frames.
-fn panel_material(root : view::View, wid : Int) -> () -> Bool {
+// the host switches windows. Request the material on the panel's own
+// frames, clipped to the rounded card rect so backdrop blur never spills into
+// the shadow halo:
+// - Windows: DirectComposition Acrylic applied once when supported and tracked live.
+// - macOS: opt-in native `NSGlassEffectView` Liquid Glass controlled by `liquid_glass`
+//   and synced with theme appearance and system Reduce Transparency.
+fn panel_material(
+  root : view::View,
+  wid : Int,
+  liquid_glass~ : () -> Bool = fn() { false },
+  theme_mode~ : () -> String = fn() { "system" },
+) -> () -> Bool {
   if wid <= 0 { return fn() { false } }
   let applied = signals::signal(false)
   let live = signals::signal(false)
-  ui::after(root, 0.0, fn() {
-    if ui::current_window_id() != wid || hostapi::window_current() != wid || !panel_acrylic_supported() { return }
-    if !hostapi::set_window_backdrop_rect(
-      panel_shadow_pad_l,
-      panel_shadow_pad_t,
-      panel_w,
-      panel_h,
-      panel_radius.to_double(),
-    ) {
-      return
-    }
-    applied.set(true)
-    live.set(true)
-    let hook = ui::on_before_frame(fn() {
-      if ui::current_window_id() == wid && hostapi::window_current() == wid {
+  let win_checked : signals::Ref[Bool] = signals::ref_new(false)
+  let mac_on : signals::Ref[Bool] = signals::ref_new(false)
+  let mac_app : signals::Ref[String] = signals::ref_new("")
+  let hook = ui::on_before_frame(fn() {
+    if ui::current_window_id() != wid || hostapi::window_current() != wid { return }
+    if hostapi::platform() == 3 {
+      if !win_checked.v {
+        win_checked.v = true
+        if !panel_acrylic_supported() { return }
+        if !hostapi::set_window_backdrop_rect(
+          panel_shadow_pad_l,
+          panel_shadow_pad_t,
+          panel_w,
+          panel_h,
+          panel_radius.to_double(),
+        ) {
+          return
+        }
+        applied.set(true)
+        live.set(true)
+        return
+      }
+      if applied.untracked() {
         live.set(panel_acrylic_supported())
       }
-    })
-    root.owns(fn() { ui::remove_before_frame(hook) }) |> ignore
-  }) |> ignore
+      return
+    }
+    if hostapi::platform() == 0 {
+      let want = signals::untracked(liquid_glass) && hostapi::window_backdrop_supported() &&
+        !ui::glass_solid() && !ui::more_contrast()
+      if want {
+        if !mac_on.v {
+          if hostapi::set_window_backdrop_rect(
+            panel_shadow_pad_l,
+            panel_shadow_pad_t,
+            panel_w,
+            panel_h,
+            panel_radius.to_double(),
+          ) {
+            mac_on.v = true
+            applied.set(true)
+            live.set(true)
+          } else {
+            return
+          }
+        }
+        let mode = normalize_theme(signals::untracked(theme_mode))
+        if mac_app.v != mode {
+          hostapi::set_window_backdrop_appearance(backdrop_appearance_for(mode)) |> ignore
+          mac_app.v = mode
+        }
+      } else if mac_on.v {
+        hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore
+        mac_on.v = false
+        mac_app.v = ""
+        applied.set(false)
+        live.set(false)
+      }
+    }
+  })
+  root.owns(fn() { ui::remove_before_frame(hook) }) |> ignore
   fn() { applied.get() && live.get() && !ui::glass_solid() && !ui::more_contrast() }
 }
 
@@ -258,8 +313,19 @@ fn install_window_tree(k : Kite) -> Unit {
     fn(root : view::View) {
       ui::set_tree_theme(theme_fn)
       if what.contains("kitebar-panel") {
+        let settings_sig = k.settings
         ui::window_set_hit_rects(wid, panel_hit_rects())
-        panel(root, k, acrylic=panel_material(root, wid), shadow=true)
+        panel(
+          root,
+          k,
+          acrylic=panel_material(
+            root,
+            wid,
+            liquid_glass=fn() { settings_sig.get().liquid_glass },
+            theme_mode=fn() { settings_sig.get().theme },
+          ),
+          shadow=true,
+        )
       } else if what.contains("kitebar-toast") {
         toast_view(root, toast_state, fn() {
           if toast_wid.v == wid { hostapi::window_set_visible(wid, false) }
@@ -370,6 +436,7 @@ fn start_panel(k : Kite) -> Unit {
   }
   let smoke = ui::env("KITEBAR_SMOKE") == "1"
   if smoke {
+    k.smoke.v = true
     (k.sys.log)("kitebar smoke: first frame host=\{hostapi::window_state_id(0)}")
   }
   k.summon(Page::Search, toggle=false)

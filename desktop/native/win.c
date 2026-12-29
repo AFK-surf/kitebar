@@ -2299,7 +2299,7 @@ Blob *kb_normalize_image(const unsigned char *raw, int n, int max_px, int as_jpe
     if (SUCCEEDED(IWICBitmapDecoder_GetFrame(decoder, i, &f)) && f) {
       if (SUCCEEDED(IWICBitmapFrameDecode_GetSize(f, &fw, &fh)) && fw && fh && fw <= KB_MAX_PIXELS / fh) {
         UINT s = fw > fh ? fw : fh;
-        int64_t score = s <= (UINT)max_px ? (1000000LL + (int64_t)s) : (1000000LL - (int64_t)s);
+        int64_t score = s >= (UINT)max_px ? (200000000LL - (int64_t)s) : (100000000LL + (int64_t)s);
         if (score > best_score) { best_score = score; best_idx = i; }
       }
       IWICBitmapFrameDecode_Release(f);

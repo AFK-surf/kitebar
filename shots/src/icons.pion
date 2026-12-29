@@ -78,6 +78,64 @@ fn synth_og_demo_assets() -> (Array[(String, Bytes)], Array[(String, Bool)]) {
   (assets, fav_meta)
 }
 
+fn synth_quicklink_demo_assets() -> (Array[(String, Bytes)], Array[(String, Bool)]) {
+  let assets : Array[(String, Bytes)] = []
+  let fav_meta : Array[(String, Bool)] = []
+  // Multicolor G ring on transparent background (Google style, dark_glyph=false).
+  assets.push(("fav:https://www.google.com", synth_rgba_png(48, 48, fn(x, y) {
+    let dx = x - 24
+    let dy = y - 24
+    let d2 = dx * dx + dy * dy
+    // Horizontal right bar of G.
+    if dy >= -3 && dy <= 4 && dx >= 1 && dx <= 19 {
+      return (66, 133, 244, 255)
+    }
+    if d2 < 121 || d2 > 400 { return (0, 0, 0, 0) }
+    // Open mouth on upper-right quadrant.
+    if dx > 5 && dy < -2 && dy > -14 { return (0, 0, 0, 0) }
+    if dy < -4 { (234, 67, 53, 255) }
+    else if dx < -4 && dy <= 6 { (251, 188, 5, 255) }
+    else if dy > 6 && dx <= 6 { (52, 168, 83, 255) }
+    else { (66, 133, 244, 255) }
+  })))
+  fav_meta.push(("https://www.google.com", false))
+  // Blue paw mark on transparent background (Baidu style, dark_glyph=false).
+  assets.push(("fav:https://www.baidu.com", synth_rgba_png(48, 48, fn(x, y) {
+    let toe1 = (x - 13) * (x - 13) + (y - 18) * (y - 18) <= 22
+    let toe2 = (x - 20) * (x - 20) + (y - 11) * (y - 11) <= 24
+    let toe3 = (x - 29) * (x - 29) + (y - 11) * (y - 11) <= 24
+    let toe4 = (x - 36) * (x - 36) + (y - 18) * (y - 18) <= 22
+    let pad = (x - 24) * (x - 24) + (y - 30) * (y - 30) <= 130
+    let cut = (x - 24) * (x - 24) + (y - 30) * (y - 30) <= 25
+    if toe1 || toe2 || toe3 || toe4 { (41, 50, 225, 255) }
+    else if pad && !cut { (41, 50, 225, 255) }
+    else if cut { (255, 255, 255, 255) }
+    else { (0, 0, 0, 0) }
+  })))
+  fav_meta.push(("https://www.baidu.com", false))
+  // Monochrome black circular emblem on transparent background (GitHub style, dark_glyph=true).
+  assets.push(("fav:https://github.com", synth_rgba_png(48, 48, fn(x, y) {
+    let dx = x - 24
+    let dy = y - 24
+    let d2 = dx * dx + dy * dy
+    if d2 <= 400 && !(dy > 4 && dx * dx < 49) { (24, 24, 28, 255) } else { (0, 0, 0, 0) }
+  })))
+  fav_meta.push(("https://github.com", true))
+  // Monochrome serif W mark on transparent background (Wikipedia style, dark_glyph=true).
+  assets.push(("fav:https://zh.wikipedia.org", synth_rgba_png(48, 48, fn(x, y) {
+    if y < 10 || y > 38 { return (0, 0, 0, 0) }
+    let t = y - 10
+    let s1 = (x - (8 + t * 8 / 28)).abs() <= 2
+    let s2 = (x - (24 - t * 8 / 28)).abs() <= 2 && y >= 16
+    let s3 = (x - (24 + t * 8 / 28)).abs() <= 2 && y >= 16
+    let s4 = (x - (40 - t * 8 / 28)).abs() <= 2
+    let serif = y <= 13 && ((x >= 5 && x <= 13) || (x >= 35 && x <= 43))
+    if s1 || s2 || s3 || s4 || serif { (28, 28, 32, 255) } else { (0, 0, 0, 0) }
+  })))
+  fav_meta.push(("https://zh.wikipedia.org", true))
+  (assets, fav_meta)
+}
+
 // Optional, local fixtures for the Windows favorites catalogue only. Load
 // before mounting the tree so no render callback ever reads a file.
 fn demo_panel(world : World, k : kitebar::Kite, page : String, compare~ : Bool = false) -> Option[(view::View) -> Unit] {
@@ -87,6 +145,10 @@ fn demo_panel(world : World, k : kitebar::Kite, page : String, compare~ : Bool =
     let (og_assets, og_meta) = synth_og_demo_assets()
     for a in og_assets { icons.push(a) }
     for m in og_meta { fav_meta.push(m) }
+  } else if page == "24-quicklink-favicons" || page == "20-links" || page == "03-link" {
+    let (ql_assets, ql_meta) = synth_quicklink_demo_assets()
+    for a in ql_assets { icons.push(a) }
+    for m in ql_meta { fav_meta.push(m) }
   }
   let dir = ui::env("KITEBAR_DEMO_ICONS")
   if dir != "" && (page == "15-favorites" || page == "16-vsc") {
