@@ -370,6 +370,7 @@ fn start_panel(k : Kite) -> Unit {
   }
   let smoke = ui::env("KITEBAR_SMOKE") == "1"
   if smoke {
+    k.smoke.v = true
     (k.sys.log)("kitebar smoke: first frame host=\{hostapi::window_state_id(0)}")
   }
   k.summon(Page::Search, toggle=false)

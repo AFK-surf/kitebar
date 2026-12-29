@@ -1864,7 +1864,7 @@ fn Kite::keep_favicon(self : Kite, origin : String, png : Bytes, dark_glyph : Bo
 }
 
 pub fn Kite::want_favicon(self : Kite, origin : String) -> Unit {
-  if !self.sys.persistent_clips || origin == "" {
+  if !self.sys.persistent_clips || self.smoke.v || origin == "" {
     return
   }
   if !signals::untracked(fn() { self.settings.get().link_preview }) {
@@ -1891,7 +1891,7 @@ pub fn Kite::want_favicon(self : Kite, origin : String) -> Unit {
 }
 
 pub fn Kite::enqueue_site_favicon(self : Kite, origin : String, front~ : Bool = false, force~ : Bool = false) -> Unit {
-  if !self.sys.persistent_clips || origin == "" {
+  if !self.sys.persistent_clips || self.smoke.v || origin == "" {
     return
   }
   if !force && !signals::untracked(fn() { self.settings.get().link_preview }) {
@@ -2514,7 +2514,7 @@ fn Kite::pump_ocr(self : Kite) -> Unit {
 }
 
 pub fn Kite::enqueue_link_og(self : Kite, id : Int, front~ : Bool = false, manual~ : Bool = false) -> Unit {
-  if !self.sys.persistent_clips || id <= 0 {
+  if !self.sys.persistent_clips || self.smoke.v || id <= 0 {
     return
   }
   if !manual && self.og_inflight.v == id {
