@@ -399,47 +399,44 @@ pub fn panel(
   ])).on_key_first(fn(key : view::Key) {
     if menu.get() >= 0 { menu_key(k, menu, key.code) } else { k.loaded.get() && k.key(key.code, key.mods) }
   })
-  let mount_panel = fn(host : view::View) {
-    host.box(fn(surface : view::View) {
-      surface.fixed(panel_w, panel_h)
-      panel_surface(surface, k, menu, acrylic, glass, shadow)
-    })
-    // A sibling of the panel, so the picker owns input above every list and field.
-    host.show(fn() { menu.get() >= 0 || k.types_open.get() || k.actions_open.get() || k.page_menu_open.get() }, fn(layer : view::View) {
-      // A modal focus trap would reject the model's immediate focus restoration.
-      let step_menu = fn(code : Int) {
-        if menu.get() >= 0 { return menu_key(k, menu, code) }
-        if k.type_field.composing() || k.action_field.composing() { return true }
-        k.key(code, 0)
-      }
-      layer.over(true).over_all(true).on_wheel_moves(fn(_wheel : view::Wheel) { true })
-        .on_action("menu.next", fn(_a : view::ActionAt) { step_menu(ui::key_code_down) })
-        .on_action("menu.previous", fn(_a : view::ActionAt) { step_menu(ui::key_code_up) })
-      layer.show(fn() { menu.get() >= 0 }, fn(m : view::View) {
-        kite_menu(m, k, menu)
-      }, at_once=true)
-      layer.show(fn() { k.page_menu_open.get() }, fn(m : view::View) {
-        clip_page_menu(m, k)
-      }, at_once=true)
-      layer.show(fn() { k.types_open.get() }, fn(m : view::View) {
-        m.over(true)
-        clip_type_overlay(m, k)
-      }, at_once=true)
-      layer.show(fn() { k.actions_open.get() }, fn(m : view::View) {
-        action_menu(m, k)
-      }, at_once=true)
-    }, at_once=true)
-  }
   if shadow {
     root.fixed(panel_win_w, panel_win_h)
       .padding((panel_shadow_pad_l, panel_shadow_pad_t, panel_shadow_pad_r, panel_shadow_pad_b))
-    root.box(fn(frame : view::View) {
-      frame.fixed(panel_w, panel_h)
-      mount_panel(frame)
-    }) |> ignore
-  } else {
-    mount_panel(root)
   }
+  root.box(fn(surface : view::View) {
+    surface.fixed(panel_w, panel_h)
+    panel_surface(surface, k, menu, acrylic, glass, shadow)
+  }) |> ignore
+  // Root-held sibling of the panel, so `over_all(true)` owns input above every list and field in both shadow modes.
+  root.show(fn() { menu.get() >= 0 || k.types_open.get() || k.actions_open.get() || k.page_menu_open.get() }, fn(layer : view::View) {
+    // A modal focus trap would reject the model's immediate focus restoration.
+    let step_menu = fn(code : Int) {
+      if menu.get() >= 0 { return menu_key(k, menu, code) }
+      if k.type_field.composing() || k.action_field.composing() { return true }
+      k.key(code, 0)
+    }
+    if shadow {
+      layer.over(true, edges=(Some(panel_shadow_pad_l), Some(panel_shadow_pad_t), Some(panel_shadow_pad_r), Some(panel_shadow_pad_b)))
+    } else {
+      layer.over(true)
+    }
+    layer.over_all(true).on_wheel_moves(fn(_wheel : view::Wheel) { true })
+      .on_action("menu.next", fn(_a : view::ActionAt) { step_menu(ui::key_code_down) })
+      .on_action("menu.previous", fn(_a : view::ActionAt) { step_menu(ui::key_code_up) })
+    layer.show(fn() { menu.get() >= 0 }, fn(m : view::View) {
+      kite_menu(m, k, menu)
+    }, at_once=true)
+    layer.show(fn() { k.page_menu_open.get() }, fn(m : view::View) {
+      clip_page_menu(m, k)
+    }, at_once=true)
+    layer.show(fn() { k.types_open.get() }, fn(m : view::View) {
+      m.over(true)
+      clip_type_overlay(m, k)
+    }, at_once=true)
+    layer.show(fn() { k.actions_open.get() }, fn(m : view::View) {
+      action_menu(m, k)
+    }, at_once=true)
+  }, at_once=true)
 }
 
 fn panel_ground(mac : Bool, dark : Bool, acrylic : Bool, liquid_glass~ : Bool = false) -> Int64 {
@@ -1276,7 +1273,7 @@ fn action_menu(layer : view::View, k : Kite) -> Unit {
   })
   layer.box(fn(m : view::View) {
     m.over(true, edges=(None, None, Some(8.0), Some(50.0))).width(350.0)
-      .padding((8.0, 0.0, 8.0, 0.0)).max_height(320.0)
+      .padding((8.0, 0.0, 8.0, 0.0)).max_height(380.0)
       .says(Some(view::said(view::Role::Menu, label="操作菜单")))
       .on_press(fn() { k.action_field.focus() })
     apply_popover_surface(m, k)

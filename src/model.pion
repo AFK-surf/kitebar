@@ -311,6 +311,7 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
   let apps : signals::Signal[Array[(String, String)]] = signals::signal_by([], same=fn(_a, _b) { false })
   let admin_apps : signals::Signal[Map[String, Bool]] = signals::signal_by(Map::new(), same=fn(_a, _b) { false })
   let settings = signals::signal_by(default_settings(), same=fn(a, b) { a == b })
+  settings.set_broadcast(true)
   let clips : signals::Signal[Array[desktop::Clip]] = signals::signal_by([], same=fn(_a, _b) { false })
   let clip_records : signals::Signal[Array[ClipRecord]] = signals::signal_by([], same=fn(_a, _b) { false })
   let clip_type = signals::signal("all")

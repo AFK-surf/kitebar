@@ -1122,7 +1122,7 @@ test "Liquid Glass defaults off, persists in settings, drives macOS backdrop rec
   let card_rect = (panel_shadow_pad_l, panel_shadow_pad_t, panel_w, panel_h, panel_radius.to_double())
   let (k, w) = demo_kite(Calls::new([]), mac=true)
   k.shown.set(true)
-  let t = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=0, dark=true)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=panel_win_w, h=panel_win_h, windows_beside=true, platform=0, dark=true)
   install_window_tree(k)
   t.set_window_backdrop_supported(true)
   let wid = ui::window_open_here(panel_spec())
@@ -1193,7 +1193,7 @@ test "Liquid Glass defaults off, persists in settings, drives macOS backdrop rec
   {
     let (kw, ww) = demo_kite(Calls::new([]), mac=false)
     kw.shown.set(true)
-    let tw = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=3, dark=true)
+    let tw = ui::Tester::tree(fn(_root : view::View) { () }, w=panel_win_w, h=panel_win_h, windows_beside=true, platform=3, dark=true)
     install_window_tree(kw)
     tw.set_window_backdrop_supported(true)
     let starts : Array[(Int, Int, Int, Int, Int)] = []
