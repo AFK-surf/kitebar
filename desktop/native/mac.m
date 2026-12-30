@@ -1205,3 +1205,11 @@ Blob *kb_normalize_image(const unsigned char *raw, int n, int max_px, int as_jpe
     return res;
   }
 }
+
+Blob *kb_panel_backdrop_geom(int pad_l, int pad_t, int min_w, int min_h) {
+  (void)pad_l;
+  (void)pad_t;
+  (void)min_w;
+  (void)min_h;
+  return NULL;
+}

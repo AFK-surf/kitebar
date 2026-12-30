@@ -397,6 +397,12 @@ pub fn demo_state(page : String, real_icons~ : Bool = false, windows~ : Bool = f
       k.select(8)
       k.top.set(4)
     }
+    "25-liquid-glass" => {
+      // Real Invar packages/lg GPU Liquid Glass over a vibrant desktop backdrop with quick links + apps.
+      k.save(Settings::{ ..k.settings.get(), liquid_glass: true })
+      k.select(8)
+      k.top.set(4)
+    }
     "01-suggestions" | "01-suggestions-update-ready" => {
       let apps = demo_apps(mac=mac)
       k.used("app:" + apps[0].1)

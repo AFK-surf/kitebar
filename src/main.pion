@@ -86,42 +86,144 @@ fn backdrop_appearance_for(mode : String) -> hostapi::WindowBackdropAppearance {
 // the host switches windows. Request the material on the panel's own
 // frames, clipped to the rounded card rect so backdrop blur never spills into
 // the shadow halo:
-// - Windows: DirectComposition Acrylic applied once when supported and tracked live.
+// - Windows (default): DirectComposition Acrylic applied once when supported and tracked live.
+// - Windows (`liquid_glass`): live WGC display capture into `ui::ShaderTarget` rendered behind
+//   Invar `packages/lg` `kind == 6` GPU Liquid Glass, stopped immediately on hide for 0% idle GPU.
 // - macOS: opt-in native `NSGlassEffectView` Liquid Glass controlled by `liquid_glass`
 //   and synced with theme appearance and system Reduce Transparency.
-fn panel_material(
+fn panel_materials(
   root : view::View,
   wid : Int,
   liquid_glass~ : () -> Bool = fn() { false },
   theme_mode~ : () -> String = fn() { "system" },
-) -> () -> Bool {
-  if wid <= 0 { return fn() { false } }
+  shown~ : () -> Bool = fn() { true },
+) -> (() -> Bool, PanelGlass) {
+  if wid <= 0 { return (fn() { false }, PanelGlass::none()) }
   let applied = signals::signal(false)
   let live = signals::signal(false)
   let win_checked : signals::Ref[Bool] = signals::ref_new(false)
+  let win_acrylic_on : signals::Ref[Bool] = signals::ref_new(false)
+  let win_lg_live = signals::signal(false)
+  let win_lg_target : signals::Ref[Option[ui::ShaderTarget]] = signals::ref_new(None)
+  let win_lg_target_lid = signals::signal(0)
+  let win_lg_geom = signals::signal((0.0, 0.0, panel_w, panel_h))
+  let win_stream_h : signals::Ref[Int] = signals::ref_new(0)
+  let win_stream_mon : signals::Ref[Int64] = signals::ref_new(0L)
+  let win_start_rev : signals::Ref[Int] = signals::ref_new(0)
   let mac_on : signals::Ref[Bool] = signals::ref_new(false)
   let mac_app : signals::Ref[String] = signals::ref_new("")
+
+  let stop_win_stream = fn() {
+    if win_stream_h.v > 0 {
+      ui::display_capture_stream_stop(win_stream_h.v)
+      win_stream_h.v = 0
+      win_stream_mon.v = 0L
+    }
+    if win_lg_live.untracked() {
+      win_lg_live.set(false)
+    }
+  }
+
+  // Stop WGC capture the instant the panel hides or Liquid Glass / transparency preferences flip off.
+  root.reacts(
+    fn() { hostapi::platform() == 3 && shown() && liquid_glass() && !ui::glass_solid() && !ui::more_contrast() },
+    fn(want : Bool) {
+      if !want {
+        stop_win_stream()
+      }
+    },
+  )
+
   let hook = ui::on_before_frame(fn() {
     if ui::current_window_id() != wid || hostapi::window_current() != wid { return }
     if hostapi::platform() == 3 {
+      let want_lg = signals::untracked(liquid_glass) && !ui::glass_solid() && !ui::more_contrast() &&
+        ui::display_capture_stream_supported()
+      let visible = signals::untracked(shown)
       if !win_checked.v {
         win_checked.v = true
-        if !panel_acrylic_supported() { return }
-        if !hostapi::set_window_backdrop_rect(
+        if panel_acrylic_supported() && hostapi::set_window_backdrop_rect(
           panel_shadow_pad_l,
           panel_shadow_pad_t,
           panel_w,
           panel_h,
           panel_radius.to_double(),
         ) {
-          return
+          win_acrylic_on.v = true
+          applied.set(true)
+          live.set(true)
         }
-        applied.set(true)
-        live.set(true)
-        return
+      } else if applied.untracked() {
+        live.set(win_acrylic_on.v && panel_acrylic_supported())
       }
-      if applied.untracked() {
-        live.set(panel_acrylic_supported())
+
+      if want_lg && visible {
+        let mut mon_id = 0L
+        match desktop::panel_backdrop_geom(
+          panel_shadow_pad_l.to_int(),
+          panel_shadow_pad_t.to_int(),
+          panel_w.to_int(),
+          panel_h.to_int(),
+        ) {
+          Some(g) => {
+            mon_id = g.mon_id
+            let next_geom = (g.dx, g.dy, g.mon_w, g.mon_h)
+            if win_lg_geom.untracked() != next_geom {
+              win_lg_geom.set(next_geom)
+            }
+          }
+          None => ()
+        }
+        let tgt = match win_lg_target.v {
+          Some(t) if t.is_alive() => t
+          _ => {
+            let t = ui::ShaderTarget::new(1920, 1080)
+            win_lg_target.v = Some(t)
+            win_lg_target_lid.set(t.layer_id())
+            t
+          }
+        }
+        if tgt.is_alive() {
+          if win_stream_h.v <= 0 || mon_id != win_stream_mon.v {
+            if win_stream_h.v > 0 {
+              ui::display_capture_stream_stop(win_stream_h.v)
+              win_stream_h.v = 0
+            }
+            win_start_rev.v = tgt.rev()
+            let h = ui::display_capture_stream_start(wid, tgt, max_fps=60, max_dim=2560)
+            if h > 0 {
+              win_stream_h.v = h
+              win_stream_mon.v = mon_id
+            } else {
+              win_lg_live.set(false)
+            }
+          }
+          if win_stream_h.v > 0 && tgt.rev() > win_start_rev.v {
+            if win_acrylic_on.v {
+              hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore
+              win_acrylic_on.v = false
+              live.set(false)
+            }
+            if !win_lg_live.untracked() {
+              win_lg_live.set(true)
+            }
+          }
+        }
+      } else {
+        stop_win_stream()
+        // Restore DComp Acrylic cleanly when Liquid Glass is turned off after being active.
+        if !want_lg && applied.untracked() && !win_acrylic_on.v && panel_acrylic_supported() {
+          if hostapi::set_window_backdrop_rect(
+            panel_shadow_pad_l,
+            panel_shadow_pad_t,
+            panel_w,
+            panel_h,
+            panel_radius.to_double(),
+          ) {
+            win_acrylic_on.v = true
+            live.set(true)
+          }
+        }
       }
       return
     }
@@ -158,8 +260,36 @@ fn panel_material(
       }
     }
   })
-  root.owns(fn() { ui::remove_before_frame(hook) }) |> ignore
-  fn() { applied.get() && live.get() && !ui::glass_solid() && !ui::more_contrast() }
+  root.owns(fn() {
+    ui::remove_before_frame(hook)
+    stop_win_stream()
+    match win_lg_target.v {
+      Some(t) => t.destroy()
+      None => ()
+    }
+    win_lg_target.v = None
+    win_lg_target_lid.set(0)
+  }) |> ignore
+  let acrylic_fn = fn() { applied.get() && live.get() && !ui::glass_solid() && !ui::more_contrast() }
+  let glass = PanelGlass::{
+    active: fn() { win_lg_live.get() },
+    target: fn() {
+      let _ = win_lg_target_lid.get()
+      win_lg_target.v
+    },
+    image_key: "",
+    geom: fn() { win_lg_geom.get() },
+  }
+  (acrylic_fn, glass)
+}
+
+fn panel_material(
+  root : view::View,
+  wid : Int,
+  liquid_glass~ : () -> Bool = fn() { false },
+  theme_mode~ : () -> String = fn() { "system" },
+) -> () -> Bool {
+  panel_materials(root, wid, liquid_glass=liquid_glass, theme_mode=theme_mode).0
 }
 
 let panel_wid : signals::Ref[Int] = signals::ref_new(0)
@@ -314,16 +444,20 @@ fn install_window_tree(k : Kite) -> Unit {
       ui::set_tree_theme(theme_fn)
       if what.contains("kitebar-panel") {
         let settings_sig = k.settings
+        let shown_sig = k.shown
         ui::window_set_hit_rects(wid, panel_hit_rects())
+        let (acrylic, glass) = panel_materials(
+          root,
+          wid,
+          liquid_glass=fn() { settings_sig.get().liquid_glass },
+          theme_mode=fn() { settings_sig.get().theme },
+          shown=fn() { shown_sig.get() },
+        )
         panel(
           root,
           k,
-          acrylic=panel_material(
-            root,
-            wid,
-            liquid_glass=fn() { settings_sig.get().liquid_glass },
-            theme_mode=fn() { settings_sig.get().theme },
-          ),
+          acrylic=acrylic,
+          glass=glass,
           shadow=true,
         )
       } else if what.contains("kitebar-toast") {

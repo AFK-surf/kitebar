@@ -1082,6 +1082,7 @@ int main(void) {
 
       assert(kb_normalize_image((const unsigned char *)"not-an-image", 12, 48, 0) == NULL);
       assert(kb_normalize_image(NULL, 0, 48, 0) == NULL);
+      assert(kb_panel_backdrop_geom(50, 38, 750, 475) == NULL);
     }
     puts("timestamp formatter, known folder paths, put_text guard, handoff ticket, OCR and unknown system action passed");
   }

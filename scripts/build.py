@@ -421,7 +421,8 @@ def native_tests(windows):
 def verify_windows_shots(shots):
     pages = ("01-suggestions", "03-link", "05-clips", "06-new-link", "10-keys", "11-actions",
              "15-favorites", "16-vsc", "17-clip-color", "18-clip-types", "19-action-filter", "20-links",
-             "21-color-actions", "22-clip-link-og", "23-clip-link-og-generic", "24-quicklink-favicons")
+             "21-color-actions", "22-clip-link-og", "23-clip-link-og-generic", "24-quicklink-favicons",
+             "25-liquid-glass")
     expected = {f"{page}-{mode}.png" for page in pages for mode in ("light", "dark")}
     actual = {file.name for file in shots.iterdir()}
     if expected != actual:
