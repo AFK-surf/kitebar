@@ -104,7 +104,8 @@ fn panel_materials(
   let win_checked : signals::Ref[Bool] = signals::ref_new(false)
   let win_acrylic_on : signals::Ref[Bool] = signals::ref_new(false)
   let win_lg_live = signals::signal(false)
-  let win_lg_target : signals::Signal[Option[ui::ShaderTarget]] = signals::signal(None)
+  let win_lg_target : signals::Ref[Option[ui::ShaderTarget]] = signals::ref_new(None)
+  let win_lg_target_lid = signals::signal(0)
   let win_lg_geom = signals::signal((0.0, 0.0, panel_w, panel_h))
   let win_stream_h : signals::Ref[Int] = signals::ref_new(0)
   let win_stream_mon : signals::Ref[Int64] = signals::ref_new(0L)
@@ -173,11 +174,12 @@ fn panel_materials(
           }
           None => ()
         }
-        let tgt = match win_lg_target.untracked() {
+        let tgt = match win_lg_target.v {
           Some(t) if t.is_alive() => t
           _ => {
             let t = ui::ShaderTarget::new(1920, 1080)
-            win_lg_target.set(Some(t))
+            win_lg_target.v = Some(t)
+            win_lg_target_lid.set(t.layer_id())
             t
           }
         }
@@ -261,15 +263,20 @@ fn panel_materials(
   root.owns(fn() {
     ui::remove_before_frame(hook)
     stop_win_stream()
-    match win_lg_target.untracked() {
+    match win_lg_target.v {
       Some(t) => t.destroy()
       None => ()
     }
+    win_lg_target.v = None
+    win_lg_target_lid.set(0)
   }) |> ignore
   let acrylic_fn = fn() { applied.get() && live.get() && !ui::glass_solid() && !ui::more_contrast() }
   let glass = PanelGlass::{
     active: fn() { win_lg_live.get() },
-    target: fn() { win_lg_target.get() },
+    target: fn() {
+      let _ = win_lg_target_lid.get()
+      win_lg_target.v
+    },
     image_key: "",
     geom: fn() { win_lg_geom.get() },
   }
