@@ -3,6 +3,7 @@
 // on a quiet bar, the key hints at the foot, the action menu over its right corner; the clipboard's history, a quick
 // link's form and the settings shown in the same frame.
 
+import "lg"
 import "paint"
 import "signals"
 import "ui"
@@ -333,11 +334,57 @@ fn button(
 
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Optional desktop-capture Liquid Glass surface state for Windows (real Invar `packages/lg` `kind == 6` GPU shader).
+pub struct PanelGlass {
+  pub active : () -> Bool
+  pub target : () -> Option[ui::ShaderTarget]
+  pub image_key : String
+  pub geom : () -> (Double, Double, Double, Double)
+}
+
+pub fn PanelGlass::none() -> PanelGlass {
+  PanelGlass::{
+    active: fn() { false },
+    target: fn() { None },
+    image_key: "",
+    geom: fn() { (0.0, 0.0, panel_w, panel_h) },
+  }
+}
+
+/// Real Invar `packages/lg` GPU Liquid Glass (`kind == 6`) for the Windows floating panel card.
+/// `blur=3.6` with alpha `0x80` keeps `3*blur` (10.8pt) strictly inside the 14.5pt minimum inward Snell
+/// refraction depth of `bezel=22, refraction=28` (and disables wide outward bleed), preventing dark edge
+/// vignetting against the transparent drop-shadow halo while delivering full bevel refraction, dispersion & Fresnel rim.
+pub fn win_lg_glass(dark : Bool) -> paint::Glass {
+  lg::liquid_tuned_glass(
+    blur=3.6,
+    tint=if dark { 0x1E1F2480L } else { 0xF8F8FA80L },
+    saturation=1.22,
+    rim=0.92,
+    bezel=22.0,
+    refraction=28.0,
+    chroma=0.08,
+    adaptive=false,
+  )
+}
+
+fn win_popover_glass(dark : Bool) -> paint::Glass {
+  let p = if dark { dark_pal } else { light_pal }
+  paint::Glass::frosted(
+    blur=14.0,
+    tint=if dark { 0x24262CCCL } else { 0xFFFFFFD6L },
+    solid=p.menu,
+    saturation=1.25,
+    contained=true,
+  )
+}
+
 /// The live window and the offscreen tester share one fixed canvas; `shadow=true` adds transparent halo room and casts the panel's outer drop shadow.
 pub fn panel(
   root : view::View,
   k : Kite,
   acrylic~ : () -> Bool = fn() { false },
+  glass~ : PanelGlass = PanelGlass::none(),
   shadow~ : Bool = false,
 ) -> Unit {
   let menu = signals::signal(-1)
@@ -355,7 +402,7 @@ pub fn panel(
   let mount_panel = fn(host : view::View) {
     host.box(fn(surface : view::View) {
       surface.fixed(panel_w, panel_h)
-      panel_surface(surface, k, menu, acrylic, shadow)
+      panel_surface(surface, k, menu, acrylic, glass, shadow)
     })
     // A sibling of the panel, so the picker owns input above every list and field.
     host.show(fn() { menu.get() >= 0 || k.types_open.get() || k.actions_open.get() || k.page_menu_open.get() }, fn(layer : view::View) {
@@ -407,60 +454,145 @@ fn panel_ground(mac : Bool, dark : Bool, acrylic : Bool, liquid_glass~ : Bool = 
 }
 
 fn apply_popover_surface(m : view::View, k : Kite, blur~ : Double = 24.0, dy~ : Double = 8.0) -> Unit {
+  let mac = k.sys.mac
   let settings_sig = k.settings
+  let lg_on = fn() { settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() }
   m.radius(r_card)
-    .ground(fn() {
-      let p = pal()
-      if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() {
-        if ui::tree_theme().dark { 0x24262CE8L } else { 0xFFFFFFE8L }
-      } else {
-        p.menu
+    .clips(true)
+    .glass(view::Live::By(fn() {
+      if !lg_on() {
+        return None
       }
+      let dark = ui::tree_theme().dark
+      if mac {
+        Some(lg::liquid_floating_glass(adaptive=false, dark=dark))
+      } else {
+        Some(win_popover_glass(dark))
+      }
+    }))
+    .ground(fn() {
+      if lg_on() { 0L } else { pal().menu }
     })
     .inset_shadows(fn() {
       let p = pal()
-      if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() {
-        [paint::inset_shadow(color=p.glass_top_light, dy=1.0)]
+      if lg_on() {
+        if mac { [] } else { [paint::inset_shadow(color=p.glass_top_light, dy=1.0)] }
       } else {
         top_light()
       }
     })
     .edge(fn() {
       let p = pal()
-      (1.0, if settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() { p.glass_edge } else { p.menu_edge })
+      if lg_on() {
+        if mac { (0.0, 0L) } else { (1.0, p.glass_edge) }
+      } else {
+        (1.0, p.menu_edge)
+      }
     })
     .shadow(fn() { (blur, dy, pal().shadow) })
     .shadow_outside(true) |> ignore
 }
 
-fn panel_surface(root : view::View, k : Kite, menu : signals::Signal[Int], acrylic : () -> Bool, shadow : Bool) -> Unit {
+fn panel_surface(
+  root : view::View,
+  k : Kite,
+  menu : signals::Signal[Int],
+  acrylic : () -> Bool,
+  glass : PanelGlass,
+  shadow : Bool,
+) -> Unit {
   let mac = k.sys.mac
   let settings_sig = k.settings
+  let win_lg_live = fn() {
+    !mac && settings_sig.get().liquid_glass && !ui::glass_solid() && !ui::more_contrast() && (glass.active)()
+  }
   root
     .radius(r_panel)
     .clips(true)
     .ground(fn() {
-      panel_ground(mac, ui::tree_theme().dark, acrylic(), liquid_glass=settings_sig.get().liquid_glass)
+      if win_lg_live() {
+        0L
+      } else {
+        panel_ground(mac, ui::tree_theme().dark, acrylic(), liquid_glass=settings_sig.get().liquid_glass)
+      }
     })
     .gradient(fn() {
-      if !mac && !acrylic() && ui::tree_theme().dark {
+      if !mac && !win_lg_live() && !acrylic() && ui::tree_theme().dark {
         // (to the sheen's own colour, clear)
         Some(paint::linear_gradient(from=pal().sheen, to=pal().sheen & 0xFFFFFF00L, angle=145.0))
       } else { None }
     })
     .edge(fn() {
-      let p = pal()
-      let lg = settings_sig.get().liquid_glass && acrylic()
-      (1.0, if lg { p.glass_edge } else { p.edge })
+      if win_lg_live() {
+        (0.0, 0L)
+      } else {
+        let p = pal()
+        let lg = settings_sig.get().liquid_glass && acrylic()
+        (1.0, if lg { p.glass_edge } else { p.edge })
+      }
     })
     .inset_shadows(fn() {
-      let p = pal()
-      let lg = settings_sig.get().liquid_glass && acrylic()
-      if lg { [paint::inset_shadow(color=p.glass_top_light, dy=1.0)] } else { [] }
+      if win_lg_live() {
+        []
+      } else {
+        let p = pal()
+        let lg = settings_sig.get().liquid_glass && acrylic()
+        if lg { [paint::inset_shadow(color=p.glass_top_light, dy=1.0)] } else { [] }
+      }
     })
   if shadow {
     root.shadows(fn() { panel_shadows() }).shadow_outside(true) |> ignore
   }
+
+  root.show(win_lg_live, fn(bd_wrap : view::View) {
+    bd_wrap.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).presses(false).points(false)
+    bd_wrap.box(fn(bd : view::View) {
+      bd.over(true)
+        .offset(view::Live::By(fn() {
+          let (dx, dy, _, _) = (glass.geom)()
+          (-dx, -dy)
+        }))
+        .width(view::Live::By(fn() {
+          let (_, _, bw, _) = (glass.geom)()
+          Some(bw)
+        }))
+        .height(view::Live::By(fn() {
+          let (_, _, _, bh) = (glass.geom)()
+          Some(bh)
+        }))
+        .presses(false)
+        .points(false)
+      if glass.image_key != "" {
+        bd.image(fn() { Some((glass.image_key, "", 2)) }) |> ignore
+      } else {
+        bd.pick(
+          fn() {
+            match (glass.target)() {
+              Some(t) => t.layer_id()
+              None => 0
+            }
+          },
+          fn(sv : view::View, lid : Int) {
+            sv.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).presses(false).points(false)
+            if lid > 0 {
+              match (glass.target)() {
+                Some(t) => ui::shader_view(sv, t, fit=2) |> ignore
+                None => ()
+              }
+            }
+          },
+          at_once=true,
+        )
+      }
+    }) |> ignore
+    bd_wrap.box(fn(lens : view::View) {
+      lens.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .radius(r_panel)
+        .presses(false)
+        .points(false)
+        .glass(view::Live::By(fn() { Some(win_lg_glass(ui::tree_theme().dark)) })) |> ignore
+    }) |> ignore
+  }, at_once=true)
 
   root.pick(fn() { k.loaded.get() }, fn(content : view::View, ready : Bool) {
     content.fill()

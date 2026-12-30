@@ -136,19 +136,79 @@ fn synth_quicklink_demo_assets() -> (Array[(String, Bytes)], Array[(String, Bool
   (assets, fav_meta)
 }
 
+fn clamp_byte(v : Int) -> Int {
+  if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+// High-contrast vibrant desktop wallpaper with crisp diagonal ribbons and edge-crossing cards
+// so the 22pt curved Snell refraction, chromatic dispersion, and Fresnel rim show unmistakably.
+fn synth_lg_wallpaper_png() -> Bytes {
+  let w = 375
+  let h = 238
+  synth_rgba_png(w, h, fn(x, y) {
+    let u = x * 255 / w
+    let v = y * 255 / h
+    // Multi-stop aurora: deep cobalt -> electric cyan -> coral magenta -> warm amber.
+    let mut r = 24 + (u * 170) / 255 + (v * 60) / 255
+    let mut g = 62 + ((255 - u) * 115) / 255 + (v * 70) / 255
+    let mut b = 158 + ((255 - v) * 85) / 255 - (u * 55) / 255
+    // Diagonal luminous coral/gold ribbons crossing every bezel edge so Snell refraction bends them visibly.
+    let d1 = x * 3 + y * 4
+    if (d1 % 140) < 28 {
+      r = 250
+      g = 112
+      b = 88
+    } else if (d1 % 140) >= 64 && (d1 % 140) < 88 {
+      r = 56
+      g = 218
+      b = 248
+    }
+    // High-contrast geometric desktop window tiles near edges & corners.
+    if (x >= 8 && x <= 118 && y >= 8 && y <= 62) || (x >= 256 && x <= 366 && y >= 170 && y <= 230) {
+      r = 252
+      g = 208
+      b = 62
+    } else if x >= 270 && x <= 368 && y >= 6 && y <= 76 {
+      r = 166
+      g = 86
+      b = 252
+    } else if x >= 10 && x <= 104 && y >= 172 && y <= 232 {
+      r = 38
+      g = 214
+      b = 148
+    }
+    // Crisp dark/white vertical ruler bars crossing top & bottom rims to highlight bezel lens distortion.
+    if (x == 160 || x == 161 || x == 216 || x == 217) && (y < 52 || y > 186) {
+      r = 255
+      g = 255
+      b = 255
+    }
+    if (x == 188 || x == 189) && (y < 52 || y > 186) {
+      r = 18
+      g = 24
+      b = 46
+    }
+    (clamp_byte(r), clamp_byte(g), clamp_byte(b), 255)
+  })
+}
+
 // Optional, local fixtures for the Windows favorites catalogue only. Load
 // before mounting the tree so no render callback ever reads a file.
 fn demo_panel(world : World, k : kitebar::Kite, page : String, compare~ : Bool = false) -> Option[(view::View) -> Unit] {
   let icons : Array[(String, Bytes)] = []
   let fav_meta : Array[(String, Bool)] = []
+  let is_lg_demo = page == "25-liquid-glass"
   if page == "22-clip-link-og" || page == "23-clip-link-og-generic" {
     let (og_assets, og_meta) = synth_og_demo_assets()
     for a in og_assets { icons.push(a) }
     for m in og_meta { fav_meta.push(m) }
-  } else if page == "24-quicklink-favicons" || page == "20-links" || page == "03-link" {
+  } else if page == "24-quicklink-favicons" || page == "20-links" || page == "03-link" || is_lg_demo {
     let (ql_assets, ql_meta) = synth_quicklink_demo_assets()
     for a in ql_assets { icons.push(a) }
     for m in ql_meta { fav_meta.push(m) }
+    if is_lg_demo {
+      icons.push(("demo:lg-wallpaper", synth_lg_wallpaper_png()))
+    }
   }
   let dir = ui::env("KITEBAR_DEMO_ICONS")
   if dir != "" && (page == "15-favorites" || page == "16-vsc") {
@@ -179,6 +239,21 @@ fn demo_panel(world : World, k : kitebar::Kite, page : String, compare~ : Bool =
   Some(fn(root : view::View) {
     for icon in icons { ui::add_image(icon.0, icon.1) }
     for meta in fav_meta { k.seed_favicon_meta(meta.0, meta.1) }
-    if compare { staged(root, k) } else { kitebar::panel(root, k) }
+    if compare {
+      staged(root, k)
+    } else if is_lg_demo {
+      kitebar::panel(
+        root,
+        k,
+        glass=kitebar::PanelGlass::{
+          active: fn() { true },
+          target: fn() { None },
+          image_key: "demo:lg-wallpaper",
+          geom: fn() { (0.0, 0.0, kitebar::panel_w, kitebar::panel_h) },
+        },
+      )
+    } else {
+      kitebar::panel(root, k)
+    }
   })
 }

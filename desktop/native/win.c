@@ -2398,3 +2398,79 @@ static int take_run_value(const wchar_t *subkey) {
 }
 
 int kb_take_legacy_run_entry(void) { return take_run_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"); }
+
+typedef UINT(WINAPI *KbGetDpiForWindowFn)(HWND);
+
+static double kb_window_scale(HWND hwnd) {
+  static KbGetDpiForWindowFn fn = NULL;
+  static int tried = 0;
+  if (!tried) {
+    tried = 1;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) fn = (KbGetDpiForWindowFn)(void *)GetProcAddress(u32, "GetDpiForWindow");
+  }
+  UINT dpi = (fn && hwnd) ? fn(hwnd) : 96u;
+  return dpi >= 48u ? (double)dpi / 96.0 : 1.0;
+}
+
+typedef struct {
+  int min_w;
+  int min_h;
+  HWND best;
+  int best_vis;
+} KbPanelFind;
+
+static BOOL CALLBACK kb_find_panel_cb(HWND hwnd, LPARAM lp) {
+  KbPanelFind *f = (KbPanelFind *)lp;
+  wchar_t title[32];
+  int n = GetWindowTextW(hwnd, title, 32);
+  if (n != 7 || wcsncmp(title, L"Kitebar", 7) != 0) return TRUE;
+  RECT wr;
+  if (!GetWindowRect(hwnd, &wr)) return TRUE;
+  double sc = kb_window_scale(hwnd);
+  int lw = (int)((double)(wr.right - wr.left) / sc + 0.5);
+  int lh = (int)((double)(wr.bottom - wr.top) / sc + 0.5);
+  if (lw < f->min_w || lh < f->min_h) return TRUE;
+  int vis = IsWindowVisible(hwnd) ? 1 : 0;
+  if (!f->best || (vis && !f->best_vis)) {
+    f->best = hwnd;
+    f->best_vis = vis;
+  }
+  return TRUE;
+}
+
+static void kb_put_i64_le(unsigned char *p, int64_t v) {
+  uint64_t u = (uint64_t)v;
+  for (int i = 0; i < 8; ++i) p[i] = (unsigned char)((u >> (i * 8)) & 0xffu);
+}
+
+static int64_t kb_round_16(double v) {
+  double s = v * 16.0;
+  return (int64_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+}
+
+Blob *kb_panel_backdrop_geom(int pad_l, int pad_t, int min_w, int min_h) {
+  KbPanelFind f = {min_w, min_h, NULL, 0};
+  EnumThreadWindows(GetCurrentThreadId(), kb_find_panel_cb, (LPARAM)&f);
+  if (!f.best) return NULL;
+  RECT wr;
+  if (!GetWindowRect(f.best, &wr)) return NULL;
+  HMONITOR mon = MonitorFromWindow(f.best, MONITOR_DEFAULTTONEAREST);
+  if (!mon) return NULL;
+  MONITORINFO mi;
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(mon, &mi)) return NULL;
+  double sc = kb_window_scale(f.best);
+  double dx = (double)(wr.left - mi.rcMonitor.left) / sc + (double)pad_l;
+  double dy = (double)(wr.top - mi.rcMonitor.top) / sc + (double)pad_t;
+  double mw = (double)(mi.rcMonitor.right - mi.rcMonitor.left) / sc;
+  double mh = (double)(mi.rcMonitor.bottom - mi.rcMonitor.top) / sc;
+  if (mw <= 0.0 || mh <= 0.0) return NULL;
+  unsigned char out[40];
+  kb_put_i64_le(out + 0, kb_round_16(dx));
+  kb_put_i64_le(out + 8, kb_round_16(dy));
+  kb_put_i64_le(out + 16, kb_round_16(mw));
+  kb_put_i64_le(out + 24, kb_round_16(mh));
+  kb_put_i64_le(out + 32, (int64_t)(uintptr_t)mon);
+  return blob(out, sizeof(out));
+}

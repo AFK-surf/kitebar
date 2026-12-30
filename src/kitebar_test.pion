@@ -2,6 +2,7 @@
 
 import "codec"
 import "hostapi"
+import "lg"
 import "signals"
 import "ui"
 import "view"
@@ -1170,24 +1171,113 @@ test "Liquid Glass defaults off, persists in settings, drives macOS backdrop rec
   w.close()
   t.dispose()
 
-  // Floating popovers switch to translucent Liquid Glass styling only when enabled and pass craft audit.
-  let (k2, w2) = demo_kite(Calls::new([]), mac=false)
-  let t2 = panel_tester(k2, dark=true)
-  k2.toggle_actions()
-  t2.frame(ms=16.0)
-  let has_rect_color = fn(color : Int64) -> Bool {
-    for r in t2.drawn_rect_corners() {
-      if r.4 == color { return true }
-    }
-    false
+  // macOS popovers emit real Invar packages/lg Liquid Glass (kind == 6) and pass lg::assert_no_nested_glass.
+  for dark in [false, true] {
+    let (km, wm) = demo_kite(Calls::new([]), mac=true)
+    let tm = panel_tester(km, dark=dark)
+    km.toggle_actions()
+    tm.frame(ms=16.0)
+    debug_assert(lg::count_liquid_glass(tm) == 0, "macOS default off emits 0 liquid glass popovers")
+    km.toggle_liquid_glass()
+    tm.frame(ms=16.0)
+    debug_assert(lg::count_liquid_glass(tm) == 1, "macOS Liquid Glass on renders real packages/lg popover")
+    lg::assert_no_nested_glass(tm, label="mac-lg-popover-\{dark}")
+    tm.assert_ui_craft()
+    wm.close()
+    tm.dispose()
   }
-  debug_assert(has_rect_color(dark_pal.menu) && !has_rect_color(0x24262CE8L), "default off renders solid menu ground")
-  k2.toggle_liquid_glass()
-  t2.frame(ms=16.0)
-  debug_assert(has_rect_color(0x24262CE8L), "Liquid Glass on switches popover to translucent glass ground")
-  t2.assert_ui_craft()
-  w2.close()
-  t2.dispose()
+
+  // Windows live panel runs real packages/lg Liquid Glass over WGC desktop capture stream,
+  // disables DComp Acrylic once the first desktop frame arrives, stops stream immediately on hide,
+  // restores DComp Acrylic on toggle-off/Reduce Transparency, and never nests kind == 6 under popovers.
+  {
+    let (kw, ww) = demo_kite(Calls::new([]), mac=false)
+    kw.shown.set(true)
+    let tw = ui::Tester::tree(fn(_root : view::View) { () }, windows_beside=true, platform=3, dark=true)
+    install_window_tree(kw)
+    tw.set_window_backdrop_supported(true)
+    let starts : Array[(Int, Int, Int, Int, Int)] = []
+    let stops : Array[Int] = []
+    let next_h = signals::ref_new(1)
+    hostapi::set_display_capture_stream_support_hook(fn() { true })
+    hostapi::set_display_capture_stream_hooks(
+      fn(cap_wid, layer, fps, dim, mips) {
+        starts.push((cap_wid, layer, fps, dim, mips))
+        let h = next_h.v
+        next_h.v = h + 1
+        h
+      },
+      fn(h) { stops.push(h) },
+    )
+    let wid = ui::window_open_here(panel_spec())
+    tw.set_window_beside_size(wid, panel_win_w, panel_win_h)
+    tw.frame(ms=16.0)
+    debug_assert(starts.length() == 0, "default off starts zero WGC capture streams")
+    debug_assert(tw.window_backdrop_rect(wid=wid) == Some(card_rect), "default off keeps DComp Acrylic")
+
+    // Enable Liquid Glass -> starts WGC stream; keeps DComp Acrylic until first desktop frame arrives.
+    kw.toggle_liquid_glass()
+    tw.frame(ms=16.0)
+    tw.frame(ms=16.0)
+    debug_assert(starts.length() == 1 && starts[0].0 == wid, "WGC stream starts on panel window")
+    debug_assert(tw.window_backdrop_rect(wid=wid) == Some(card_rect), "Acrylic holds surface until first WGC frame")
+
+    // First WGC desktop frame arrives -> clears DComp Acrylic and mounts real packages/lg kind == 6 panel lens.
+    let sid = 1
+    let lid = starts[0].1
+    tw.post(hostapi::system_channel, "{\"display_capture_stream\":{\"id\":\{sid},\"layer\":\{lid},\"ok\":true,\"w\":1920,\"h\":1080}}")
+    tw.frame(ms=16.0)
+    tw.frame(ms=16.0)
+    debug_assert(tw.window_backdrop_rect(wid=wid) is Option::None, "DComp Acrylic clears once WGC Liquid Glass is live")
+    tw.in_window(wid, fn() {
+      debug_assert(lg::count_liquid_glass(tw) == 1, "Windows panel emits real packages/lg kind == 6")
+      lg::assert_no_nested_glass(tw, label="win-lg-panel", allow_large_overlay=true)
+      tw.assert_ui_craft()
+    })
+
+    // Opening floating action menu over Windows Liquid Glass keeps exactly 1 kind == 6 (frosted kind == 5 popover).
+    kw.toggle_actions()
+    tw.frame(ms=16.0)
+    tw.in_window(wid, fn() {
+      debug_assert(lg::count_liquid_glass(tw) == 1, "Windows popover over Liquid Glass never nests kind == 6")
+      let mut has_frosted = false
+      for g in tw.drawn_glass() {
+        if g.4 == 5 { has_frosted = true }
+      }
+      debug_assert(has_frosted, "Windows popover uses frosted kind == 5 over Liquid Glass panel")
+      lg::assert_no_nested_glass(tw, label="win-lg-popover", allow_large_overlay=true)
+      tw.assert_ui_craft()
+    })
+    kw.toggle_actions()
+
+    // Hiding the panel stops WGC immediately (0% idle GPU).
+    kw.shown.set(false)
+    tw.frame(ms=16.0)
+    debug_assert(stops == [1], "hiding panel stops WGC capture stream immediately")
+
+    // Re-showing restarts WGC capture cleanly.
+    kw.shown.set(true)
+    tw.frame(ms=16.0)
+    debug_assert(starts.length() == 2, "re-showing panel restarts WGC capture stream")
+
+    // Reduce Transparency stops WGC and restores DComp Acrylic fallback cleanly.
+    tw.set_reduce_transparency(true)
+    tw.frame(ms=16.0)
+    tw.frame(ms=16.0)
+    debug_assert(stops == [1, 2], "Reduce Transparency stops WGC stream")
+    debug_assert(tw.window_backdrop_rect(wid=wid) == Some(card_rect), "Reduce Transparency restores Acrylic backdrop")
+    tw.set_reduce_transparency(false)
+
+    // Turning Liquid Glass off keeps WGC stopped and restores DComp Acrylic.
+    kw.toggle_liquid_glass()
+    tw.frame(ms=16.0)
+    tw.frame(ms=16.0)
+    debug_assert(starts.length() == 2, "toggling off does not restart WGC")
+    debug_assert(tw.window_backdrop_rect(wid=wid) == Some(card_rect), "toggling off restores DComp Acrylic")
+    hostapi::set_display_capture_stream_support_hook(fn() { false })
+    ww.close()
+    tw.dispose()
+  }
 }
 
 fn button_words(t : ui::Tester, label : String) -> Array[String] {

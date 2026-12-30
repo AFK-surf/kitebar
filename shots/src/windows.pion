@@ -6,13 +6,14 @@ import "hostapi"
 import "kitebar"
 import "pixels"
 import "ui"
+import "view"
 
 fn windows_pages() -> Array[String] {
   [
     "01-suggestions", "03-link", "05-clips", "06-new-link",
     "10-windows-simulated-keys", "11-windows-simulated-actions",
     "15-favorites", "16-vsc", "17-clip-color", "18-clip-types", "19-action-filter", "20-links", "21-color-actions",
-    "22-clip-link-og", "23-clip-link-og-generic", "24-quicklink-favicons",
+    "22-clip-link-og", "23-clip-link-og-generic", "24-quicklink-favicons", "25-liquid-glass",
   ]
 }
 
@@ -162,5 +163,50 @@ fn windows_pictures(world : World, dir : String) -> Int {
       }
     }
   }
-  if gaps_ok { 0 } else { 1 }
+  // Empirical D3D11 check: a clipped light Liquid Glass card surrounded by a pitch-black outer halo
+  // must never pull black blur bleed across its bezel edge.
+  let edge_ok = {
+    let t = ui::Tester::tree(
+      fn(root : view::View) {
+        root.fixed(w, h)
+        root.box(fn(card : view::View) {
+          card.over(true).offset((50.0, 38.0)).fixed(650.0, 375.0).radius(12.0).clips(true)
+          card.box(fn(bd : view::View) {
+            bd.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).ground(0xFFFFFFFFL)
+          }) |> ignore
+          card.box(fn(lens : view::View) {
+            lens.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).radius(12.0)
+              .glass(view::Live::By(fn() { Some(kitebar::win_lg_glass(false)) })) |> ignore
+          }) |> ignore
+        }) |> ignore
+      },
+      w=w, h=h, scale=scale, platform=3, dark=false, live=live, theme=kitebar::app_theme, corners_held=false,
+    )
+    t.frame(ms=16.0)
+    let (inst, n) = film::prepare_metal_instances(t.scene())
+    let read = hostapi::drawn_pixels_of(inst, n, 0.0, 0.0, 0.0, scale, pw, ph, rgba)
+    t.dispose()
+    if !read {
+      io_println(world, "Windows Liquid Glass edge halo readback failed")
+      false
+    } else {
+      let luma_at = fn(x_pt : Int, y_pt : Int) -> Int {
+        let px = x_pt * 3
+        let py = y_pt * 3
+        let i = (py * pw + px) * 4
+        (2126 * rgba[i].to_int() + 7152 * rgba[i + 1].to_int() + 722 * rgba[i + 2].to_int() + 5000) / 10000
+      }
+      let center = luma_at(375, 225)
+      let e3 = luma_at(375, 41)
+      let e6 = luma_at(375, 44)
+      let e10 = luma_at(375, 48)
+      let e16 = luma_at(375, 54)
+      let min_edge = if e3 < e6 { e3 } else { e6 }
+      let min_edge2 = if e10 < e16 { e10 } else { e16 }
+      let worst = if min_edge < min_edge2 { min_edge } else { min_edge2 }
+      io_println(world, "Liquid Glass halo-bleed check center=\{center} edge3=\{e3} edge6=\{e6} edge10=\{e10} edge16=\{e16}")
+      center >= 225 && worst >= 210
+    }
+  }
+  if gaps_ok && edge_ok { 0 } else { 1 }
 }

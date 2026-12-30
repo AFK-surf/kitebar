@@ -57,6 +57,7 @@ extern "C" fn native_discard_ocr_token(token : Int) -> Unit = "kb_discard_ocr_to
 extern "C" fn native_ocr_token(token : Int) -> Ptr = "kb_ocr_token"
 extern "C" fn native_payload_image_dims(payload : Ptr, n : Int) -> Int64 = "kb_payload_image_dims"
 extern "C" fn native_normalize_image(raw : Ptr, n : Int, max_px : Int, as_jpeg : Int) -> Ptr = "kb_normalize_image"
+extern "C" fn native_panel_backdrop_geom(pad_l : Int, pad_t : Int, min_w : Int, min_h : Int) -> Ptr = "kb_panel_backdrop_geom"
 extern "C" fn native_take_legacy_run_entry() -> Int = "kb_take_legacy_run_entry"
 
 unsafe fn take(p : Ptr) -> Bytes {
@@ -310,6 +311,39 @@ pub fn normalize_image(raw : Bytes, max_px : Int, as_jpeg~ : Bool = false) -> Op
   let dark_glyph = ((packed[8].to_int() & 1) != 0)
   let bytes = packed.slice(9, packed.length())
   Some(NormalizedImage::{ width, height, dark_glyph, bytes })
+}
+
+fn read_le_i64(b : Bytes, off : Int) -> Int64 {
+  let mut v = 0L
+  for i in 0..<8 {
+    v = v | ((b[off + i].to_int().to_int64() & 255L) << (i * 8))
+  }
+  v
+}
+
+pub struct PanelBackdropGeom {
+  pub dx : Double
+  pub dy : Double
+  pub mon_w : Double
+  pub mon_h : Double
+  pub mon_id : Int64
+}
+
+/// Main thread: monitor-relative logical geometry of the Windows floating panel card (`None` on macOS or when absent).
+pub fn panel_backdrop_geom(pad_l : Int, pad_t : Int, min_w : Int, min_h : Int) -> Option[PanelBackdropGeom] {
+  let packed = unsafe { take(native_panel_backdrop_geom(pad_l, pad_t, min_w, min_h)) }
+  if packed.length() != 40 {
+    return None
+  }
+  let dx = read_le_i64(packed, 0).to_double() / 16.0
+  let dy = read_le_i64(packed, 8).to_double() / 16.0
+  let mon_w = read_le_i64(packed, 16).to_double() / 16.0
+  let mon_h = read_le_i64(packed, 24).to_double() / 16.0
+  let mon_id = read_le_i64(packed, 32)
+  if mon_w <= 0.0 || mon_h <= 0.0 {
+    return None
+  }
+  Some(PanelBackdropGeom::{ dx, dy, mon_w, mon_h, mon_id })
 }
 
 /// Main thread, once at start. Whether a Windows build before 0.1.4 had its own launch-at-login entry, which this
