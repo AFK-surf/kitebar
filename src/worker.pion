@@ -51,6 +51,14 @@ pub enum Cmd {
   FetchLinkOg(Int, String, Bool, Bool)
   /// Storage worker: persist encrypted OG metadata, cover thumbnail, and optional favicon (`clip_id, state, origin, title, desc, site, og_type, img_w, img_h, cover64, fav_tried, fav_ok, fav_png64, fav_dark`).
   SaveLinkOg(Int, Int, String, String, String, String, String, Int, Int, String, Bool, Bool, String, Bool)
+  /// Storage worker: bulk-load persisted app icons in chunks on startup.
+  LoadAppIcons
+  /// Storage worker: persist a batch of extracted app icons in one transaction (`encode_app_icon_results`).
+  SaveAppIcons(String)
+  /// Storage worker: remove cached icons for uninstalled apps (`encode_app_icon_paths` of current apps).
+  PruneAppIcons(String)
+  /// Dedicated icon worker: extract icons for a batch of app paths (`encode_app_icon_paths`).
+  ExtractAppIcons(String)
   /// Drain remaining captures and close `kitebar.db` cleanly before exit or auto-update restart.
   FlushClips
   LoadApps
@@ -106,6 +114,10 @@ pub enum Ev {
   ClipsFlushed
   /// The apps, one `title \t path` a line.
   Apps(String)
+  /// Cached app icons streamed from SQLite on startup: `(wire, done)`.
+  AppIconsChunk(String, Bool)
+  /// Batch of freshly extracted app icons from `icon_worker` (`encode_app_icon_results`).
+  AppIconsExtracted(String)
   /// An app's icon, its PNG in base64 (bytes are not handed between threads).
   Icon(String, String)
   Launched(String, Bool)
@@ -174,6 +186,115 @@ pub fn apps_admin_of_text(text : String) -> Map[String, Bool] {
     }
   }
   out
+}
+
+pub fn encode_app_icon_paths(paths : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for p in paths {
+    if p == "" || p.contains("\t") || p.contains("\n") {
+      continue
+    }
+    sb.write_string(p)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+pub fn decode_app_icon_paths(wire : String) -> Array[String] {
+  let out : Array[String] = []
+  if wire == "" {
+    return out
+  }
+  for line in wire.split("\n") {
+    if line != "" {
+      out.push(line)
+    }
+  }
+  out
+}
+
+pub fn encode_app_icon_cache_chunk(rows : Array[(String, Int64, Int, String)]) -> String {
+  let sb = StringBuilder::new()
+  for r in rows {
+    let (path, fetched_at, status, png64) = r
+    if path == "" || path.contains("\t") || path.contains("\n") {
+      continue
+    }
+    sb.write_string(path)
+    sb.write_string("\t")
+    sb.write_string(fetched_at.to_string())
+    sb.write_string("\t")
+    sb.write_string(status.to_string())
+    sb.write_string("\t")
+    sb.write_string(png64)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+pub fn decode_app_icon_cache_chunk(wire : String) -> Array[(String, Int64, Int, String)] {
+  let out : Array[(String, Int64, Int, String)] = []
+  if wire == "" {
+    return out
+  }
+  for line in wire.split("\n") {
+    if line == "" {
+      continue
+    }
+    let parts = line.split("\t")
+    if parts.length() >= 4 && parts[0] != "" {
+      out.push((parts[0], parse_int64_str(parts[1]), parse_int64_str(parts[2]).to_int(), parts[3]))
+    }
+  }
+  out
+}
+
+pub fn encode_app_icon_results(rows : Array[(String, Bool, String)]) -> String {
+  let sb = StringBuilder::new()
+  for r in rows {
+    let (path, ok, png64) = r
+    if path == "" || path.contains("\t") || path.contains("\n") {
+      continue
+    }
+    sb.write_string(path)
+    sb.write_string("\t")
+    sb.write_string(if ok { "1" } else { "0" })
+    sb.write_string("\t")
+    sb.write_string(png64)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+pub fn decode_app_icon_results(wire : String) -> Array[(String, Bool, String)] {
+  let out : Array[(String, Bool, String)] = []
+  if wire == "" {
+    return out
+  }
+  for line in wire.split("\n") {
+    if line == "" {
+      continue
+    }
+    let parts = line.split("\t")
+    if parts.length() >= 3 && parts[0] != "" {
+      out.push((parts[0], parts[1] == "1", parts[2]))
+    }
+  }
+  out
+}
+
+fn extract_app_icons_wire(wire : String) -> String {
+  let paths = decode_app_icon_paths(wire)
+  let out : Array[(String, Bool, String)] = []
+  for p in paths {
+    let png = desktop::icon(p)
+    if png.length() > 0 {
+      out.push((p, true, codec::base64(png)))
+    } else {
+      out.push((p, false, ""))
+    }
+  }
+  encode_app_icon_results(out)
 }
 
 fn start_worker(world : World, s : Scope, data_root : String) -> ui::Worker[Cmd, Ev] {
@@ -261,6 +382,26 @@ fn start_og_worker(world : World, s : Scope) -> ui::Worker[Cmd, Ev] {
   worker
 }
 
+/// Dedicated background worker for app icon extraction so Shell/WIC/NSWorkspace icon IO never stalls Launch or LoadApps.
+fn start_icon_worker(s : Scope) -> ui::Worker[Cmd, Ev] {
+  let (worker, ctx) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  spawn(s, fn() -> Unit {
+    ctx.run_loop(fn(cmd : Cmd, emit : (Ev) -> Unit) {
+      match cmd {
+        Cmd::ExtractAppIcons(wire) => emit(Ev::AppIconsExtracted(extract_app_icons_wire(wire)))
+        Cmd::Icon(path) => {
+          let png = desktop::icon(path)
+          if png.length() > 0 {
+            emit(Ev::Icon(path, codec::base64(png)))
+          }
+        }
+        _ => ()
+      }
+    })
+  })
+  worker
+}
+
 fn is_storage_cmd(cmd : Cmd) -> Bool {
   match cmd {
     Cmd::LoadSettings | Cmd::SaveSettings(_) | Cmd::RecordUse(_, _, _, _) |
@@ -269,6 +410,7 @@ fn is_storage_cmd(cmd : Cmd) -> Bool {
     Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::StageClipOcr(_) |
     Cmd::SaveClipOcr(_, _) | Cmd::LoadClipFavicon(_) | Cmd::SaveSiteFavicon(_, _, _, _) |
     Cmd::PrepareLinkOg(_, _) | Cmd::SaveLinkOg(_, _, _, _, _, _, _, _, _, _, _, _, _, _) |
+    Cmd::LoadAppIcons | Cmd::SaveAppIcons(_) | Cmd::PruneAppIcons(_) |
     Cmd::FlushClips | Cmd::OpenClipImage(_) | Cmd::ResolveClipUrl(_) => true
     _ => false
   }
@@ -288,6 +430,7 @@ fn bind_workers(
   capture_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
   ocr_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
   og_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
+  icon_worker~ : Option[ui::Worker[Cmd, Ev]] = None,
 ) -> Kite {
   let k = Kite::new(sys, fn(cmd : Cmd) {
     match cmd {
@@ -305,6 +448,11 @@ fn bind_workers(
         match og_worker {
           Some(gw) => gw.send(cmd) |> ignore
           None => ()
+        }
+      Cmd::Icon(_) | Cmd::ExtractAppIcons(_) =>
+        match icon_worker {
+          Some(iw) => iw.send(cmd) |> ignore
+          None => worker.send(cmd) |> ignore
         }
       Cmd::Wait(_, _) => timer.send(cmd) |> ignore
       Cmd::FetchUpdateFeed(_, _) => updater_worker.send(cmd) |> ignore
@@ -338,6 +486,10 @@ fn bind_workers(
   }
   match og_worker {
     Some(gw) => gw.bind(receive)
+    None => ()
+  }
+  match icon_worker {
+    Some(iw) => iw.bind(receive)
     None => ()
   }
   updater_worker.bind(receive)
@@ -470,6 +622,42 @@ pub fn handle_storage(world : World, store : ClipStore, cmd : Cmd, emit : (Ev) -
         None => ()
       }
     }
+    Cmd::LoadAppIcons => {
+      let rows = store.load_all_app_icons(world)
+      let total = rows.length()
+      if total == 0 {
+        emit(Ev::AppIconsChunk("", true))
+      } else {
+        let chunk_size = 48
+        let mut i = 0
+        while i < total {
+          let end = if i + chunk_size < total { i + chunk_size } else { total }
+          let chunk : Array[(String, Int64, Int, String)] = []
+          for j in i..<end {
+            let (path, fetched_at, status, png) = rows[j]
+            let png64 = if status == 1 && png.length() > 0 { codec::base64(png) } else { "" }
+            chunk.push((path, fetched_at, status, png64))
+          }
+          emit(Ev::AppIconsChunk(encode_app_icon_cache_chunk(chunk), end >= total))
+          i = end
+        }
+      }
+    }
+    Cmd::SaveAppIcons(wire) => {
+      let parsed = decode_app_icon_results(wire)
+      if parsed.length() > 0 {
+        let entries : Array[(String, Bool, Bytes)] = []
+        for r in parsed {
+          let (path, ok, png64) = r
+          let png = if ok && png64 != "" { codec::from_base64(png64) } else { Bytes::new(0) }
+          entries.push((path, ok, png))
+        }
+        store.save_app_icons(world, entries, updater_sys::wall_unix()) |> ignore
+      }
+    }
+    Cmd::PruneAppIcons(wire) => {
+      store.prune_app_icons(world, decode_app_icon_paths(wire)) |> ignore
+    }
     Cmd::OpenClipImage(id) => {
       let ok = match store.read_payload(world, id) {
         Some((payload, thumb)) => desktop::open_clip_payload(id, payload, thumb)
@@ -512,6 +700,7 @@ pub fn handle_native(world : World, data_root : String, cmd : Cmd, emit : (Ev) -
         emit(Ev::Icon(path, codec::base64(png)))
       }
     }
+    Cmd::ExtractAppIcons(wire) => emit(Ev::AppIconsExtracted(extract_app_icons_wire(wire)))
     Cmd::SystemAction(action, message) => emit(Ev::SystemAction(message, desktop::system_action(action)))
     Cmd::Launch(path) => emit(Ev::Launched(path, desktop::launch(path)))
     Cmd::LaunchAdmin(path) => emit(Ev::LaunchedAdmin(path, desktop::launch_admin(path)))

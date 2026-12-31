@@ -70,7 +70,8 @@ let SCHEMA_SQL : String =
   "CREATE INDEX IF NOT EXISTS idx_clips_fp ON clips(fingerprint); " +
   "CREATE TABLE IF NOT EXISTS clip_small_payload (clip_id INTEGER PRIMARY KEY, sealed_blob BLOB NOT NULL); " +
   "CREATE TABLE IF NOT EXISTS pending_deletes (rel_path TEXT PRIMARY KEY, created_at INTEGER NOT NULL); " +
-  "CREATE TABLE IF NOT EXISTS site_favicons (origin_fp BLOB PRIMARY KEY, fetched_at INTEGER NOT NULL, status INTEGER NOT NULL, dark_glyph INTEGER NOT NULL DEFAULT 0, sealed_png BLOB);"
+  "CREATE TABLE IF NOT EXISTS site_favicons (origin_fp BLOB PRIMARY KEY, fetched_at INTEGER NOT NULL, status INTEGER NOT NULL, dark_glyph INTEGER NOT NULL DEFAULT 0, sealed_png BLOB); " +
+  "CREATE TABLE IF NOT EXISTS app_icons (path TEXT PRIMARY KEY, fetched_at INTEGER NOT NULL, status INTEGER NOT NULL, png BLOB);"
 
 pub fn open_kitebar_db(world : World, data_root : String) -> Result[sqlite::Db, String] {
   if !ensure_data_dir(world, data_root) {

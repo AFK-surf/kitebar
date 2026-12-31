@@ -1,0 +1,275 @@
+import "codec"
+import "fs"
+import "signals"
+import "ui"
+
+test "app_icons: ClipStore persistence, SWR failure preservation, negative cache, and uninstall pruning" (w : World) {
+  let root = store_root(w, "app-icons-store")
+  let data = fs::join(root, "surf.afk.kitebar")
+  let store = ClipStore::new(data, file_only_key=true)
+  let t1 = 1800000000L
+  let p_steam = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Steam.lnk"
+  let p_term = "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+  let p_missing = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Broken.lnk"
+  let png_steam = "\x89PNG\r\n\x1a\nsteam-icon-v1".to_bytes()
+  let png_term = "\x89PNG\r\n\x1a\nterm-icon-v1".to_bytes()
+
+  debug_assert(store.load_all_app_icons(w).length() == 0, "fresh db has no app icons")
+  debug_assert(
+    store.save_app_icons(w, [(p_steam, true, png_steam), (p_term, true, png_term), (p_missing, false, Bytes::new(0))], t1),
+    "batched save succeeds",
+  )
+
+  let loaded = store.load_all_app_icons(w)
+  debug_assert(loaded.length() == 3, "reloaded 3 app icon entries")
+  let mut found_steam = false
+  let mut found_term = false
+  let mut found_missing = false
+  for r in loaded {
+    let (p, ts, st, b) = r
+    if p == p_steam {
+      found_steam = ts == t1 && st == 1 && b == png_steam
+    } else if p == p_term {
+      found_term = ts == t1 && st == 1 && b == png_term
+    } else if p == p_missing {
+      found_missing = ts == t1 && st == 2 && b.length() == 0
+    }
+  }
+  debug_assert(found_steam && found_term && found_missing, "status, timestamps, and PNG bytes round-trip")
+
+  // SWR failure preservation: failed re-extraction never overwrites a cached valid PNG and writes 6h backoff.
+  let t2 = t1 + APP_ICON_FRESH_TTL_SECS + 120L
+  debug_assert(store.save_app_icons(w, [(p_steam, false, Bytes::new(0))], t2), "failed SWR write succeeds")
+  let after_fail = store.load_all_app_icons(w)
+  let expected_backoff = t2 - APP_ICON_FRESH_TTL_SECS + APP_ICON_FAIL_TTL_SECS
+  let mut preserved = false
+  for r in after_fail {
+    if r.0 == p_steam {
+      preserved = r.2 == 1 && r.3 == png_steam && r.1 == expected_backoff
+    }
+  }
+  debug_assert(preserved, "SWR failure preserves valid PNG with 6h retry backoff")
+
+  // Uninstall pruning removes only absent paths; empty keep list never wipes the table.
+  debug_assert(store.prune_app_icons(w, []) == 0, "empty app scan never wipes cache")
+  debug_assert(store.prune_app_icons(w, [p_steam, p_missing]) == 1, "pruned uninstalled Terminal icon")
+  debug_assert(store.prune_app_icons(w, [p_steam, p_missing]) == 0, "second prune is no-op")
+  let after_prune = store.load_all_app_icons(w)
+  debug_assert(after_prune.length() == 2, "only kept entries remain after prune")
+  store.close(w)
+}
+
+test "app_icons: warm DB startup serves 0ms icons, clips never evict app icons, cold prewarm prioritizes and urgent search jumps queue" {
+  let p_fav = "C:\\Apps\\Fav.lnk"
+  let p_used = "C:\\Apps\\Used.lnk"
+  let p_steam = "C:\\Apps\\Steam.lnk"
+  let all_paths : Array[String] = [p_fav, p_used, p_steam]
+  for i in 0..<10 {
+    all_paths.push("C:\\Apps\\Extra\{i}.lnk")
+  }
+  for p in all_paths {
+    ui::forget_image("app:" + p)
+  }
+
+  let clock = signals::ref_new(1800000000L)
+  let app_gen = signals::ref_new(1)
+  let calls = Calls::new([])
+  let sys = Sys::{
+    ..fixture_sys(calls, mac=false),
+    persistent_clips: true,
+    now_unix: fn() { clock.v },
+    apps_generation: fn() { app_gen.v },
+  }
+
+  // Part A: Warm DB startup loads cached icons in one chunk -> 0 extractions and immune to clip LRU eviction.
+  let warm_extracts : Array[Array[String]] = []
+  let warm_cmds : Array[String] = []
+  let kw = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::LoadAppIcons => warm_cmds.push("load_app_icons")
+      Cmd::ExtractAppIcons(wire) => warm_extracts.push(decode_app_icon_paths(wire))
+      Cmd::PruneAppIcons(_) => warm_cmds.push("prune")
+      _ => ()
+    }
+  })
+  kw.start_app_icons_load()
+  debug_assert(warm_cmds == ["load_app_icons"], "start_app_icons_load dispatches Cmd::LoadAppIcons")
+  let png_a = "\x89PNG\r\n\x1a\nwarm-fav".to_bytes()
+  let png_b = "\x89PNG\r\n\x1a\nwarm-used".to_bytes()
+  let png_c = "\x89PNG\r\n\x1a\nwarm-steam".to_bytes()
+  let before_icons_ver = kw.icons.get()
+  kw.event(Ev::AppIconsChunk(encode_app_icon_cache_chunk([
+    (p_fav, clock.v, 1, codec::base64(png_a)),
+    (p_used, clock.v, 1, codec::base64(png_b)),
+    (p_steam, clock.v, 1, codec::base64(png_c)),
+  ]), true))
+  debug_assert(kw.icons.get() == before_icons_ver + 1, "chunk bumps icons signal once for whole batch")
+  kw.event(Ev::Apps(apps_text([("Fav", p_fav), ("Used", p_used), ("Steam", p_steam)])))
+  debug_assert(warm_extracts.length() == 0, "fresh DB cache requires zero native icon extraction")
+  kw.want_picture("app:" + p_steam)
+  debug_assert(warm_extracts.length() == 0, "want_picture on cached app icon is O(1) with zero extraction")
+
+  // Filling clip thumbnails past pictures_cap (96) must never evict app icons.
+  for i in 0..<(pictures_cap + 20) {
+    kw.keep_picture("clip:\{i}", "\x89PNG\r\n\x1a\nclip-\{i}".to_bytes())
+  }
+  debug_assert(!ui::has_image("clip:0"), "old clip thumbnail evicted past pictures_cap")
+  debug_assert(
+    ui::has_image("app:" + p_fav) && ui::has_image("app:" + p_used) && ui::has_image("app:" + p_steam),
+    "clip thumbnail LRU never evicts app icons",
+  )
+
+  // Clean global image map before Part B.
+  for p in all_paths {
+    ui::forget_image("app:" + p)
+  }
+  for i in 0..<(pictures_cap + 20) {
+    ui::forget_image("clip:\{i}")
+  }
+
+  // Part B: Cold startup prioritizes favorites & most-used, urgent typing jumps queue LIFO, saves batch & flush on quit.
+  let cold_extracts : Array[Array[String]] = []
+  let cold_saves : Array[Array[(String, Bool, String)]] = []
+  let cold_order : Array[String] = []
+  let kc = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::ExtractAppIcons(wire) => {
+        cold_extracts.push(decode_app_icon_paths(wire))
+        cold_order.push("extract")
+      }
+      Cmd::SaveAppIcons(wire) => {
+        cold_saves.push(decode_app_icon_results(wire))
+        cold_order.push("save")
+      }
+      Cmd::PruneAppIcons(_) => cold_order.push("prune")
+      Cmd::FlushClips => cold_order.push("flush_clips")
+      _ => ()
+    }
+  })
+  kc.settings_came(settings_text(Settings::{
+    ..default_settings(),
+    favorites: ["app:" + p_fav],
+    uses: [Use::{ id: "app:" + p_used, count: 5, last: 10 }],
+  }))
+  kc.start_app_icons_load()
+  let app_list : Array[(String, String)] = []
+  for i in 0..<10 {
+    app_list.push(("Extra\{i}", "C:\\Apps\\Extra\{i}.lnk"))
+  }
+  app_list.push(("Steam", p_steam))
+  app_list.push(("Used", p_used))
+  app_list.push(("Fav", p_fav))
+  // Deliver Ev::Apps BEFORE DB chunk arrives to verify ordering safety.
+  kc.event(Ev::Apps(apps_text(app_list)))
+  debug_assert(cold_extracts.length() == 0, "waits for DB chunk before starting cold prewarm")
+  kc.event(Ev::AppIconsChunk("", true))
+  debug_assert(cold_extracts.length() == 1, "cold prewarm starts once DB load completes")
+  debug_assert(cold_extracts[0].length() == 8, "background prewarm uses batch of 8")
+  debug_assert(cold_extracts[0][0] == p_fav && cold_extracts[0][1] == p_used, "favorites and most-used lead cold prewarm")
+
+  // While batch 0 is in-flight, user types intermediate keystroke (Extra9) then settles on Steam: LIFO jump!
+  let p_stale = "C:\\Apps\\Extra9.lnk"
+  kc.want_picture("app:" + p_stale)
+  kc.want_picture("app:" + p_steam)
+
+  // Complete batch 0.
+  let b0_res : Array[(String, Bool, String)] = []
+  for p in cold_extracts[0] {
+    b0_res.push((p, true, codec::base64(("\x89PNG\r\n\x1a\n" + p).to_bytes())))
+  }
+  kc.event(Ev::AppIconsExtracted(encode_app_icon_results(b0_res)))
+  debug_assert(cold_extracts.length() == 2 && cold_extracts[1] == [p_steam], "newest urgent visible row jumps ahead in batch=1")
+
+  // Complete Steam, then stale Extra9, then remaining background batch.
+  kc.event(Ev::AppIconsExtracted(encode_app_icon_results([(p_steam, true, codec::base64(png_c))])))
+  debug_assert(ui::has_image("app:" + p_steam), "Steam icon live immediately after urgent extract")
+  debug_assert(cold_extracts.length() == 3 && cold_extracts[2] == [p_stale], "second urgent item follows")
+  kc.event(Ev::AppIconsExtracted(encode_app_icon_results([(p_stale, true, codec::base64(png_a))])))
+  while cold_extracts.length() > 0 && kc.app_icon_busy.v {
+    let last_batch = cold_extracts[cold_extracts.length() - 1]
+    let res : Array[(String, Bool, String)] = []
+    for p in last_batch {
+      res.push((p, true, codec::base64(("\x89PNG\r\n\x1a\n" + p).to_bytes())))
+    }
+    kc.event(Ev::AppIconsExtracted(encode_app_icon_results(res)))
+  }
+  debug_assert(cold_saves.length() >= 1, "batched SaveAppIcons flushed once queue drained")
+  for p in all_paths {
+    debug_assert(ui::has_image("app:" + p), "every app icon prewarmed: " + p)
+  }
+
+  // Part C: SWR after 7 days keeps cached icon visible, preserves on failure, and prunes uninstalled apps on gen bump.
+  clock.v = clock.v + APP_ICON_FRESH_TTL_SECS + 60L
+  let ex_before_swr = cold_extracts.length()
+  kc.want_picture("app:" + p_fav)
+  debug_assert(ui::has_image("app:" + p_fav), "SWR keeps cached icon visible with zero placeholder flash")
+  debug_assert(cold_extracts.length() == ex_before_swr + 1 && cold_extracts[ex_before_swr] == [p_fav], "stale app icon revalidates in background")
+  kc.event(Ev::AppIconsExtracted(encode_app_icon_results([(p_fav, false, "")])))
+  debug_assert(ui::has_image("app:" + p_fav), "failed SWR preserves in-RAM valid icon")
+
+  // Directory watcher generation bump + app uninstalled -> prunes removed app & triggers SWR refresh.
+  clock.v = clock.v + 120L
+  app_gen.v = 2
+  kc.start_apps_load()
+  let ex_before_gen = cold_extracts.length()
+  let trimmed : Array[(String, String)] = [("Fav", p_fav), ("Used", p_used), ("Steam", p_steam)]
+  kc.event(Ev::Apps(apps_text(trimmed)))
+  debug_assert(!ui::has_image("app:" + p_stale), "uninstalled app icon evicted from RAM")
+  debug_assert(cold_order.contains("prune"), "uninstalled app triggers Cmd::PruneAppIcons")
+  debug_assert(ui::has_image("app:" + p_steam), "surviving app icons stay visible during gen-bump SWR")
+  debug_assert(cold_extracts.length() == ex_before_gen + 1, "gen-bump triggers background SWR refresh")
+
+  // Quit flushes pending app icon saves before Cmd::FlushClips.
+  kc.app_icon_pending_saves.v.push((p_steam, true, codec::base64(png_c)))
+  cold_order.clear()
+  kc.request_quit()
+  debug_assert(cold_order == ["save", "flush_clips"], "request_quit flushes pending app icon saves before FlushClips")
+
+  for p in all_paths {
+    ui::forget_image("app:" + p)
+  }
+}
+
+test "app_icons: dedicated icon_worker isolates icon extraction from Launch and LoadApps" {
+  let (worker, io) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (icon_worker, icon_io) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (timer, _tc) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (updater_worker, _up) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (update_timer, _ut) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let (update_sched, _us) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let calls = Calls::new([])
+  let k = bind_workers(
+    fixture_sys(calls, mac=false),
+    worker, timer, updater_worker, update_timer, update_sched,
+    icon_worker=Some(icon_worker),
+  )
+  (k.send)(Cmd::ExtractAppIcons(encode_app_icon_paths(["C:\\Apps\\Steam.lnk"])))
+  (k.send)(Cmd::Icon("C:\\Apps\\Other.lnk"))
+  (k.send)(Cmd::LoadApps)
+  (k.send)(Cmd::Launch("C:\\Apps\\Steam.lnk"))
+  worker.close()
+  icon_worker.close()
+  timer.close()
+  updater_worker.close()
+  update_timer.close()
+  update_sched.close()
+
+  let main_cmds : Array[String] = []
+  io.run_loop(fn(c : Cmd, _emit : (Ev) -> Unit) {
+    match c {
+      Cmd::LoadApps => main_cmds.push("apps")
+      Cmd::Launch(_) => main_cmds.push("launch")
+      _ => main_cmds.push("unexpected")
+    }
+  })
+  let icon_cmds : Array[String] = []
+  icon_io.run_loop(fn(c : Cmd, _emit : (Ev) -> Unit) {
+    match c {
+      Cmd::ExtractAppIcons(_) => icon_cmds.push("extract")
+      Cmd::Icon(_) => icon_cmds.push("icon")
+      _ => icon_cmds.push("unexpected")
+    }
+  })
+  debug_assert(main_cmds == ["apps", "launch"], "main worker stays free of icon work")
+  debug_assert(icon_cmds == ["extract", "icon"], "dedicated icon_worker receives all icon extraction commands")
+}

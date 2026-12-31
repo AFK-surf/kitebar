@@ -225,6 +225,23 @@ pub struct Kite {
   favicons_revalidated_at : signals::Ref[Map[String, Int64]]
   favicons_dark_origins : signals::Signal[Array[String]]
   favicons_ver : signals::Signal[Int]
+  /// Dedicated app icon store, priority prewarm queue, SWR timestamps, and batched DB persistence.
+  app_icon_keys : signals::Ref[Array[String]]
+  app_icon_known_paths : signals::Ref[Array[String]]
+  app_icon_fetched_at : signals::Ref[Map[String, Int64]]
+  app_icon_status : signals::Ref[Map[String, Int]]
+  app_icon_revalidated_at : signals::Ref[Map[String, Int64]]
+  app_icon_urgent : signals::Ref[Array[String]]
+  app_icon_queue : signals::Ref[Array[String]]
+  app_icon_busy : signals::Ref[Bool]
+  app_icon_inflight : signals::Ref[Array[String]]
+  app_icon_pending_saves : signals::Ref[Array[(String, Bool, String)]]
+  app_icons_db_loading : signals::Ref[Bool]
+  app_icons_db_loaded : signals::Ref[Bool]
+  app_icons_pending_prewarm : signals::Ref[Bool]
+  app_icons_pending_force : signals::Ref[Bool]
+  apps_loaded_once : signals::Ref[Bool]
+  apps_reload_manual : signals::Ref[Bool]
   /// Pre-v3 image clip IDs already queried for lazy metadata backfill this session.
   meta_asked : signals::Ref[Array[Int]]
   /// Only the current wake may retry a paste. No clip data crosses the worker boundary.
@@ -539,6 +556,22 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     favicons_revalidated_at: signals::ref_new(Map::new()),
     favicons_dark_origins: signals::signal_by([], same=fn(a, b) { a == b }),
     favicons_ver: signals::signal(0),
+    app_icon_keys: signals::ref_new([]),
+    app_icon_known_paths: signals::ref_new([]),
+    app_icon_fetched_at: signals::ref_new(Map::new()),
+    app_icon_status: signals::ref_new(Map::new()),
+    app_icon_revalidated_at: signals::ref_new(Map::new()),
+    app_icon_urgent: signals::ref_new([]),
+    app_icon_queue: signals::ref_new([]),
+    app_icon_busy: signals::ref_new(false),
+    app_icon_inflight: signals::ref_new([]),
+    app_icon_pending_saves: signals::ref_new([]),
+    app_icons_db_loading: signals::ref_new(false),
+    app_icons_db_loaded: signals::ref_new(!sys.persistent_clips),
+    app_icons_pending_prewarm: signals::ref_new(false),
+    app_icons_pending_force: signals::ref_new(false),
+    apps_loaded_once: signals::ref_new(false),
+    apps_reload_manual: signals::ref_new(false),
     meta_asked: signals::ref_new([]),
     paste_wake: signals::ref_new(None),
     paste_seq: signals::ref_new(0),
@@ -1809,10 +1842,18 @@ fn Kite::forget_clip_images(self : Kite) -> Unit {
   self.asked.v = kept_asked
 }
 
-/// Pictures kept at most: past it the least recently wanted are let go of.
+/// Pictures kept at most: past it the least recently wanted are let go of (clip thumbnails only).
 pub let pictures_cap : Int = 96
 
 pub let favicons_cap : Int = 128
+
+pub let app_icons_cap : Int = 2048
+
+let app_icon_bg_batch : Int = 8
+
+let app_icon_save_batch : Int = 24
+
+let app_icon_urgent_cap : Int = 24
 
 fn remove_word(xs : Array[String], x : String) -> Array[String] {
   let out : Array[String] = []
@@ -1951,8 +1992,342 @@ pub fn Kite::seed_favicon_meta(self : Kite, origin : String, dark_glyph : Bool) 
   self.favicons_ver.set(self.favicons_ver.get() + 1)
 }
 
+pub fn Kite::start_app_icons_load(self : Kite) -> Unit {
+  if !self.sys.persistent_clips {
+    return
+  }
+  self.app_icons_db_loading.v = true
+  self.app_icons_db_loaded.v = false
+  (self.send)(Cmd::LoadAppIcons)
+}
+
+fn Kite::track_app_icon_path(self : Kite, path : String) -> Unit {
+  if path != "" && !self.app_icon_status.v.contains(path) {
+    self.app_icon_known_paths.v.push(path)
+  }
+}
+
+fn Kite::keep_app_icon(self : Kite, path : String, png : Bytes, fetched_at~ : Int64 = 0L, notify~ : Bool = true) -> Unit {
+  if path == "" || png.length() == 0 {
+    return
+  }
+  let key = "app:" + path
+  let had = self.app_icon_status.v.get(path) == Some(1)
+  self.track_app_icon_path(path)
+  ui::add_image(key, png)
+  if !had {
+    self.app_icon_keys.v.push(key)
+    while self.app_icon_keys.v.length() > app_icons_cap {
+      let evicted = self.app_icon_keys.v[0]
+      self.app_icon_keys.v.remove(0) |> ignore
+      ui::forget_image(evicted)
+      if evicted.starts_with("app:") {
+        let ep = evicted.slice(4, evicted.length())
+        self.app_icon_status.v.remove(ep)
+        self.app_icon_fetched_at.v.remove(ep)
+      }
+    }
+  }
+  self.app_icon_status.v.set(path, 1)
+  if fetched_at > 0L {
+    self.app_icon_fetched_at.v.set(path, fetched_at)
+  }
+  if notify {
+    self.icons.set(self.icons.get() + 1)
+  }
+}
+
+fn Kite::record_app_icon_failure(self : Kite, path : String, now : Int64) -> Unit {
+  if path == "" {
+    return
+  }
+  let key = "app:" + path
+  if self.app_icon_status.v.get(path) == Some(1) && ui::has_image(key) {
+    if now > 0L {
+      let backoff_at = if now > APP_ICON_FRESH_TTL_SECS - APP_ICON_FAIL_TTL_SECS {
+        now - APP_ICON_FRESH_TTL_SECS + APP_ICON_FAIL_TTL_SECS
+      } else {
+        now
+      }
+      self.app_icon_fetched_at.v.set(path, backoff_at)
+    }
+    return
+  }
+  self.track_app_icon_path(path)
+  self.app_icon_status.v.set(path, 2)
+  if now > 0L {
+    self.app_icon_fetched_at.v.set(path, now)
+  }
+}
+
+fn Kite::flush_pending_app_icon_saves(self : Kite) -> Unit {
+  if !self.sys.persistent_clips || self.app_icon_pending_saves.v.length() == 0 {
+    return
+  }
+  let wire = encode_app_icon_results(self.app_icon_pending_saves.v)
+  self.app_icon_pending_saves.v = []
+  if wire != "" {
+    (self.send)(Cmd::SaveAppIcons(wire))
+  }
+}
+
+fn Kite::enqueue_app_icon_bg(self : Kite, path : String) -> Unit {
+  if !self.sys.persistent_clips || self.smoke.v || path == "" {
+    return
+  }
+  if self.app_icon_inflight.v.contains(path) || self.app_icon_urgent.v.contains(path) || self.app_icon_queue.v.contains(path) {
+    return
+  }
+  let now = (self.sys.now_unix)()
+  match self.app_icon_revalidated_at.v.get(path) {
+    Some(at) if now <= 0L || (now - at < APP_ICON_FAIL_TTL_SECS) => return
+    _ => ()
+  }
+  self.app_icon_queue.v.push(path)
+  self.pump_app_icons()
+}
+
+fn Kite::want_app_icon(self : Kite, path : String) -> Unit {
+  if path == "" {
+    return
+  }
+  let key = "app:" + path
+  if ui::has_image(key) {
+    if self.sys.persistent_clips && !self.smoke.v {
+      let now = (self.sys.now_unix)()
+      match self.app_icon_fetched_at.v.get(path) {
+        Some(ts) if now > 0L && ts > 0L && now - ts > APP_ICON_FRESH_TTL_SECS =>
+          self.enqueue_app_icon_bg(path)
+        _ => ()
+      }
+    }
+    return
+  }
+  if !self.sys.persistent_clips {
+    if self.asked.v.contains(key) {
+      return
+    }
+    self.asked.v.push(key)
+    (self.send)(Cmd::Icon(path))
+    return
+  }
+  if self.smoke.v || self.app_icons_db_loading.v {
+    return
+  }
+  let now = (self.sys.now_unix)()
+  if self.app_icon_status.v.get(path) == Some(2) {
+    match self.app_icon_fetched_at.v.get(path) {
+      Some(ts) if now <= 0L || (now - ts < APP_ICON_FAIL_TTL_SECS) => return
+      _ => ()
+    }
+  }
+  match self.app_icon_revalidated_at.v.get(path) {
+    Some(at) if now <= 0L || (now - at < APP_ICON_FAIL_TTL_SECS) => return
+    _ => ()
+  }
+  if self.app_icon_inflight.v.contains(path) {
+    return
+  }
+  let next : Array[String] = [path]
+  for p in self.app_icon_urgent.v {
+    if p != path && next.length() < app_icon_urgent_cap {
+      next.push(p)
+    }
+  }
+  self.app_icon_urgent.v = next
+  if self.app_icon_queue.v.contains(path) {
+    self.app_icon_queue.v = remove_word(self.app_icon_queue.v, path)
+  }
+  self.pump_app_icons()
+}
+
+fn Kite::prune_removed_app_icons(self : Kite, apps : Array[(String, String)]) -> Unit {
+  if apps.length() == 0 {
+    return
+  }
+  let keep : Map[String, Bool] = Map::new()
+  let keep_list : Array[String] = []
+  for a in apps {
+    if a.1 != "" && !keep.contains(a.1) {
+      keep.set(a.1, true)
+      keep_list.push(a.1)
+    }
+  }
+  let mut removed = false
+  let kept_known : Array[String] = []
+  for p in self.app_icon_known_paths.v {
+    if keep.contains(p) {
+      kept_known.push(p)
+    } else {
+      removed = true
+      ui::forget_image("app:" + p)
+      self.app_icon_status.v.remove(p)
+      self.app_icon_fetched_at.v.remove(p)
+      self.app_icon_revalidated_at.v.remove(p)
+    }
+  }
+  if !removed {
+    return
+  }
+  self.app_icon_known_paths.v = kept_known
+  let kept_keys : Array[String] = []
+  for key in self.app_icon_keys.v {
+    if key.starts_with("app:") && keep.contains(key.slice(4, key.length())) {
+      kept_keys.push(key)
+    }
+  }
+  self.app_icon_keys.v = kept_keys
+  let kept_urgent : Array[String] = []
+  for p in self.app_icon_urgent.v {
+    if keep.contains(p) { kept_urgent.push(p) }
+  }
+  self.app_icon_urgent.v = kept_urgent
+  let kept_queue : Array[String] = []
+  for p in self.app_icon_queue.v {
+    if keep.contains(p) { kept_queue.push(p) }
+  }
+  self.app_icon_queue.v = kept_queue
+  if self.sys.persistent_clips {
+    let wire = encode_app_icon_paths(keep_list)
+    if wire != "" {
+      (self.send)(Cmd::PruneAppIcons(wire))
+    }
+  }
+}
+
+fn Kite::schedule_app_icon_prewarm(self : Kite, force~ : Bool = false) -> Unit {
+  if !self.sys.persistent_clips || self.smoke.v {
+    return
+  }
+  if self.app_icons_db_loading.v {
+    self.app_icons_pending_prewarm.v = true
+    self.app_icons_pending_force.v = self.app_icons_pending_force.v || force
+    return
+  }
+  let apps = signals::untracked(fn() { self.apps.get() })
+  if apps.length() == 0 {
+    return
+  }
+  let valid : Map[String, Bool] = Map::new()
+  for a in apps {
+    if a.1 != "" { valid.set(a.1, true) }
+  }
+  let now = (self.sys.now_unix)()
+  let seen : Map[String, Bool] = Map::new()
+  let next : Array[String] = []
+  let consider = fn(path : String) -> Unit {
+    if path == "" || !valid.contains(path) || seen.contains(path) {
+      return
+    }
+    seen.set(path, true)
+    if self.app_icon_inflight.v.contains(path) || self.app_icon_urgent.v.contains(path) {
+      return
+    }
+    let has = ui::has_image("app:" + path)
+    if force {
+      match self.app_icon_revalidated_at.v.get(path) {
+        Some(at) if now > 0L && now - at < 60L => return
+        _ => ()
+      }
+      next.push(path)
+      return
+    }
+    match self.app_icon_revalidated_at.v.get(path) {
+      Some(at) if now <= 0L || (now - at < APP_ICON_FAIL_TTL_SECS) => return
+      _ => ()
+    }
+    if has {
+      match self.app_icon_fetched_at.v.get(path) {
+        Some(ts) if now > 0L && ts > 0L && now - ts > APP_ICON_FRESH_TTL_SECS =>
+          next.push(path)
+        _ => ()
+      }
+      return
+    }
+    if self.app_icon_status.v.get(path) == Some(2) {
+      match self.app_icon_fetched_at.v.get(path) {
+        Some(ts) if now <= 0L || (now - ts < APP_ICON_FAIL_TTL_SECS) => return
+        _ => ()
+      }
+    }
+    next.push(path)
+  }
+
+  let s = signals::untracked(fn() { self.settings.get() })
+  if signals::untracked(fn() { self.page.get() }) == Page::Search {
+    let visible = signals::untracked(fn() { self.rows.get() })
+    let mut n = 0
+    for r in visible {
+      if r.image.starts_with("app:") {
+        consider(r.image.slice(4, r.image.length()))
+        n += 1
+        if n >= 16 { break }
+      }
+    }
+  }
+  for id in s.favorites {
+    if id.starts_with("app:") {
+      consider(id.slice(4, id.length()))
+    }
+  }
+  for u in s.uses {
+    if u.id.starts_with("app:") {
+      consider(u.id.slice(4, u.id.length()))
+    }
+  }
+  for a in apps {
+    let base = app_basename(a.1)
+    let name = if base == "" { a.0.trim() } else { base }
+    if ["Finder", "Safari", "Notes", "Microsoft Edge", "Notepad", "记事本", "Calculator", "计算器", "Google Chrome", "微信", "WeChat"].contains(name) {
+      consider(a.1)
+    }
+  }
+  for a in apps {
+    consider(a.1)
+  }
+  self.app_icon_queue.v = next
+  self.pump_app_icons()
+}
+
+fn Kite::pump_app_icons(self : Kite) -> Unit {
+  if !self.sys.persistent_clips || self.smoke.v || self.app_icon_busy.v {
+    return
+  }
+  let batch : Array[String] = []
+  if self.app_icon_urgent.v.length() > 0 {
+    let p = self.app_icon_urgent.v[0]
+    self.app_icon_urgent.v.remove(0) |> ignore
+    if p != "" {
+      batch.push(p)
+    }
+  } else {
+    while self.app_icon_queue.v.length() > 0 && batch.length() < app_icon_bg_batch {
+      let p = self.app_icon_queue.v[0]
+      self.app_icon_queue.v.remove(0) |> ignore
+      if p != "" {
+        batch.push(p)
+      }
+    }
+  }
+  if batch.length() == 0 {
+    self.flush_pending_app_icon_saves()
+    return
+  }
+  let now = (self.sys.now_unix)()
+  for p in batch {
+    self.app_icon_revalidated_at.v.set(p, now)
+  }
+  self.app_icon_busy.v = true
+  self.app_icon_inflight.v = batch
+  (self.send)(Cmd::ExtractAppIcons(encode_app_icon_paths(batch)))
+}
+
 fn Kite::keep_picture(self : Kite, key : String, png : Bytes) -> Unit {
   if png.length() == 0 {
+    return
+  }
+  if key.starts_with("app:") {
+    self.keep_app_icon(key.slice(4, key.length()), png)
     return
   }
   ui::add_image(key, png)
@@ -1976,6 +2351,10 @@ pub fn Kite::want_picture(self : Kite, key : String) -> Unit {
     self.want_favicon(key.slice(4, key.length()))
     return
   }
+  if key.starts_with("app:") {
+    self.want_app_icon(key.slice(4, key.length()))
+    return
+  }
   if ui::has_image(key) {
     let kept = remove_word(self.pictures.v, key)
     kept.push(key)
@@ -1985,10 +2364,7 @@ pub fn Kite::want_picture(self : Kite, key : String) -> Unit {
   if self.asked.v.contains(key) {
     return
   }
-  if key.starts_with("app:") {
-    self.asked.v.push(key)
-    (self.send)(Cmd::Icon(key.slice(4, key.length())))
-  } else if key.starts_with("clip:") {
+  if key.starts_with("clip:") {
     let id = digits(key.slice(5, key.length()))
     if id >= 0 {
       if self.sys.persistent_clips {
@@ -2238,6 +2614,8 @@ fn Kite::command(self : Kite, id : String) -> Unit {
     "cmd:settings" => self.open_page(Page::Settings)
     "cmd:check-update" => self.open_updates(check=true)
     "cmd:reload" => {
+      self.apps_reload_manual.v = true
+      self.app_icon_revalidated_at.v = Map::new()
       self.start_apps_load()
       self.notice.set("正在重新载入应用…")
     }
@@ -3124,6 +3502,7 @@ fn Kite::request_quit(self : Kite) -> Unit {
   }
   self.pending_exit_action.v = Some("quit")
   (self.sys.monitor)(false) |> ignore
+  self.flush_pending_app_icon_saves()
   (self.send)(Cmd::FlushClips)
 }
 
@@ -3133,6 +3512,7 @@ pub fn Kite::apply_update(self : Kite) -> Unit {
       if self.sys.persistent_clips && self.pending_exit_action.v.is_none() {
         self.pending_exit_action.v = Some("apply-update")
         (self.sys.monitor)(false) |> ignore
+        self.flush_pending_app_icon_saves()
         (self.send)(Cmd::FlushClips)
         return
       }
@@ -4189,20 +4569,103 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
     Ev::Apps(text) => {
       let apps = apps_of_text(text)
       let admins = apps_admin_of_text(text)
+      let prev_loaded = self.apps_loaded_once.v
+      let prev_gen = self.apps_seen_gen.v
+      let next_gen = self.apps_loading_gen.v
+      let gen_changed = prev_loaded && next_gen != prev_gen
+      let manual_reload = self.apps_reload_manual.v
+      self.apps_loaded_once.v = true
+      self.apps_reload_manual.v = false
       signals::batch(fn() {
         self.apps.set(apps)
         self.admin_apps.set(admins)
       })
       self.apps_loaded_at_ms.v = Some(hostapi::now())
-      self.apps_seen_gen.v = self.apps_loading_gen.v
+      self.apps_seen_gen.v = next_gen
       self.apps_loading.v = false
       if self.notice.get() == "正在重新载入应用…" {
         self.notice.set("已载入 \{apps.length()} 个应用")
       }
-      self.asked.v = []
+      let kept_asked : Array[String] = []
+      for key in self.asked.v {
+        if key.starts_with("clip:") {
+          kept_asked.push(key)
+        }
+      }
+      self.asked.v = kept_asked
+      if !self.app_icons_db_loading.v {
+        self.prune_removed_app_icons(apps)
+      }
+      self.schedule_app_icon_prewarm(force=gen_changed || manual_reload)
       if self.shown.get() && (self.sys.apps_generation)() != self.apps_seen_gen.v {
         self.start_apps_load()
       }
+    }
+    Ev::AppIconsChunk(wire, done) => {
+      let rows = decode_app_icon_cache_chunk(wire)
+      let mut added = false
+      for r in rows {
+        let (path, fetched_at, status, png64) = r
+        if status == 1 && png64 != "" {
+          let png = codec::from_base64(png64)
+          if png.length() > 0 {
+            self.keep_app_icon(path, png, fetched_at=fetched_at, notify=false)
+            added = true
+          }
+        } else if status == 2 {
+          self.track_app_icon_path(path)
+          self.app_icon_status.v.set(path, 2)
+          if fetched_at > 0L {
+            self.app_icon_fetched_at.v.set(path, fetched_at)
+          }
+        }
+      }
+      if added {
+        self.icons.set(self.icons.get() + 1)
+      }
+      if done {
+        self.app_icons_db_loading.v = false
+        self.app_icons_db_loaded.v = true
+        let apps = signals::untracked(fn() { self.apps.get() })
+        let force = self.app_icons_pending_force.v
+        self.app_icons_pending_prewarm.v = false
+        self.app_icons_pending_force.v = false
+        if apps.length() > 0 {
+          self.prune_removed_app_icons(apps)
+          self.schedule_app_icon_prewarm(force=force)
+        }
+      }
+    }
+    Ev::AppIconsExtracted(wire) => {
+      let rows = decode_app_icon_results(wire)
+      let now = (self.sys.now_unix)()
+      let mut added = false
+      for r in rows {
+        let (path, ok, png64) = r
+        if ok && png64 != "" {
+          let png = codec::from_base64(png64)
+          if png.length() > 0 {
+            self.keep_app_icon(path, png, fetched_at=now, notify=false)
+            added = true
+            self.app_icon_pending_saves.v.push((path, true, png64))
+          } else {
+            self.record_app_icon_failure(path, now)
+            self.app_icon_pending_saves.v.push((path, false, ""))
+          }
+        } else {
+          self.record_app_icon_failure(path, now)
+          self.app_icon_pending_saves.v.push((path, false, ""))
+        }
+      }
+      if added {
+        self.icons.set(self.icons.get() + 1)
+      }
+      if self.app_icon_pending_saves.v.length() >= app_icon_save_batch {
+        self.flush_pending_app_icon_saves()
+      }
+      self.app_icon_busy.v = false
+      self.app_icon_inflight.v = []
+      self.pump_app_icons()
     }
     Ev::Icon(path, png64) => {
       let key = "app:" + path

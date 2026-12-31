@@ -24,6 +24,12 @@ pub let OG_FRESH_TTL_SECS : Int64 = 604800L
 
 pub let OG_FAIL_RETRY_SECS : Int64 = 86400L
 
+pub let APP_ICON_FRESH_TTL_SECS : Int64 = 604800L
+
+pub let APP_ICON_FAIL_TTL_SECS : Int64 = 21600L
+
+pub let APP_ICON_CACHE_MAX : Int = 2048
+
 pub enum FaviconCache {
   Fresh(Bytes, Bool, Int64)
   Stale(Bytes, Bool, Int64)
@@ -2361,6 +2367,154 @@ pub fn ClipStore::save_favicon(
     d.exec("DELETE FROM site_favicons WHERE origin_fp NOT IN (SELECT origin_fp FROM site_favicons ORDER BY fetched_at DESC LIMIT 1000)")?
     Ok(())
   }).is_ok()
+}
+
+pub fn ClipStore::load_all_app_icons(
+  self : ClipStore,
+  world : World,
+) -> Array[(String, Int64, Int, Bytes)] {
+  let out : Array[(String, Int64, Int, Bytes)] = []
+  if !self.db_file_exists(world) && self.db.is_none() {
+    return out
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return out
+  }
+  match db.prepare("SELECT path, fetched_at, status, COALESCE(png, X'') FROM app_icons ORDER BY fetched_at DESC LIMIT 2048") {
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) => {
+            let path = match st.column_text(0) { Ok(v) => v, Err(_) => "" }
+            let fetched_at = match st.column_int64(1) { Ok(v) => v, Err(_) => 0L }
+            let status = match st.column_int64(2) { Ok(v) => v.to_int(), Err(_) => 0 }
+            let png = match st.column_blob(3) { Ok(v) => v, Err(_) => Bytes::new(0) }
+            if path != "" && (status == 1 || status == 2) {
+              out.push((path, fetched_at, status, png))
+            }
+          }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+pub fn ClipStore::save_app_icons(
+  self : ClipStore,
+  world : World,
+  entries : Array[(String, Bool, Bytes)],
+  now_sec : Int64,
+) -> Bool {
+  if entries.length() == 0 {
+    return true
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return false
+  }
+  let backoff_at = if now_sec > APP_ICON_FRESH_TTL_SECS - APP_ICON_FAIL_TTL_SECS {
+    now_sec - APP_ICON_FRESH_TTL_SECS + APP_ICON_FAIL_TTL_SECS
+  } else {
+    now_sec
+  }
+  db.transaction(fn(d : sqlite::Db) {
+    let ok_st = d.prepare(
+      "INSERT INTO app_icons (path, fetched_at, status, png) VALUES (?1, ?2, 1, ?3) " +
+      "ON CONFLICT(path) DO UPDATE SET fetched_at = excluded.fetched_at, status = 1, png = excluded.png",
+    )?
+    // SWR failure preservation: never overwrite a previously cached valid PNG with a negative marker.
+    let fail_st = d.prepare(
+      "INSERT INTO app_icons (path, fetched_at, status, png) VALUES (?1, ?2, 2, NULL) " +
+      "ON CONFLICT(path) DO UPDATE SET " +
+      "fetched_at = CASE WHEN app_icons.status = 1 THEN ?3 ELSE excluded.fetched_at END, " +
+      "status = CASE WHEN app_icons.status = 1 THEN 1 ELSE 2 END",
+    )?
+    for e in entries {
+      let (path, ok, png) = e
+      if path == "" {
+        continue
+      }
+      if ok && png.length() > 0 {
+        ok_st.reset()?
+        ok_st.clear_bindings()?
+        ok_st.bind_text(1, path)?
+        ok_st.bind_int64(2, now_sec)?
+        ok_st.bind_blob(3, png)?
+        let _ = ok_st.step()?
+      } else {
+        fail_st.reset()?
+        fail_st.clear_bindings()?
+        fail_st.bind_text(1, path)?
+        fail_st.bind_int64(2, now_sec)?
+        fail_st.bind_int64(3, backoff_at)?
+        let _ = fail_st.step()?
+      }
+    }
+    ok_st.finalize()?
+    fail_st.finalize()?
+    d.exec("DELETE FROM app_icons WHERE path NOT IN (SELECT path FROM app_icons ORDER BY fetched_at DESC LIMIT 2048)")?
+    Ok(())
+  }).is_ok()
+}
+
+pub fn ClipStore::prune_app_icons(
+  self : ClipStore,
+  world : World,
+  keep_paths : Array[String],
+) -> Int {
+  if keep_paths.length() == 0 {
+    return 0
+  }
+  if !self.db_file_exists(world) && self.db.is_none() {
+    return 0
+  }
+  let db = match self.ensure_db(world) {
+    Some(d) => d
+    None => return 0
+  }
+  let keep : Map[String, Bool] = Map::new()
+  for p in keep_paths {
+    if p != "" {
+      keep.set(p, true)
+    }
+  }
+  let stale : Array[String] = []
+  match db.prepare("SELECT path FROM app_icons") {
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(sqlite::StepResult::Row) => {
+            let p = match st.column_text(0) { Ok(v) => v, Err(_) => "" }
+            if p != "" && !keep.contains(p) {
+              stale.push(p)
+            }
+          }
+          _ => break
+        }
+      }
+      st.finalize() |> ignore
+    }
+    Err(_) => return 0
+  }
+  if stale.length() == 0 {
+    return 0
+  }
+  let tx = db.transaction(fn(d : sqlite::Db) {
+    let del = d.prepare("DELETE FROM app_icons WHERE path = ?1")?
+    for p in stale {
+      del.reset()?
+      del.clear_bindings()?
+      del.bind_text(1, p)?
+      let _ = del.step()?
+    }
+    del.finalize()
+  })
+  if tx.is_ok() { stale.length() } else { 0 }
 }
 
 pub fn ClipStore::delete_clip(self : ClipStore, world : World, id : Int, now_sec : Int64) -> Bool {
