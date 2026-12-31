@@ -18,21 +18,21 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "out"
-PIN = "b50e85852ecb57100de0e6ab2409bd8c8ebbb797"
+PIN = "abc8f487b9f48c2c586b84617dd50d26076ce5fc"
 # Every Invar package comes from this revision through Pion's git cache (pion.toml, engine/ and shots/).
-INVAR_PIN = "e07f4e72775a4869ce3dbd0bfa8edf3d83f4585f"
+INVAR_PIN = "275ea31a735149037f69bb780db36c84df288e36"
 INVAR_GIT = "https://github.com/AFK-surf/invar.git"
 RELEASE = f"https://github.com/AFK-surf/pion/releases/download/ci-toolchains-{PIN[0]}"
 # Pion's runtime builder and the helper it runs, from the same revision.
 RUNTIME_SCRIPTS = {
-    "build-runtime.sh": "d566cb18aaafb1400e43284fb8a7dc757232492cef7ca3c525615e24c3c23d04",
+    "build-runtime.sh": "fb03a83d88ebf8a3349bfd47236b287744b6ca86ed45c68eff013530c097ba32",
     "macos-version.sh": "011074b3f6f9aee3d4e359db556fe36a4cfb6fed89b777612280def7d72fcbea",
 }
 CCACHE = "ccache-4.14.4-windows-x86_64"
 CCACHE_SHA256 = "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e"
 ARCHIVES = {
-    "darwin": ("darwin-arm64.tar.gz", "60a7bbebf802d87fb411824389c461df2829d2a9a703a3922aff3ea9b8adf3cc"),
-    "win32": ("windows-x86_64.zip", "4ac029d648f1e59ebccb98fc84cfc49abc4076d05d3665771376fbe14960ae72"),
+    "darwin": ("darwin-arm64.tar.gz", "a356ce9a40d665dbe017c41750fbfd114ee65a706d689458483460e9e4c81e08"),
+    "win32": ("windows-x86_64.zip", "42129d90031c04b5362014d07e16b7a7109cc2dd7352fcb5d2f9d368edc8d6b2"),
 }
 WIN_LIBS = ["user32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "uuid.lib",
             "windowscodecs.lib", "shlwapi.lib", "cabinet.lib", "advapi32.lib", "powrprof.lib"]
@@ -284,8 +284,9 @@ def check_invar_pins():
 
 
 def fetch_invar(pionc, env, *packages):
-    # Resolve the locked dependencies into Pion's git cache and return the full Invar checkout there.
-    git_caches = set()
+    # Resolve the locked dependencies into Pion's git cache and return Invar's checkout there. It holds the packages
+    # the manifests name and, as the host links native code, all of the commit's files that are no Pion source.
+    checkouts = set()
     for package in packages:
         start = time.monotonic()
         print("+", pionc, "fetch", "--locked", package, flush=True)
@@ -293,12 +294,15 @@ def fetch_invar(pionc, env, *packages):
                              stdout=subprocess.PIPE, text=True).stdout
         print(f"Pion fetch {package} took {time.monotonic() - start:.2f}s", flush=True)
         report = json.loads(out)
-        if report.get("ok") is not True or not report.get("git_cache"):
-            raise SystemExit(f"pionc fetch --locked {package} did not report its git cache")
-        git_caches.add(report["git_cache"])
-    if len(git_caches) != 1:
-        raise SystemExit(f"Expected one Pion git cache, got {sorted(git_caches)}")
-    checkout = Path(git_caches.pop()) / "checkouts" / INVAR_PIN
+        hosts = [Path(dep["dir"]) for dep in report.get("packages", []) if dep["name"] == "host"]
+        if report.get("ok") is not True or len(hosts) != 1:
+            raise SystemExit(f"pionc fetch --locked {package} did not report where Invar's host is")
+        checkouts.add(hosts[0].parents[1])
+    if len(checkouts) != 1:
+        raise SystemExit(f"Expected one Invar checkout, got {sorted(map(str, checkouts))}")
+    checkout = checkouts.pop()
+    if checkout.name != INVAR_PIN:
+        raise SystemExit(f"Invar was fetched at another revision than {INVAR_PIN}: {checkout}")
     for need in ("packages/host/pion.toml", "packages/updater_cli/pion.toml", "scripts/invar", "LICENSE"):
         if not (checkout / need).is_file():
             raise SystemExit(f"Pinned Invar checkout lacks {need}: {checkout}")
@@ -347,6 +351,18 @@ def invar_audit(invar, pionc, env, ci):
         raise SystemExit(f"invar audit failed: ok={report.get('ok')} error_count={report.get('error_count')} "
                          f"warning_count={report.get('warning_count')}")
     print(f"Invar audit passed: 0 errors, {len(warnings)} warnings", flush=True)
+
+
+def ensure_nsis():
+    import win_installer
+
+    start = time.monotonic()
+    try:
+        win_installer.find_makensis()
+    except SystemExit:
+        run("choco", "install", "nsis", "--no-progress", "-y")
+        win_installer.find_makensis()
+    print(f"NSIS setup took {time.monotonic() - start:.2f}s", flush=True)
 
 
 def reset_pion_env():
@@ -684,8 +700,10 @@ def main():
             ccache, env = None, dict(os.environ)
         pionc = home / ("bin/pionc.exe" if windows else "bin/pionc")
         if ci:
-            pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=4 if windows else 3))
             native = pool.submit(native_tests, windows)
+            # Only packaging needs NSIS: install it while the app is fetched and built.
+            nsis = pool.submit(ensure_nsis) if windows else None
             # Fetch needs only the compiler. Pass a snapshot before setting runtime paths.
             deps = pool.submit(fetch_invar, pionc, dict(env), ".", *(["shots"] if windows else []))
             if not windows:
@@ -721,6 +739,8 @@ def main():
         updater_cmd = (pionc, "build", "--release", str(invar / "packages/updater_cli"), "-o", helper)
         if ci:
             desktop_ci(pool, native, invar, pionc, env, release, updater_cmd, windows)
+            if nsis is not None:
+                nsis.result()
         else:
             if run_tests:
                 run_pion(pionc, "test", ".", env=dict(env, INVAR_NO_SINGLE_INSTANCE="1"))

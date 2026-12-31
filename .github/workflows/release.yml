@@ -36,8 +36,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PION_REV: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
-  INVAR_REV: e07f4e72775a4869ce3dbd0bfa8edf3d83f4585f
+  PION_REV: abc8f487b9f48c2c586b84617dd50d26076ce5fc
+  INVAR_REV: 275ea31a735149037f69bb780db36c84df288e36
   KITEBAR_UPDATE_PUBKEY: 7JLH7XylaRhtzNjIrAC581EcwlpOa21uC097AHlVeb0=
 
 jobs:
