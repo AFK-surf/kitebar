@@ -28,8 +28,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 3
     env:
-      PION_REV: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
-      INVAR_REV: e07f4e72775a4869ce3dbd0bfa8edf3d83f4585f
+      PION_REV: abc8f487b9f48c2c586b84617dd50d26076ce5fc
+      INVAR_REV: 275ea31a735149037f69bb780db36c84df288e36
     steps:
       - name: Record job start
         shell: bash
@@ -53,15 +53,6 @@ jobs:
           key: kitebar-${{ matrix.os }}-${{ env.PION_REV }}-${{ env.INVAR_REV }}-${{ hashFiles('kitebar/pion.lock', 'kitebar/shots/pion.lock') }}
           restore-keys: |
             kitebar-${{ matrix.os }}-${{ env.PION_REV }}-
-
-      - name: Ensure NSIS is installed
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
-            choco install nsis --no-progress -y
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
 
       - name: Test, package and observe the Windows launcher panel
         if: runner.os == 'Windows'
