@@ -21,6 +21,8 @@ pub enum Cmd {
   DrainCapturedClips
   /// Lazy-load & decrypt a single 256px clip thumbnail on demand.
   LoadClipThumb(Int)
+  /// Lazy-load & decrypt a high-resolution preview image for the currently inspected image clip.
+  LoadClipPreview(Int)
   /// Lazily inspect & backfill image dimensions, byte size, and format for an existing image clip (`clip_id`).
   LoadClipImageMeta(Int)
   /// Lazy-load & decrypt a single clip payload and prepare a one-shot native restore ticket (`req_id, clip_id, plain, paste`).
@@ -96,6 +98,8 @@ pub enum Ev {
   ClipOcrDone(Int, String)
   /// Decrypted thumbnail PNG in base64 for `clip:<id>`.
   ClipThumb(Int, String)
+  /// High-resolution preview image (PNG or JPEG in base64) for `clip-hi:<id>`.
+  ClipPreview(Int, String)
   /// Cached favicon lookup result: `(origin, status: 0=missing 1=fresh 2=negative 3=stale, png64, dark_glyph, fetched_at)`.
   ClipFavicon(String, Int, String, Bool, Int64)
   /// Standalone site favicon fetch completed: `(origin, ok, png64, dark_glyph)`.
@@ -405,7 +409,7 @@ fn start_icon_worker(s : Scope) -> ui::Worker[Cmd, Ev] {
 fn is_storage_cmd(cmd : Cmd) -> Bool {
   match cmd {
     Cmd::LoadSettings | Cmd::SaveSettings(_) | Cmd::RecordUse(_, _, _, _) |
-    Cmd::LoadClips(_) | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) | Cmd::LoadClipImageMeta(_) |
+    Cmd::LoadClips(_) | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) | Cmd::LoadClipPreview(_) | Cmd::LoadClipImageMeta(_) |
     Cmd::PreparePaste(_, _, _, _) | Cmd::SetClipPinned(_, _) | Cmd::DeleteStoredClip(_) |
     Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::StageClipOcr(_) |
     Cmd::SaveClipOcr(_, _) | Cmd::LoadClipFavicon(_) | Cmd::SaveSiteFavicon(_, _, _, _) |
@@ -527,6 +531,12 @@ pub fn handle_storage(world : World, store : ClipStore, cmd : Cmd, emit : (Ev) -
       let png = store.read_thumb(world, id)
       if png.length() > 0 {
         emit(Ev::ClipThumb(id, codec::base64(png)))
+      }
+    }
+    Cmd::LoadClipPreview(id) => {
+      let img = store.read_preview_image(world, id)
+      if img.length() > 0 {
+        emit(Ev::ClipPreview(id, codec::base64(img)))
       }
     }
     Cmd::LoadClipImageMeta(id) =>
