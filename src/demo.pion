@@ -217,7 +217,9 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
       Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::SaveClipOcr(_, _) |
       Cmd::LoadClipFavicon(_) | Cmd::FetchSiteFavicon(_) | Cmd::SaveSiteFavicon(_, _, _, _) |
       Cmd::FetchLinkOg(_, _, _, _) |
-      Cmd::SaveLinkOg(_, _, _, _, _, _, _, _, _, _, _, _, _, _) => ()
+      Cmd::SaveLinkOg(_, _, _, _, _, _, _, _, _, _, _, _, _, _) |
+      Cmd::SaveAppIcons(_) | Cmd::PruneAppIcons(_) | Cmd::ExtractAppIcons(_) => ()
+      Cmd::LoadAppIcons => emit(Ev::AppIconsChunk("", true))
       Cmd::PrepareLinkOg(id, manual) => emit(Ev::LinkOgPrepared(id, "", manual, false))
       Cmd::StageClipOcr(id) => emit(Ev::ClipOcrStaged(id, 0))
       Cmd::RunClipOcr(id, _) => emit(Ev::ClipOcrDone(id, ""))
