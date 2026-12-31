@@ -213,7 +213,7 @@ pub fn demo_kite(calls : Calls, mac~ : Bool = true) -> (Kite, ui::Worker[Cmd, Ev
       Cmd::WaitUpdate(_, tag) | Cmd::WaitUpdateSchedule(_, tag) =>
         calls.log.push("wait_update " + tag)
       Cmd::LoadClips(_) => emit(Ev::ClipsLoaded(""))
-      Cmd::WatchClips | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) | Cmd::LoadClipImageMeta(_) | Cmd::DeleteStoredClip(_) |
+      Cmd::WatchClips | Cmd::DrainCapturedClips | Cmd::LoadClipThumb(_) | Cmd::LoadClipPreview(_) | Cmd::LoadClipImageMeta(_) | Cmd::DeleteStoredClip(_) |
       Cmd::ClearStoredClips | Cmd::PruneExpiredClips(_) | Cmd::SaveClipOcr(_, _) |
       Cmd::LoadClipFavicon(_) | Cmd::FetchSiteFavicon(_) | Cmd::SaveSiteFavicon(_, _, _, _) |
       Cmd::FetchLinkOg(_, _, _, _) |

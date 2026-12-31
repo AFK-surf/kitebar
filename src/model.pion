@@ -156,10 +156,13 @@ pub struct Kite {
   loaded : signals::Signal[Bool]
   clips : signals::Signal[Array[desktop::Clip]]
   clip_records : signals::Signal[Array[ClipRecord]]
-  /// Pictures made for the rows (app icons, clip thumbnails), the most recently wanted last: bounded.
+  /// Pictures made for the rows (clip thumbnails), the most recently wanted last: bounded.
   pictures : signals::Ref[Array[String]]
   /// Pictures asked of the worker and not come yet.
   asked : signals::Ref[Array[String]]
+  /// High-resolution right-pane preview images (`clip-hi:<id>`), strictly bounded and freed on dismiss.
+  clip_previews : signals::Ref[Array[String]]
+  preview_asked : signals::Ref[Array[String]]
   /// Whether the clipboard is being recorded now, as the desktop package said (not as asked).
   watching : signals::Signal[Bool]
   icons : signals::Signal[Int]
@@ -502,6 +505,8 @@ pub fn Kite::new(sys : Sys, send : (Cmd) -> Unit) -> Kite {
     clip_records,
     pictures: signals::ref_new([]),
     asked: signals::ref_new([]),
+    clip_previews: signals::ref_new([]),
+    preview_asked: signals::ref_new([]),
     watching,
     icons: signals::signal(0),
     selected,
@@ -1840,10 +1845,17 @@ fn Kite::forget_clip_images(self : Kite) -> Unit {
     }
   }
   self.asked.v = kept_asked
+  for key in self.clip_previews.v {
+    ui::forget_image(key)
+  }
+  self.clip_previews.v = []
+  self.preview_asked.v = []
 }
 
 /// Pictures kept at most: past it the least recently wanted are let go of (clip thumbnails only).
 pub let pictures_cap : Int = 96
+
+pub let clip_previews_cap : Int = 8
 
 pub let favicons_cap : Int = 128
 
@@ -2339,6 +2351,42 @@ fn Kite::keep_picture(self : Kite, key : String, png : Bytes) -> Unit {
   }
   self.pictures.v = kept
   self.icons.set(self.icons.get() + 1)
+}
+
+fn Kite::keep_clip_preview(self : Kite, id : Int, bytes : Bytes) -> Unit {
+  if id <= 0 || bytes.length() == 0 {
+    return
+  }
+  let key = "clip-hi:\{id}"
+  ui::add_image(key, bytes)
+  let kept = remove_word(self.clip_previews.v, key)
+  kept.push(key)
+  while kept.length() > clip_previews_cap {
+    let evicted = kept[0]
+    ui::forget_image(evicted)
+    self.preview_asked.v = remove_word(self.preview_asked.v, evicted)
+    kept.remove(0) |> ignore
+  }
+  self.clip_previews.v = kept
+  self.icons.set(self.icons.get() + 1)
+}
+
+pub fn Kite::want_clip_preview(self : Kite, id : Int) -> Unit {
+  if !self.sys.persistent_clips || id <= 0 {
+    return
+  }
+  let key = "clip-hi:\{id}"
+  if ui::has_image(key) {
+    let kept = remove_word(self.clip_previews.v, key)
+    kept.push(key)
+    self.clip_previews.v = kept
+    return
+  }
+  if self.preview_asked.v.contains(key) {
+    return
+  }
+  self.preview_asked.v.push(key)
+  (self.send)(Cmd::LoadClipPreview(id))
 }
 
 /// A row is shown: its picture asked for once if it has none (an app's icon of the worker, a clip's thumbnail of the
@@ -3140,6 +3188,9 @@ fn Kite::clip_act(self : Kite, id : Int, act : String) -> Unit {
         ui::forget_image("clip:\{id}")
         self.pictures.v = remove_word(self.pictures.v, "clip:\{id}")
         self.asked.v = remove_word(self.asked.v, "clip:\{id}")
+        ui::forget_image("clip-hi:\{id}")
+        self.clip_previews.v = remove_word(self.clip_previews.v, "clip-hi:\{id}")
+        self.preview_asked.v = remove_word(self.preview_asked.v, "clip-hi:\{id}")
         let kept_meta : Array[Int] = []
         for mid in self.meta_asked.v {
           if mid != id { kept_meta.push(mid) }
@@ -4462,6 +4513,13 @@ pub fn Kite::event(self : Kite, ev : Ev) -> Unit {
       let key = "clip:\{id}"
       self.asked.v = remove_word(self.asked.v, key)
       self.keep_picture(key, codec::from_base64(png64))
+    }
+    Ev::ClipPreview(id, img64) => {
+      let key = "clip-hi:\{id}"
+      self.preview_asked.v = remove_word(self.preview_asked.v, key)
+      if self.page.get() == Page::Clips {
+        self.keep_clip_preview(id, codec::from_base64(img64))
+      }
     }
     Ev::ClipFavicon(origin, status, png64, dark_glyph, fetched_at) => {
       if (status == 1 || status == 3) && png64 != "" {

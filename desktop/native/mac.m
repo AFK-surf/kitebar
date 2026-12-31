@@ -298,12 +298,15 @@ static Blob *file_thumbnail(NSString *path) {
     NSDictionary *opts = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)opts);
     if (!src) return NULL;
-    NSDictionary *scale = @{(__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-                            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @256,
-                            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES};
-    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)scale);
-    Blob *out = png(image);
-    if (image) CGImageRelease(image);
+    Blob *out = NULL;
+    for (int lim = 512; lim >= 256 && !out; lim /= 2) {
+      NSDictionary *scale = @{(__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                              (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(lim),
+                              (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES};
+      CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)scale);
+      out = png(image);
+      if (image) CGImageRelease(image);
+    }
     CFRelease(src);
     return out;
   }
@@ -312,7 +315,7 @@ static Blob *file_thumbnail(NSString *path) {
       AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @NO}];
       AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
       gen.appliesPreferredTrackTransform = YES;
-      gen.maximumSize = CGSizeMake(256.0, 256.0);
+      gen.maximumSize = CGSizeMake(512.0, 512.0);
       dispatch_semaphore_t sem = dispatch_semaphore_create(0);
       NSObject *lock = [NSObject new];
       __block BOOL done = NO;
@@ -334,6 +337,28 @@ static Blob *file_thumbnail(NSString *path) {
       }
       if (!ok) [gen cancelAllCGImageGeneration];
       Blob *out = image ? png(image) : NULL;
+      if (!out && image) {
+        size_t iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
+        size_t side = iw > ih ? iw : ih;
+        if (side > 256) {
+          size_t nw = (iw * 256 + side - 1) / side;
+          size_t nh = (ih * 256 + side - 1) / side;
+          if (!nw) nw = 1;
+          if (!nh) nh = 1;
+          CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+          CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+          CGColorSpaceRelease(cs);
+          if (ctx) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)nw, (CGFloat)nh), image);
+            CGImageRef small = CGBitmapContextCreateImage(ctx);
+            CGContextRelease(ctx);
+            if (small) {
+              out = png(small);
+              CGImageRelease(small);
+            }
+          }
+        }
+      }
       if (image) CGImageRelease(image);
       return out;
     }
@@ -1114,7 +1139,7 @@ int64_t kb_payload_image_dims(const unsigned char *payload, int n) {
 
 Blob *kb_normalize_image(const unsigned char *raw, int n, int max_px, int as_jpeg) {
   @autoreleasepool {
-    if (!raw || n <= 0 || n > (4 << 20) || max_px < 16 || max_px > 1024) return NULL;
+    if (!raw || n <= 0 || n > (32 << 20) || max_px < 16 || max_px > 2048) return NULL;
     NSData *data = [NSData dataWithBytesNoCopy:(void *)raw length:(NSUInteger)n freeWhenDone:NO];
     NSDictionary *opts = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)opts);

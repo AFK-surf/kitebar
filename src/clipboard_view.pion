@@ -144,6 +144,7 @@ fn clip_picture(
   v : view::View,
   k : Kite,
   key : () -> String,
+  hi_key~ : String = "",
   small~ : Bool = false,
   open_id~ : Int = -1,
   open_file_path~ : String = "",
@@ -151,12 +152,19 @@ fn clip_picture(
 ) -> Unit {
   v.pick(fn() {
     let _ = k.icons.get()
-    ui::has_image(key())
-  }, fn(image : view::View, ready : Bool) {
+    if !small && hi_key != "" && ui::has_image(hi_key) {
+      2
+    } else if ui::has_image(key()) {
+      1
+    } else {
+      0
+    }
+  }, fn(image : view::View, mode : Int) {
     if small { image.fixed(22.0, 22.0) } else { image.fill() }
     let clickable = !small && (open_id >= 0 || open_file_path != "")
-    if ready {
-      image.image(fn() { Some((key(), "", if small { 66 } else { 512 })) }).image_contains(true)
+    if mode > 0 {
+      let src_key = if mode == 2 { hi_key } else { key() }
+      image.image(fn() { Some((src_key, "", if small { 66 } else { 1536 })) }).image_contains(true)
       if clickable {
         image.radius(r_control)
           .ground(fn() { if image.pressed() { pal().pressed } else if image.pointed() { pal().tile } else { 0L } })
@@ -511,6 +519,21 @@ fn clip_preview_link_thumb_key(sel : Option[Row], records : Array[ClipRecord], e
   }
 }
 
+fn clip_preview_hi_image_id(sel : Option[Row], records : Array[ClipRecord]) -> Int {
+  match sel {
+    Some(row) if row.id.starts_with("clip:") => {
+      let id = digits(row.id.slice(5, row.id.length()))
+      for r in records {
+        if r.id == id && r.image {
+          return id
+        }
+      }
+      0
+    }
+    _ => 0
+  }
+}
+
 fn clip_split(v : view::View, k : Kite) -> Unit {
   let persistent = k.sys.persistent_clips
   v.row(true)
@@ -524,6 +547,9 @@ fn clip_split(v : view::View, k : Kite) -> Unit {
     })
     v.reacts(fn() { clip_preview_link_thumb_key(k.preview.get(), k.clip_records.get(), k.settings.get().link_preview) }, fn(tkey : String) {
       if tkey != "" { k.want_picture(tkey) }
+    })
+    v.reacts(fn() { clip_preview_hi_image_id(k.preview.get(), k.clip_records.get()) }, fn(id : Int) {
+      if id > 0 { k.want_clip_preview(id) }
     })
   }
   v.box(fn(left : view::View) {
@@ -646,7 +672,7 @@ fn link_og_preview(
           .says(Some(view::said(view::Role::Button, label="在浏览器中打开链接")))
           .on_press(fn() { k.open_clip_url_key(key) })
         if ready {
-          img.image(fn() { Some((key, "", 512)) }).image_contains(true)
+          img.image(fn() { Some((key, "", 1024)) }).image_contains(true)
             .ground(fn() { if img.pressed() { pal().pressed } else if img.pointed() { pal().tile } else { 0L } })
         } else {
           img.lies_along(view::Lies::Middle).align_items(view::Along::Middle)
@@ -990,7 +1016,8 @@ fn clip_detail(
       preview.fill().clips(true)
       if c.image {
         preview.padding((16.0, 16.0, 16.0, 16.0))
-        clip_picture(preview, k, fn() { key }, open_id=c.id)
+        let hi_key = if k.sys.persistent_clips && c.id > 0 { "clip-hi:\{c.id}" } else { "" }
+        clip_picture(preview, k, fn() { key }, hi_key=hi_key, open_id=c.id)
       } else if kind == "color" {
         let literal = c.text.trim()
         let color = clip_color(literal).unwrap_or(0L)

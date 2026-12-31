@@ -296,7 +296,7 @@ fn read_le_u32(b : Bytes, off : Int) -> Int {
 /// Worker-safe: decode untrusted raster image bytes (PNG/JPEG/WebP/GIF/ICO/BMP), downscale to `max_px`,
 /// detect transparent dark monochrome icons, and re-encode as bounded PNG or JPEG.
 pub fn normalize_image(raw : Bytes, max_px : Int, as_jpeg~ : Bool = false) -> Option[NormalizedImage] {
-  if raw.length() <= 0 || max_px < 16 || max_px > 1024 {
+  if raw.length() <= 0 || max_px < 16 || max_px > 2048 {
     return None
   }
   let packed = unsafe { take(native_normalize_image(bytes_data_ptr(raw), raw.length(), max_px, flag(as_jpeg))) }

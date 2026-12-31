@@ -902,12 +902,13 @@ static void prepare_file_thumb(Clip *c) {
     IWICImagingFactory *wic = factory();
     IWICBitmap *source = NULL;
     HBITMAP bitmap = NULL;
-    SIZE size = {256, 256};
+    SIZE size = {512, 512};
     if (wic && SUCCEEDED(SHCreateItemFromParsingName(wpath, NULL, &IID_IShellItemImageFactory, (void **)&item)) && item &&
         SUCCEEDED(IShellItemImageFactory_GetImage(item, size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &bitmap)) && bitmap) {
       WICBitmapAlphaChannelOption alpha = hbitmap_alpha_option(bitmap);
       if (SUCCEEDED(IWICImagingFactory_CreateBitmapFromHBITMAP(wic, bitmap, NULL, alpha, &source)) && source) {
-        Blob *thumb = encode(wic, (IWICBitmapSource *)source, 256);
+        Blob *thumb = encode(wic, (IWICBitmapSource *)source, 512);
+        if (!thumb) thumb = encode(wic, (IWICBitmapSource *)source, 256);
         if (thumb) {
           size_t extra = sizeof(Blob) + thumb->size;
           if (c->cost + extra <= KB_MAX_ENTRY) c->thumb = thumb;
@@ -2269,7 +2270,7 @@ int64_t kb_payload_image_dims(const unsigned char *payload, int n) {
 }
 
 Blob *kb_normalize_image(const unsigned char *raw, int n, int max_px, int as_jpeg) {
-  if (!raw || n <= 0 || n > (4 << 20) || max_px < 16 || max_px > 1024) return NULL;
+  if (!raw || n <= 0 || n > (32 << 20) || max_px < 16 || max_px > 2048) return NULL;
   HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
   IWICImagingFactory *wic = factory();
   IWICStream *in_stream = NULL;

@@ -1,8 +1,10 @@
 // End-to-end tests and 10,000-entry search benchmark for Architecture B clipboard persistence.
 
+import "codec"
 import "desktop"
 import "fs"
 import "hostapi"
+import "ui"
 import "utf16"
 
 fn write_u32_be(out : Bytes, off : Int, v : Int) -> Unit {
@@ -810,4 +812,71 @@ test "clip_store: ingests KBPF v2 file/video references, stats disk sizes, store
 
   store2.close(w)
   fs::remove_all(w, root) |> ignore
+}
+
+test "clip_store: high-res preview loads verbatim PNG from persisted payload, bounds LRU, and clears on dismiss" (w : World) {
+  let root = store_root(w, "clip-hi-preview")
+  let data = fs::join(root, "surf.afk.kitebar")
+  let store = ClipStore::new(data, file_only_key=true)
+  let now = 1800000000L
+  let wide_png = synthetic_png_bytes(1550, 385, 8192)
+  let small_thumb = synthetic_png_bytes(256, 64, 512)
+  let kbpf = synthetic_image_kbpf(wide_png)
+  let rec = match store.ingest_envelope(w, build_capture_envelope(true, "", "pinshot", small_thumb, kbpf, img_w=1550, img_h=385), now) {
+    Some(r) => r
+    None => { debug_assert(false, "ingest wide image"); empty_clip_record() }
+  }
+  debug_assert(store.read_thumb(w, rec.id) == small_thumb, "list thumb remains compact 256px")
+  debug_assert(store.read_preview_image(w, rec.id) == wide_png, "read_preview_image returns verbatim 1550x385 PNG")
+  store.close(w)
+  fs::remove_all(w, root) |> ignore
+
+  // Model & split view request LoadClipPreview on image selection, upgrade to clip-hi:<id>, cap at 8, and free on dismiss.
+  let asked_previews : Array[Int] = []
+  let calls = Calls::new([])
+  let sys = Sys::{ ..fixture_sys(calls, mac=false), persistent_clips: true }
+  let k = Kite::new(sys, fn(c : Cmd) {
+    match c {
+      Cmd::LoadClipPreview(id) => asked_previews.push(id)
+      _ => ()
+    }
+  })
+  k.settings_came(settings_text(Settings::{ ..default_settings(), clip_on: true }))
+  let recs : Array[ClipRecord] = []
+  for i in 1..<11 {
+    ui::forget_image("clip:\{i}")
+    ui::forget_image("clip-hi:\{i}")
+    recs.push(ClipRecord::{
+      ..empty_clip_record(),
+      id: i, source: "pinshot", image: true, has_thumb: true,
+      copied_at: now + i.to_int64(), img_w: 1550, img_h: 385, img_bytes: 8192, img_fmt: "PNG",
+    })
+  }
+  k.clip_records.set(recs)
+  k.summon(Page::Clips)
+  let t = panel_tester(k, dark=false)
+  t.frame(ms=16.0)
+  debug_assert(asked_previews.contains(1), "selecting image clip requests Cmd::LoadClipPreview")
+
+  // First deliver clip-hi:1 and render the active right-pane hi-res image branch.
+  k.event(Ev::ClipPreview(1, codec::base64(wide_png)))
+  debug_assert(ui::has_image("clip-hi:1"), "active image clip upgraded to clip-hi:1")
+  t.frame(ms=16.0)
+  t.assert_ui_craft()
+
+  // Delivering 9 more previews keeps clip_previews_cap (8) bounded.
+  for i in 2..<11 {
+    k.event(Ev::ClipPreview(i, codec::base64(wide_png)))
+  }
+  debug_assert(!ui::has_image("clip-hi:1") && !ui::has_image("clip-hi:2"), "oldest hi-res previews evicted past cap 8")
+  debug_assert(ui::has_image("clip-hi:10"), "newest hi-res preview ready")
+
+  // Dismiss frees every clip-hi:<id> and drops stale in-flight Ev::ClipPreview arriving after dismiss.
+  k.dismiss()
+  for i in 1..<11 {
+    debug_assert(!ui::has_image("clip-hi:\{i}"), "dismiss freed clip-hi:\{i}")
+  }
+  k.event(Ev::ClipPreview(10, codec::base64(wide_png)))
+  debug_assert(!ui::has_image("clip-hi:10"), "stale Ev::ClipPreview after dismiss ignored")
+  t.dispose()
 }

@@ -332,6 +332,127 @@ pub fn parse_kbpf_image_info(payload : Bytes) -> (Int, Int, Int, String) {
   (0, 0, 0, "")
 }
 
+fn wrap_dib_as_bmp(dib : Bytes) -> Bytes {
+  let n = dib.length()
+  if n < 40 {
+    return Bytes::new(0)
+  }
+  let bi_size = read_u32_le(dib, 0)
+  if (bi_size != 40 && bi_size != 108 && bi_size != 124) || bi_size > n {
+    return Bytes::new(0)
+  }
+  let bits = read_u16_le(dib, 14)
+  let comp = read_u32_le(dib, 16)
+  let clr_used = read_u32_le(dib, 32)
+  let colors = if clr_used > 0 { clr_used } else if bits <= 8 { 1 << bits } else { 0 }
+  if colors < 0 || colors > 65536 {
+    return Bytes::new(0)
+  }
+  let mut off = bi_size + colors * 4
+  if bi_size == 40 && comp == 3 {
+    off += 12
+  }
+  if off <= 0 || off >= n {
+    return Bytes::new(0)
+  }
+  let total = 14 + n
+  let out = Bytes::new(total)
+  out[0] = (66).to_byte()
+  out[1] = (77).to_byte()
+  write_u32_le(out, 2, total)
+  write_u32_le(out, 6, 0)
+  write_u32_le(out, 10, 14 + off)
+  for i in 0..<n {
+    out[14 + i] = dib[i]
+  }
+  out
+}
+
+fn normalize_preview_bytes(raw : Bytes) -> Bytes {
+  match desktop::normalize_image(raw, 1280, as_jpeg=true) {
+    Some(norm) if norm.bytes.length() > 0 => norm.bytes
+    _ =>
+      match desktop::normalize_image(raw, 960, as_jpeg=true) {
+        Some(norm) if norm.bytes.length() > 0 => norm.bytes
+        _ => Bytes::new(0)
+      }
+  }
+}
+
+/// Extract a crisp high-res preview image directly from a persisted `KBPF` clipboard payload.
+/// PNG <= 4 MiB is returned verbatim without re-encoding; huge PNGs, macOS TIFFs, and Windows DIBs
+/// are normalized to a 1280px preview JPEG.
+pub fn extract_kbpf_preview_image(payload : Bytes) -> Bytes {
+  let n = payload.length()
+  if n < 40 {
+    return Bytes::new(0)
+  }
+  if (payload[0].to_int() & 255) != 75 || (payload[1].to_int() & 255) != 66 ||
+     (payload[2].to_int() & 255) != 80 || (payload[3].to_int() & 255) != 70 {
+    return Bytes::new(0)
+  }
+  let ver = read_u32_le(payload, 4)
+  if ver != 1 && ver != 2 {
+    return Bytes::new(0)
+  }
+  let plat = read_u32_le(payload, 8)
+  if plat != 0 && plat != 1 {
+    return Bytes::new(0)
+  }
+  let dib_bytes = read_u32_le(payload, 12)
+  let slots = if ver == 2 { 7 } else { 6 }
+  let mut off = 16
+  let mut png_off = 0
+  let mut png_len = 0
+  let mut bmp_off = 0
+  let mut bmp_len = 0
+  for slot in 0..<slots {
+    if off + 4 > n {
+      return Bytes::new(0)
+    }
+    let slen = read_u32_le(payload, off)
+    off += 4
+    if slen < 0 || slen > n - off {
+      return Bytes::new(0)
+    }
+    if slot == 4 {
+      png_off = off
+      png_len = slen
+    } else if slot == 5 {
+      bmp_off = off
+      bmp_len = slen
+    }
+    off += slen
+  }
+  if off != n {
+    return Bytes::new(0)
+  }
+  if png_len >= 8 &&
+     (payload[png_off].to_int() & 255) == 0x89 &&
+     (payload[png_off + 1].to_int() & 255) == 0x50 &&
+     (payload[png_off + 2].to_int() & 255) == 0x4E &&
+     (payload[png_off + 3].to_int() & 255) == 0x47 {
+    let png = payload.slice(png_off, png_off + png_len)
+    if png_len <= 4194304 {
+      return png
+    }
+    return normalize_preview_bytes(png)
+  }
+  if bmp_len > 0 {
+    let raw = payload.slice(bmp_off, bmp_off + bmp_len)
+    if plat == 0 {
+      return normalize_preview_bytes(raw)
+    }
+    if dib_bytes == 0 {
+      let bmp = wrap_dib_as_bmp(raw)
+      if bmp.length() > 0 {
+        return normalize_preview_bytes(bmp)
+      }
+    }
+  }
+  Bytes::new(0)
+}
+
 /// Extract UTF-8 file paths from slot 6 (`KB_FMT_FILES`) of a `KBPF` v2 payload.
 pub fn parse_kbpf_files(payload : Bytes) -> Array[String] {
   let out : Array[String] = []
@@ -1846,6 +1967,14 @@ pub fn ClipStore::read_thumb(self : ClipStore, world : World, id : Int) -> Bytes
   }
   match read_ext_blob(world, self.data_root, key, thumb_ext) {
     Some(b) => b
+    None => Bytes::new(0)
+  }
+}
+
+/// On-demand high-resolution preview image decoded from the persisted full clipboard payload.
+pub fn ClipStore::read_preview_image(self : ClipStore, world : World, id : Int) -> Bytes {
+  match self.read_payload(world, id) {
+    Some((payload, _)) => extract_kbpf_preview_image(payload)
     None => Bytes::new(0)
   }
 }
